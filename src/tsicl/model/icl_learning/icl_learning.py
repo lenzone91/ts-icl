@@ -111,6 +111,9 @@ class ICLearningCrossAttn(nn.Module):
         self.end_quantile    = end_quantile
         self.nb_quantiles    = nb_quantiles
         self.d_model         = d_model
+        
+        # check bf16 compatibility
+        self._bf16_supported = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
 
     def _icl_predictions(
         self,
@@ -225,9 +228,11 @@ class ICLearningCrossAttn(nn.Module):
         # update feature tensor:
         R = R + torch.cat([x_tr, x_te], dim=1)
 
-        # to tf icl:
-        src = self.tf_icl(R, train_size=train_size)
-        src = self.ln(src)
+        # to tf icl: (bf16 autocast on CUDA compatible hardwaare to use FlashAttention-2):
+        use_bf16 = R.device.type == "cuda" and self._bf16_supported
+        with torch.autocast(device_type = R.device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            src = self.tf_icl(R, train_size=train_size)
+        src = self.ln(src.to(R.dtype))
         
         # quantile head:
         out = self.decoder(src)  # (B, T, nb_quantiles)
