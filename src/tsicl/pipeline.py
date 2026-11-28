@@ -757,7 +757,7 @@ class TSICL:
 
         if prediction_length <= 0:
             raise ValueError(
-                f"arg `prediction_length` should be a positive ìnt, received {prediction_length} instead"
+                f"arg `prediction_length` should be a positive int, received {prediction_length} instead"
             )
         
         return self._predict_main(
@@ -1375,8 +1375,8 @@ class TSICL:
         )
         if return_latent_only:
             return out
-        else:
-            quantiles = out
+
+        quantiles = out
 
         if save_scaler:
             self.scaler = scaler
@@ -1401,8 +1401,6 @@ class TSICL:
             
         if denormalize:
             quantiles = scaler.inv_transform(quantiles)
-            # if std_mask.sum() > 0:
-            #     quantiles[std_mask] = repeat(series_c[std_mask].mean(dim=1,keepdim=True), 'b 1 q -> b h q', h = quantiles.shape[1])
-    
+
         return quantiles
 
