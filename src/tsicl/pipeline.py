@@ -662,7 +662,7 @@ class TSICL:
         covars: List[torch.Tensor] | torch.Tensor | np.ndarray | None = None,
         prediction_length: int = 0,
         batch_size: int = 64,
-        quantile_levels: List[float] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
+        quantile_levels: Sequence[float] = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9),
         context_length: int | None = None,
         device: torch.device | None = None,
         denormalize: bool = True,
@@ -808,7 +808,7 @@ class TSICL:
         inputs,
         covars: List[torch.Tensor] | torch.Tensor | None = None,
         batch_size: int = 64,
-        quantile_levels: List[float] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
+        quantile_levels: Sequence[float] = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9),
         device: torch.device | None = None,
         denormalize: bool = True,
         point_estimator: Literal['mean', 'median'] = 'mean',
@@ -931,7 +931,7 @@ class TSICL:
         covars: List[torch.Tensor] | torch.Tensor | np.ndarray | None = None,
         prediction_length: int = 0,
         batch_size: int = 64,
-        quantile_levels: List[float] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
+        quantile_levels: Sequence[float] = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9),
         device: torch.device = torch.device('cuda'),
         denormalize: bool = False,
         point_estimator: Literal['mean', 'median'] = 'mean',
@@ -986,8 +986,6 @@ class TSICL:
         # 0/3 INITIALIZE PIPELINE
 
         self._device = device
-        self.imputer.to(device)
-        self.forecaster.to(device)
 
         # get quantile indices:
         quantile_indices = self._get_quantile_indices(quantile_levels)
@@ -1031,7 +1029,7 @@ class TSICL:
             assert isinstance(series_ctx, torch.Tensor)
 
             # build context and target grids:
-            grid = make_grid(grid_len, num_samples=len(series_ctx)).to(device)
+            grid = make_grid(grid_len, num_samples=len(series_ctx), device=device)
 
             # predict:
             yhat = pred_fn(
@@ -1057,12 +1055,9 @@ class TSICL:
             quantiles  = rearrange(quantiles, '(b c) t q -> b c t q', c=num_var)
             point_forecast = estimator(quantiles) # (b c t 1) 
 
-        # check dims:
-        if is_tensor:
-            inputs = rearrange(inputs, '(b c) t 1 -> b c t 1', c=num_var)
-
         # safety check:
-        assert len(quantiles) == len(inputs)
+        expected_len = len(inputs) // num_var if is_tensor else len(inputs)
+        assert len(quantiles) == expected_len
         
         return point_forecast, quantiles
 
