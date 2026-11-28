@@ -593,13 +593,7 @@ class TSICL:
             )
 
         device = self._get_device(device)
-        
-        self.forecaster.eval()
-        self.imputer.eval()
 
-        self.forecaster.to(device)
-        self.imputer.to(device)
-        
         # define grid length:
         grid_len = self._grid_len_imputation if setting == 'imputation' else self._grid_len_forecasting
         
@@ -634,7 +628,7 @@ class TSICL:
                 covars_idx = None
 
             # build context and target grids:
-            grid = make_grid(grid_len, num_samples=len(series_c)).to(device)
+            grid = make_grid(grid_len, num_samples=len(series_c), device=device)
 
             z_ = self._run_forward(
                 grid               = grid,
@@ -644,7 +638,7 @@ class TSICL:
                 prediction_length  = prediction_length,
                 setting            = setting,
                 denormalize        = False,
-                save_scaler        = True,
+                save_scaler        = False,
                 return_latent_only = True
             ) # (bs, num_tokens, hidden_dim)
 
@@ -1382,6 +1376,7 @@ class TSICL:
 
         # select model, imputer or forecaster:
         model = self.imputer if setting == 'imputation' else self.forecaster
+        model.to(series_c.device)
 
         series_covar = None
 
