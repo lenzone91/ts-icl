@@ -13,11 +13,15 @@ def _sdpa(
     dropout_p: float = 0.0,
 ) -> torch.Tensor:
     """q: (B, H, N_q, D), k/v: (B, H, N_kv, D), mask: bool (B, N_kv) or (B, N_kv, 1) with True = keep."""
-    attn_mask = None
-    if mask is not None:
-        # Reshape (B, ...) -> (B, 1, 1, N_kv) pour broadcast sur H et N_q
-        attn_mask = mask.bool().reshape(mask.shape[0], 1, 1, -1)
-    return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p)
+    if mask is None:
+        return F.scaled_dot_product_attention(q, k, v, dropout_p=dropout_p)
+    # Reshape (B, ...) -> (B, 1, 1, N_kv) pour broadcast sur H et N_q
+    attn_mask = mask.bool().reshape(mask.shape[0], 1, 1, -1)
+    # Guard fully-masked rows (e.g. all-NaN covariate channel) to prevent NaN from softmax(-inf)
+    valid_rows = attn_mask.any(dim=-1, keepdim=True)
+    safe_mask = attn_mask | ~valid_rows
+    out = F.scaled_dot_product_attention(q, k, v, attn_mask=safe_mask, dropout_p=dropout_p)
+    return out * valid_rows
 
 class FeedForward(nn.Module):
     """ A two-layer MLP with GeLU intermediate activation."""
@@ -98,7 +102,11 @@ class CrossAttention(nn.Module):
         q, k, v = (rearrange(t, "b n (h d) -> b h n d", h=self.heads) for t in (q, k, v))
         out = _sdpa(q, k, v, mask=mask, dropout_p=self.dropout if self.training else 0.0)
         out = rearrange(out, "b h n d -> b n (h d)")
-        return self.resid_drop(self.to_out(out))
+        out = self.resid_drop(self.to_out(out))
+        if mask is not None:
+            valid_rows = mask.bool().reshape(mask.shape[0], -1).any(dim=-1)
+            out = out * valid_rows.view(-1, 1, 1)
+        return out
 
 class Attention(nn.Module):
     """ Multi-head self-attention, or cross-attention if context is provided for KV tensors."""
@@ -153,7 +161,11 @@ class Attention(nn.Module):
         k, v = (rearrange(t, "b n (h d) -> b h n d", h=self.heads) for t in (k, v))
         out = _sdpa(q, k, v, mask=mask, dropout_p=self.dropout if self.training else 0.0)
         out = rearrange(out, "b h n d -> b n (h d)")
-        return self.resid_drop(self.to_out(out))
+        out = self.resid_drop(self.to_out(out))
+        if mask is not None:
+            valid_rows = mask.bool().reshape(mask.shape[0], -1).any(dim=-1)
+            out = out * valid_rows.view(-1, 1, 1)
+        return out
 
 class MultiScaleAttention(Attention):
     """

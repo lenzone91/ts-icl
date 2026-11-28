@@ -180,26 +180,27 @@ class PerceiverEncoder(nn.Module):
         coords_covar: torch.Tensor,
         mask: torch.Tensor | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        missing_len = series_covar.shape[2] - series.shape[1]
+        bs, seq_len = series.shape[0], series.shape[1]
+        missing_len = series_covar.shape[2] - seq_len
 
-        # handle nans in covar:
-        mask_covar = series_covar.isnan().sum(0).squeeze(-1) == 0  # (C-1, covar_seq_len)
+        # per-sample covariate availability mask: (B, C-1, covar_seq_len)
+        mask_covar = ~series_covar.isnan().squeeze(-1)
         series_covar = torch.nan_to_num(series_covar, nan=0.0)
 
-        if missing_len != 0:
-            mask_series = torch.ones(1, series.shape[1], device=series.device, dtype=torch.bool)
+        if missing_len != 0 or not mask_covar.all():
+            mask_series = torch.ones(bs, 1, seq_len, device=series.device, dtype=torch.bool)
             if missing_len > 0:
                 mask_series = F.pad(mask_series, (0, missing_len), value=False)
                 series = F.pad(series, (0, 0, 0, missing_len))
                 coords = F.pad(coords, (0, 0, 0, missing_len))
-            else:
+            elif missing_len < 0:
                 pad_len = -missing_len
                 mask_covar = F.pad(mask_covar, (0, pad_len), value=False)
                 series_covar = F.pad(series_covar, (0, 0, 0, pad_len))
                 coords_covar = F.pad(coords_covar, (0, 0, 0, pad_len))
             # TODO: overwrites any input `mask` (currently always None from pipeline); merge if passing a custom mask
             assert mask is None, "Merging an existing mask with covariate padding is not implemented"
-            mask = torch.cat([mask_series, mask_covar], dim=0)  # (C, seq_len)
+            mask = torch.cat([mask_series, mask_covar], dim=1)  # (B, C, seq_len)
 
         assert series.shape[1] == series_covar.shape[2] == coords.shape[1] == coords_covar.shape[2]
 
@@ -245,8 +246,8 @@ class PerceiverEncoder(nn.Module):
             coords_all = torch.cat([coords.unsqueeze(1), coords_covar], dim=1) # (bs, C, seq_len, 1)
 
             if mask is not None:
-                assert mask.ndim == 2
-                mask = repeat(mask, 'c t -> (b c) t', b=series.shape[0])
+                assert mask.ndim == 3
+                mask = rearrange(mask, 'b c t -> (b c) t')
 
         b, c, t, _ = series_all.shape
 
