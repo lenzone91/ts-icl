@@ -256,33 +256,42 @@ def validate_covar_inputs(
             if 'past_covariates' not in covars[0]:
                 warn("no past covariates provided, skip all covariates for forecast")
                 return True, None
+
+            has_future = any('future_covariates' in d for d in covars)
+            if has_future and not all('future_covariates' in d for d in covars):
+                raise ValueError(
+                    "Inconsistent covariate keys across `inputs` dicts: some samples provide 'future_covariates' and others do not."
+                )
+
+            # convert covariates as Tensor or list[Tensor]:
+            future_covars = None
+            if has_future:
+                future_covars, _future_cov_keys = _list_dict_inputs_utils(covars, key = 'future_covariates', _future_cov_keys = _future_cov_keys)
+
+            past_covars, _future_cov_keys = _list_dict_inputs_utils(covars, key = 'past_covariates', _future_cov_keys = _future_cov_keys)
+
+            if past_covars is None:
+                return True, None
+
+            if future_covars is None:
+                covars = past_covars
+            elif isinstance(past_covars, torch.Tensor) and isinstance(future_covars, torch.Tensor):
+                if past_covars.shape[1] != future_covars.shape[1]:
+                    raise ValueError(
+                        f"Past and future covariates do not match, shapes {past_covars.shape} vs {future_covars.shape}. "
+                        "Current version assumes the same set of covariates are observed in past-only and future."
+                    )
+                covars = torch.cat([past_covars, future_covars], dim=-2) # (b, c, t, 1)
             else:
-            
-                # convert covariates as Tensor or list[Tensor]:
-                future_covars = None
-                if 'future_covariates' in covars[0]:
-                    future_covars, _future_cov_keys = _list_dict_inputs_utils(covars, key = 'future_covariates', _future_cov_keys = _future_cov_keys)
-
-                past_covars, _future_cov_keys = _list_dict_inputs_utils(covars, key = 'past_covariates', _future_cov_keys = _future_cov_keys)
-                
-                if isinstance(past_covars, torch.Tensor) and isinstance(future_covars, torch.Tensor):
-                    if past_covars.shape[1] != future_covars.shape[1]:
-                        raise ValueError(
-                            f"Past and future covariates do not match, shapes {past_covars.shape} vs {future_covars.shape}\
-                                Current version assumes the same set of covariates are observed in past-only and future.\
-                                "
-                        )
-                    covars = torch.cat(
-                        [past_covars, future_covars], dim = -2
-                    ) # (b, c, t, 1)
-                
-                elif isinstance(past_covars, list) and isinstance(future_covars, list):
-                    covars = [
-                        torch.cat([x_c, x_t], dim=-2) for x_c, x_t in zip(past_covars, future_covars)
-                    ] # (c, t, 1)
-
-                else:
-                    covars = past_covars
+                if any(x_c.shape[0] != x_t.shape[0] for x_c, x_t in zip(past_covars, future_covars)):
+                    raise ValueError(
+                        "Past and future covariates have different numbers of channels. "
+                        "Current version assumes the same set of covariates are observed in past-only and future."
+                    )
+                covars = [
+                    torch.cat([x_c, x_t], dim=-2)
+                    for x_c, x_t in zip(past_covars, future_covars)
+                ] # list of (c, t, 1)
 
         else:
             if not isinstance(covars[0], torch.Tensor):
