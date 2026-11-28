@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Callable, Dict, List, Literal, Tuple
+from typing import Callable, Dict, List, Literal, Sequence, Tuple
 from warnings import warn
 
 import numpy as np
@@ -41,19 +41,24 @@ class TSICL:
     checkpoint_version : str, default='tsicl-v1.ckpt'
         Specifies which version of the pre-trained model checkpoint to use when `model_path`
         is `None` or points to a non-existent file (and `allow_auto_download` is true).
-        Checkpoints are downloaded from https://huggingface.co/taharnbl/TS-ICL.
+        Checkpoints are downloaded from `hf_repo_id`.
+
+    hf_repo_id : str, default='taharnbl/TS-ICL'
+        Hugging Face Hub repository ID used to download pretrained checkpoints.
     """
 
     def __init__(
         self,
         model_path: str | Path | None = None,
         checkpoint_version: str = 'tsicl-v1.ckpt',
-        allow_auto_download: bool = True
+        allow_auto_download: bool = True,
+        hf_repo_id: str = 'taharnbl/TS-ICL',
     ):
 
         self.model_path          = model_path
         self.allow_auto_download = allow_auto_download
         self.checkpoint_version  = checkpoint_version
+        self.hf_repo_id          = hf_repo_id
         
         # load model:
         self._load_model()
@@ -69,7 +74,7 @@ class TSICL:
 
         Credits: TabICL repo, https://github.com/soda-inria/tabicl/blob/main/src/tabicl/_sklearn/regressor.py
 
-        It uses `model_path` and `checkpoint_version` to determine the source.
+        It uses `model_path`, `checkpoint_version`, and `hf_repo_id` to determine the source.
          - If `model_path` is specified and exists, it's used directly.
          - If `model_path` is specified but doesn't exist (and auto-download is enabled),
            the version specified by `checkpoint_version` is downloaded to `model_path`.
@@ -85,57 +90,48 @@ class TSICL:
             If a checkpoint cannot be found or downloaded based on the settings.
         """
 
-        hf_repo_ID = 'taharnbl/TS-ICL'
+        hf_repo_id = self.hf_repo_id
         filename = self.checkpoint_version
 
         if self.model_path is None:
-            
             try:
-                model_path = Path( hf_hub_download(
-                    repo_id          = hf_repo_ID,
-                    filename         = filename,
-                    local_files_only = True
-                ) )
+                model_path = Path(
+                    hf_hub_download(
+                        repo_id=hf_repo_id,
+                        filename=filename,
+                        local_files_only=True,
+                    )
+                )
             except LocalEntryNotFoundError:
-                if self.allow_auto_download:
-                    print(f"Checkpoint '{filename}' not cached.\n Downloading from Hugging Face Hub ({hf_repo_ID}).\n")
-                    model_path = Path( hf_hub_download(
-                        repo_id  = hf_repo_ID,
-                        filename = filename
-                    ) )
-                else:
+                if not self.allow_auto_download:
                     raise ValueError(
                         f"Checkpoint '{filename}' not cached and automatic download is disabled.\n"
-                        f"Set allow_auto_download=True to download the checkpoint from Hugging Face Hub ({hf_repo_ID})."
+                        f"Set allow_auto_download=True to download the checkpoint from Hugging Face Hub ({hf_repo_id})."
                     )
-            if model_path:
-                checkpoint = torch.load(model_path, map_location = "cpu", weights_only = True)
-        
+                print(f"Checkpoint '{filename}' not cached.\n Downloading from Hugging Face Hub ({hf_repo_id}).\n")
+                model_path = Path(hf_hub_download(repo_id=hf_repo_id, filename=filename))
         else:
-            model_path = Path(self.model_path) if isinstance(self.model_path, str) else self.model_path
-
-            if model_path.exists():
-                checkpoint = torch.load(model_path, map_location = "cpu", weights_only = True)
-            else:
-                if self.allow_auto_download:
-                    print(
-                        f"Checkpoint not found at '{model_path}'.\n"
-                        f"Downloading '{filename}' from Hugging Face Hub ({hf_repo_ID}) to this location.\n"
-                    )
-                    model_path.parent.mkdir(parents=True, exist_ok=True)
-                    cache_path = hf_hub_download(
-                        repo_id  = hf_repo_ID,
-                        filename = filename,
-                        local_dir = model_path.parent
-                    )
-                    Path(cache_path).rename(model_path)
-                    checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
-                else:
+            model_path = Path(self.model_path)
+            if not model_path.exists():
+                if not self.allow_auto_download:
                     raise ValueError(
                         f"Checkpoint not found at '{model_path}' and automatic download is disabled.\n"
                         f"Either provide a valid checkpoint path, or set allow_auto_download=True to download "
-                        f"'{filename}' from Hugging Face Hub ({hf_repo_ID})."
+                        f"'{filename}' from Hugging Face Hub ({hf_repo_id})."
                     )
+                print(
+                    f"Checkpoint not found at '{model_path}'.\n"
+                    f"Downloading '{filename}' from Hugging Face Hub ({hf_repo_id}) to this location.\n"
+                )
+                model_path.parent.mkdir(parents=True, exist_ok=True)
+                cache_path = hf_hub_download(
+                    repo_id=hf_repo_id,
+                    filename=filename,
+                    local_dir=model_path.parent,
+                )
+                Path(cache_path).rename(model_path)
+
+        checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
         
         assert "config" in checkpoint, "The checkpoint doesn't contain the model configuration."
 
