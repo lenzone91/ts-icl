@@ -760,12 +760,8 @@ class TSICL:
                 f"arg `prediction_length` should be a positive ìnt, received {prediction_length} instead"
             )
         
-        device = self._get_device(device)
-
-        pred_fn = self._rollout_f
-
-        mean, quantiles = self._predict_main(
-            pred_fn              = pred_fn,
+        return self._predict_main(
+            pred_fn              = self._rollout_f,
             inputs               = inputs,
             covars               = covars,
             grid_len             = self._grid_len_forecasting,
@@ -775,15 +771,11 @@ class TSICL:
             device               = device,
             denormalize          = denormalize,
             point_estimator      = point_estimator,
+            squeeze_output       = squeeze_output,
             allow_auto_complete  = allow_auto_complete,
             allow_covar_forecast = allow_covar_forecast,
             context_length       = context_length,
         )
-        if squeeze_output:
-            mean      = mean.squeeze() if isinstance(mean, torch.Tensor) else [x.squeeze() for x in mean]
-            quantiles = quantiles.squeeze() if isinstance(quantiles, torch.Tensor) else [x.squeeze() for x in quantiles]
-
-        return mean, quantiles
     
     @torch.no_grad()
     def impute(
@@ -878,12 +870,8 @@ class TSICL:
             each element of the list has shape `(num_variates, context_length, len(quantile_levels))`.
         """
 
-        device = self._get_device(device)
-    
-        pred_fn = self._rollout_i
-
-        mean, quantiles = self._predict_main(
-            pred_fn             = pred_fn,
+        return self._predict_main(
+            pred_fn             = self._rollout_i,
             inputs              = inputs,
             covars              = covars,
             grid_len            = self._grid_len_imputation,
@@ -892,15 +880,10 @@ class TSICL:
             device              = device,
             denormalize         = denormalize,
             point_estimator     = point_estimator,
+            squeeze_output      = squeeze_output,
             allow_auto_complete = allow_auto_complete,
-            replace_by_gt       = replace_by_gt
+            replace_by_gt       = replace_by_gt,
         )
-
-        if squeeze_output:
-            mean      = mean.squeeze() if isinstance(mean, torch.Tensor) else [x.squeeze() for x in mean]
-            quantiles = quantiles.squeeze() if isinstance(quantiles, torch.Tensor) else [x.squeeze() for x in quantiles]
-
-        return mean, quantiles
 
     # ---------------
     # FORWARD PASS
@@ -915,9 +898,10 @@ class TSICL:
         prediction_length: int = 0,
         batch_size: int = 64,
         quantile_levels: Sequence[float] = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9),
-        device: torch.device = torch.device('cuda'),
+        device: torch.device | None = None,
         denormalize: bool = False,
         point_estimator: Literal['mean', 'median'] = 'mean',
+        squeeze_output: bool = True,
         **kwargs
     ) -> Tuple[torch.Tensor | List[torch.Tensor], torch.Tensor | List[torch.Tensor]]:
         """
@@ -968,6 +952,7 @@ class TSICL:
 
         # 0/3 INITIALIZE PIPELINE
 
+        device = self._get_device(device)
         self._device = device
 
         # get quantile indices:
@@ -1041,6 +1026,10 @@ class TSICL:
         # safety check:
         expected_len = len(inputs) // num_var if is_tensor else len(inputs)
         assert len(quantiles) == expected_len
+
+        if squeeze_output:
+            point_forecast = point_forecast.squeeze() if isinstance(point_forecast, torch.Tensor) else [x.squeeze() for x in point_forecast]
+            quantiles      = quantiles.squeeze() if isinstance(quantiles, torch.Tensor) else [x.squeeze() for x in quantiles]
         
         return point_forecast, quantiles
 
