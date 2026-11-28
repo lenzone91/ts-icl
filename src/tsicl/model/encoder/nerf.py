@@ -1,6 +1,5 @@
 from typing import Sequence
 
-import numpy as np
 import torch
 import torch.nn as nn
 
@@ -33,7 +32,8 @@ class MultiScaleNeRFEncoding(nn.Module):
         # self.bands = nn.ParameterDict(self.initialize_bands(scales))
         dict_bands = self.initialize_bands(scales)
         self.band_names = list(dict_bands.keys())
-        [self.register_buffer(key,band) for key,band in dict_bands.items()]
+        for key, band in dict_bands.items(): 
+            self.register_buffer(key, band)
 
         # Calculate output dimension
         self.out_dim = 0
@@ -69,7 +69,7 @@ class MultiScaleNeRFEncoding(nn.Module):
                     steps=self.num_freqs_per_scale,
                 )
             if self.use_pi:
-                band = band * np.pi
+                band = band * torch.pi
             bands[f"{s[j+1]}".replace('.','_')] = band
             # bands[f"{s[j+1]}"] = nn.Parameter(band, requires_grad=False)
 

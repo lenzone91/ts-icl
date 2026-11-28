@@ -144,7 +144,7 @@ class ICLearningCrossAttn(nn.Module):
         bs = len(y_train)
 
         # prepare queries:
-        x = repeat(self.target_token, "1 d -> (b T) 1 d", b=bs, T = R.shape[1]) # (bs x T, 1, d)
+        x = self.target_token.expand(bs * R.shape[1], 1, -1) # (bs x T, 1, d)
         
         # prepare keys, values (on context):
         y = self.y_encoder(y_train.float())     # (bs, T_ctx, d)
@@ -180,9 +180,9 @@ class ICLearningCrossAttn(nn.Module):
             )
 
             # if missing covar in train sequence, build attention mask:
-            if (~is_observed_mask[...,:train_size,:]).sum() > 0:
+            if not is_observed_mask[..., :train_size, :].all():
                 attn_mask_train = torch.cat([
-                    torch.ones( len(train_seq[0]),1+train_seq[1].shape[1], 1).bool().to(z.device), # (bs x T_ctx, 1+2, 1)
+                    torch.ones( len(train_seq[0]), 1 + train_seq[1].shape[1], 1, device=z.device, dtype=torch.bool), # (bs x T_ctx, 1+2, 1)
                     rearrange( is_observed_mask[..., :train_size, :], 'b c T 1 -> (b T) c 1' )     # (bs x T_ctx, C, 1)
                 ], dim = 1) # (bs x T_ctx, 1+2+C, 1)
             
@@ -192,9 +192,9 @@ class ICLearningCrossAttn(nn.Module):
                 test_seq.append( rearrange(z[:,:,train_size:,:] , 'b c t d -> (b t) c d', b = bs, t = R.shape[1] - train_size))
 
                 # if missing covar in test sequence, build attention mask:
-                if (~is_observed_mask[...,train_size:,:]).sum() > 0:
+                if not is_observed_mask[..., train_size:, :].all():
                     attn_mask_test = torch.cat([
-                        torch.ones( len(test_seq[0]),test_seq[0].shape[1], 1).bool().to(z.device),     # (bs x T_mis, 2, 1)
+                        torch.ones( len(test_seq[0]), test_seq[0].shape[1], 1, device=z.device, dtype=torch.bool),     # (bs x T_mis, 2, 1)
                         rearrange( is_observed_mask[..., train_size:, :], 'b c T 1 -> (b T) c 1' )     # (bs x T_mis, C, 1)
                     ], dim = 1) # (bs x T_mis, 2+C, 1)
 
@@ -228,7 +228,7 @@ class ICLearningCrossAttn(nn.Module):
         # update feature tensor:
         R = R + torch.cat([x_tr, x_te], dim=1)
 
-        # to tf icl: (bf16 autocast on CUDA compatible hardwaare to use FlashAttention-2):
+        # to tf icl: (bf16 autocast on CUDA compatible hardware to use FlashAttention-2):
         use_bf16 = R.device.type == "cuda" and self._bf16_supported
         with torch.autocast(device_type = R.device.type, dtype=torch.bfloat16, enabled=use_bf16):
             src = self.tf_icl(R, train_size=train_size)
