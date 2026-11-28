@@ -226,12 +226,9 @@ class TSICL:
     def _get_device(self, device: torch.device | None) -> torch.device:
 
         if not torch.cuda.is_available():
-            device = torch.device('cpu')
+            return torch.device('cpu')
 
-        if device is None:
-            device = torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
-
-        return device
+        return torch.device('cuda') if device is None else device
     
     # ---------------
     # ADAPTER UTILS
@@ -549,7 +546,7 @@ class TSICL:
         covars: List[torch.Tensor] | torch.Tensor | None = None,
         setting: Literal['imputation', 'forecasting'] = 'imputation',
         batch_size: int = 64,
-        device: torch.device = torch.device('cuda'),
+        device: torch.device | None = None,
         prediction_length: int = 0
     ) -> torch.Tensor | List[torch.Tensor]:
         """
@@ -593,7 +590,7 @@ class TSICL:
         # 1/3 INPUT ADAPTER
 
         # prepare inputs:
-        inputs, covars, num_var, num_batches, is_tensor, has_covar = self.input_adapter(
+        inputs, covars, num_var, _, _, has_covar = self.input_adapter(
             inputs     = inputs,
             covars     = covars,
             batch_size = batch_size
@@ -605,20 +602,13 @@ class TSICL:
         # allocate some space:
         all_latents = []
 
+        batch_series_c = batchify(inputs, batch_size=batch_size, device=device)
+        batch_covars   = batchify(covars, batch_size=batch_size, device=device, batch_len=len(inputs))
+
         # main loop:
-        for idx in range(num_batches):
+        for series_c, covars_idx in zip(batch_series_c, batch_covars):
 
-            # 
-            series_c = inputs[idx*batch_size:(idx+1)*batch_size] if is_tensor else inputs[idx]
             assert isinstance(series_c, torch.Tensor)
-            series_c = series_c.to(device)
-
-            if covars is not None:
-                covars_idx = covars[idx*batch_size:(idx+1)*batch_size] if is_tensor else covars[idx]
-                assert isinstance(covars_idx, torch.Tensor)
-                covars_idx = covars_idx.to(device)
-            else:
-                covars_idx = None
 
             # build context and target grids:
             grid = make_grid(grid_len, num_samples=len(series_c), device=device)
