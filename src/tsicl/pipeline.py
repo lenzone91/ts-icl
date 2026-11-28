@@ -174,13 +174,13 @@ class TSICL:
 
     def _get_quantile_indices(
         self,
-        quantile_levels: List[float]
+        quantile_levels: Sequence[float]
     ) -> List[int]:
         """Get the indices of selected quantiles in TS-ICL's output head.
 
         Parameters
         -----------
-        quantile_levels : List[float]
+        quantile_levels : Sequence[float]
             Selected quantile levels in (0, 1).
         
         Returns
@@ -191,28 +191,36 @@ class TSICL:
         Raises
         ------
         ValueError
-            If a quantile_level is not in the output distribution.
+            If `quantile_levels` is empty, contains duplicates, or has a level not in the output distribution.
         """
-        
+        if len(quantile_levels) == 0:
+            raise ValueError("`quantile_levels` must not be empty.")
+
         # get model quantiles from forecaster (same for imputer):
         start_quantile = self.forecaster.tf_icl.start_quantile
         end_quantile   = self.forecaster.tf_icl.end_quantile
         nb_quantiles   = self.forecaster.tf_icl.nb_quantiles
 
-        self.training_quantile_levels = np.linspace(
-            start_quantile * 100, 
-            end_quantile * 100, 
-            nb_quantiles
-        ).tolist()
+        self.training_quantile_levels = [
+            round(q, 6)
+            for q in np.linspace(
+                start_quantile * 100,
+                end_quantile * 100,
+                nb_quantiles,
+            ).tolist()
+        ]
 
-        quantile_levels = [100 * x for x in quantile_levels]
+        requested_levels = [round(100 * x, 6) for x in quantile_levels]
 
-        if not set(quantile_levels).issubset(self.training_quantile_levels):
+        if len(set(requested_levels)) != len(requested_levels):
+            raise ValueError(f"`quantile_levels` contains duplicate values: {quantile_levels}")
+
+        if not set(requested_levels).issubset(self.training_quantile_levels):
             raise ValueError(
                 f"Misspecified arg `quantile_levels={quantile_levels}`, should be a subset of [0.01, 0.02, ..., 0.99]"
             )
-        quantile_indices = [self.training_quantile_levels.index(q) for q in quantile_levels]
-        
+        quantile_indices = [self.training_quantile_levels.index(q) for q in requested_levels]
+
         return quantile_indices
     
     def _get_device(self, device: torch.device | None) -> torch.device:
