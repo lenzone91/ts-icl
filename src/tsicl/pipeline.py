@@ -238,7 +238,8 @@ class TSICL:
         self,
         inputs,
         covars: list | torch.Tensor | np.ndarray | None = None,
-        batch_size: int = 32
+        batch_size: int = 32,
+        prediction_length: int | None = None,
     ):
         """Preprocess raw inputs of different formats to standardized TS-ICL inputs.
         
@@ -295,28 +296,49 @@ class TSICL:
         num_batches, is_tensor, num_var, inputs = validate_target_inputs(inputs, batch_size = batch_size)
 
         # prepare covariates:
-        is_cov_tensor, covars = validate_covar_inputs(covars)
+        expected_past_lengths = (
+            [inputs.shape[1]] * (len(inputs) // num_var)
+            if isinstance(inputs, torch.Tensor)
+            else [x.shape[1] for x in inputs]
+        )
+        is_cov_tensor, covars = validate_covar_inputs(
+            covars,
+            expected_past_lengths  = expected_past_lengths,
+            expected_future_length = prediction_length,
+        )
 
         # covar setting:
         has_covar = covars is not None
 
         # small check:
         if has_covar:
-            # covars is now a tensor (bs, c, t, 1) or a list of tensors (c, t, 1)
+            # covars is now a tensor (bs, c, t, 1) or a list of tensors (1, c, t, 1)
             if isinstance(covars, torch.Tensor) and (len(covars) != len(inputs)):
-                assert (len(inputs) % len(covars)) == 0, f"covars {covars.shape} vs inputs {inputs.shape}" # pyright: ignore[reportAttributeAccessIssue]
+                if (len(inputs) % len(covars)) != 0:
+                    raise ValueError(
+                        f"Incompatible batch sizes between covars ({covars.shape}) and inputs ({inputs.shape})." # pyright: ignore[reportAttributeAccessIssue]
+                    )
                 covars = repeat(covars, 'n c t 1 -> (n b) c t 1', b = len(inputs) // len(covars))
 
             if isinstance(covars, list):
-                assert len(covars) == len(inputs)
+                if len(covars) != len(inputs):
+                    raise ValueError(
+                        f"Number of covariate samples ({len(covars)}) does not match number of target samples ({len(inputs)})."
+                    )
                 if len(covars[0]) != len(inputs[0]):
-                    assert all([len(x) != len(y) for x,y in zip(covars, inputs)])
-                    assert all([len(x) == 1 for x in covars])
-                    covars = [repeat(x, '1 c t 1 -> b c t 1', b = len(inputs[0])) for x in covars]
+                    if not all(len(x) == 1 for x in covars):
+                        raise ValueError("Incompatible covariate and target batch dimensions in list inputs.")
+                    covars = [repeat(x, '1 c t 1 -> b c t 1', b = len(y)) for x, y in zip(covars, inputs)]
 
             # safety checks:
-            assert len(covars) == len(inputs)
-            assert is_cov_tensor == is_tensor
+            if len(covars) != len(inputs):
+                raise ValueError(
+                    f"Number of covariate samples ({len(covars)}) does not match number of target samples ({len(inputs)})."
+                )
+            if is_cov_tensor != is_tensor:
+                raise ValueError(
+                    "Inconsistent alignment between `inputs` and `covars` (one has uniform sequence lengths and the other does not)."
+                )
             
 
         return inputs, covars, num_var, num_batches, is_tensor, has_covar
@@ -460,6 +482,10 @@ class TSICL:
 
         # make sure we don't exceed max context len:
         series_c = series_c[:,-lookback_len:]
+        if series_c.isnan().all(dim=1).any():
+            raise ValueError(
+                f"Context window of length {lookback_len} contains at least one sample with no observed values (all NaNs)."
+            )
 
         out = prepare_context_tensors(
             grid        = coords_c,
@@ -591,9 +617,10 @@ class TSICL:
 
         # prepare inputs:
         inputs, covars, num_var, _, _, has_covar = self.input_adapter(
-            inputs     = inputs,
-            covars     = covars,
-            batch_size = batch_size
+            inputs            = inputs,
+            covars            = covars,
+            batch_size        = batch_size,
+            prediction_length = prediction_length if prediction_length > 0 else None,
         )
         # inputs is now a tensor (bs, t, 1) or a list of tensors (1, t, 1)
 
@@ -755,9 +782,13 @@ class TSICL:
             each element of the list has shape `(num_variates, prediction_length, len(quantile_levels))`.
         """
 
-        if prediction_length <= 0:
+        if isinstance(prediction_length, bool) or not isinstance(prediction_length, int) or prediction_length <= 0:
             raise ValueError(
-                f"arg `prediction_length` should be a positive int, received {prediction_length} instead"
+                f"arg `prediction_length` should be a positive int, received {prediction_length!r} instead"
+            )
+        if context_length is not None and (isinstance(context_length, bool) or not isinstance(context_length, int) or context_length <= 0):
+            raise ValueError(
+                f"arg `context_length` should be a positive int or None, received {context_length!r} instead"
             )
         
         return self._predict_main(
@@ -975,9 +1006,10 @@ class TSICL:
 
         # prepare inputs:
         inputs, covars, num_var, num_batches, is_tensor, has_covar = self.input_adapter(
-            inputs     = inputs,
-            covars     = covars,
-            batch_size = batch_size
+            inputs            = inputs,
+            covars            = covars,
+            batch_size        = batch_size,
+            prediction_length = prediction_length if prediction_length > 0 else None,
         )
         # inputs is now a tensor (bs, t, 1) or a list of tensors (1, t, 1)
         # covars is now a tensor (bs, c, t, 1) or a list of tensors (1, c, t, 1) or None

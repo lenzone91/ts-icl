@@ -1,10 +1,26 @@
-from typing import Tuple
+from typing import Sequence, Tuple
 from warnings import warn
 
 import numpy as np
 import pandas as pd
 import torch
 from einops import rearrange
+
+
+def _to_float_tensor(x, name: str = "input") -> torch.Tensor:
+    if isinstance(x, pd.DataFrame):
+        x = x.values
+    if isinstance(x, np.ndarray):
+        if x.dtype == np.bool_ or not np.issubdtype(x.dtype, np.number):
+            raise ValueError(f"Expected numeric {name}, got numpy dtype {x.dtype}.")
+        return torch.as_tensor(x, dtype=torch.float32)
+    if isinstance(x, torch.Tensor):
+        if x.dtype == torch.bool or not (x.is_floating_point() or x.is_signed() or x.dtype == torch.uint8):
+            raise ValueError(f"Expected numeric {name}, got torch dtype {x.dtype}.")
+        return x.to(dtype=torch.float32)
+    raise ValueError(
+        f"Unsupported {name} type {type(x)}, expected `torch.Tensor`, `np.ndarray`, or `pd.DataFrame`."
+    )
 
 
 def validate_target_inputs(
@@ -30,52 +46,44 @@ def validate_target_inputs(
         Preprocessed inputs as Tensors of shape `(batch, seq_len, 1)`.
         If multiple variables to predict, all are stacked in the batch dimension.
     """
+
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
+        raise ValueError(f"Arg `batch_size` must be a positive int, received {batch_size!r} instead.")
     
     # convert list of tensors to stacked tensor, whenever possible:
     if isinstance(inputs, list):
 
+        if len(inputs) == 0:
+            raise ValueError("`inputs` list must not be empty.")
+
         # for fevbench
-        if isinstance(inputs[0], dict):
+        if any(isinstance(x, dict) for x in inputs):
+            if not all(isinstance(x, dict) for x in inputs):
+                raise ValueError("Cannot mix dict and non-dict elements in `inputs`.")
             if 'target' not in inputs[0].keys():
                 raise ValueError(
                     f"Dict input should have a 'target' key, received keys {list(inputs[0].keys())} instead"
                 )
             out, _ = _list_dict_inputs_utils(inputs, key = 'target', _future_cov_keys = []) # Tensor or list[Tensor]
-            
-        elif isinstance(inputs[0], np.ndarray):
-            # convert to list of Tensors:
-            out = [torch.as_tensor(x, dtype=torch.float32) for x in inputs]
-        
-        elif isinstance(inputs[0], pd.DataFrame):
-            # convert to list of DataFrames:
-            out = [torch.as_tensor(x.values, dtype=torch.float32) for x in inputs]
-        
         else:
-            out = inputs
-            if not isinstance(inputs[0], torch.Tensor):
-                raise ValueError(
-                    f"inputs is a list of unsupported type {type(inputs[0])}, should be one of `torch.Tensor`, `np.ndarray`, `pd.DataFrame`, or `dict`"
-                )
+            out = [_to_float_tensor(x, name="inputs") for x in inputs]
 
         # for time
         if isinstance(out, list) and isinstance(out[0], torch.Tensor):
-            if all([val.shape == out[0].shape for val in out]):
+            if all(val.shape == out[0].shape for val in out):
                 out = torch.stack(out, dim=0) # (bs, t, c)
 
-    elif isinstance(inputs, np.ndarray):
-        # convert to Tensor:
-        out = torch.as_tensor(inputs, dtype=torch.float32)
-    
     elif isinstance(inputs, pd.DataFrame):
         # convert to Tensor
-        out = torch.as_tensor(inputs.values, dtype=torch.float32).unsqueeze(-1) # (b, t, 1)
+        out = _to_float_tensor(inputs, name="inputs").unsqueeze(-1) # (b, t, 1)
+
+    elif isinstance(inputs, (np.ndarray, torch.Tensor)):
+        out = _to_float_tensor(inputs, name="inputs")
 
     else:
-        if not isinstance(inputs, torch.Tensor):
-            raise ValueError(
-                f"input type {type(inputs)} not supported, should be one of `torch.Tensor`, `np.ndarray`, `pd.DataFrame` or a `list`"
-            )
-        out = inputs
+        raise ValueError(
+            f"input type {type(inputs)} not supported, should be one of `torch.Tensor`, `np.ndarray`, `pd.DataFrame` or a `list`"
+        )
 
     # case 1: batched tensor:
     is_tensor = True
@@ -85,11 +93,16 @@ def validate_target_inputs(
         out, num_var = _check_input_dim(out, has_batch_dim = True)      # (bs, t, 1)
         num_batches  = (len(out) + batch_size - 1) // batch_size
 
-    # case 2: list of 1D tensors (irregular lengths):
+    # case 2: list of tensors (irregular lengths):
     elif isinstance(out, list):
-        out = [_check_input_dim(x, has_batch_dim = False) for x in out] # [(c, t, 1), (c, t, 1), ...]
-        num_var = out[0][1]
-        out     = [x[0] for x in out]
+        checked = [_check_input_dim(x, has_batch_dim = False) for x in out] # [(c, t, 1), (c, t, 1), ...]
+        num_vars = [x[1] for x in checked]
+        if len(set(num_vars)) != 1:
+            raise ValueError(
+                f"All elements in `inputs` list must have the same number of variates, received {num_vars}."
+            )
+        num_var = num_vars[0]
+        out     = [x[0] for x in checked]
 
         num_batches = len(out)
         is_tensor   = False
@@ -126,6 +139,13 @@ def _check_input_dim(
     ValueError
         If a one of the samples has no observation (full of NaNs)
     """
+
+    x = _to_float_tensor(x, name="input")
+
+    if x.ndim == 0 or x.numel() == 0:
+        raise ValueError(
+            f"Input tensor of shape {tuple(x.shape)} must be non-empty and at least 1D."
+        )
     
     if x.ndim == 1:
         x = x.unsqueeze(0).unsqueeze(-1) # (1, t, 1)
@@ -134,7 +154,10 @@ def _check_input_dim(
         x = x.unsqueeze(dim) # (b, t, 1)
 
     if x.ndim != 3:
-        raise ValueError("Expected 3D tensor")
+        raise ValueError(f"Expected 1D-3D tensor, got {x.ndim}D tensor of shape {tuple(x.shape)}.")
+
+    if torch.isinf(x).any():
+        raise ValueError("Input tensor contains infinite values (inf / -inf).")
 
     # channel independence --> channel in batch dim:
     num_var = x.shape[-1]
@@ -156,23 +179,31 @@ def _list_dict_inputs_utils(
     _future_cov_keys: list
 ) -> Tuple[torch.Tensor | list | None, list]:
 
+    if not all(isinstance(d, dict) and key in d for d in list_inputs):
+        raise ValueError(f"All dict samples must contain the '{key}' key.")
+
     first_input = list_inputs[0]
-    assert isinstance(first_input, dict)
-    assert isinstance(first_input[key], dict) or isinstance(first_input[key], torch.Tensor) or isinstance(first_input[key], np.ndarray)
-    assert all([key in d for d in list_inputs])
 
     # handle 'target':
-    if isinstance(first_input[key], torch.Tensor) or isinstance(first_input[key], np.ndarray):
-        if all([d[key].shape == list_inputs[0][key].shape for d in list_inputs]):
-            out = torch.stack([torch.as_tensor(d[key], dtype=torch.float32) for d in list_inputs]) # (bs, ...)
+    if key == 'target':
+        tensors = [_to_float_tensor(d[key], name="target") for d in list_inputs]
+        if all(t.shape == tensors[0].shape for t in tensors):
+            out = torch.stack(tensors) # (bs, ...)
         else:
-            out = [torch.as_tensor(d[key], dtype=torch.float32) for d in list_inputs]
+            out = tensors
 
     # handle 'past_covariates' and 'future_covariates'
-    else:       
+    else:
+        if not all(isinstance(d[key], dict) for d in list_inputs):
+            raise ValueError(f"Expected '{key}' values to be dicts for all samples.")
+
         list_keys = list(first_input[key].keys())
         
         if len(list_keys) == 0:
+            if any(len(d[key]) > 0 for d in list_inputs):
+                raise ValueError(
+                    "Expected all samples in `covars` dicts to have identical covariate keys."
+                )
             return None, _future_cov_keys
         
         if len(_future_cov_keys) > 0:
@@ -180,44 +211,38 @@ def _list_dict_inputs_utils(
         if key == 'future_covariates':
             _future_cov_keys = list_keys
         
-        if not all([all([k in d[key] for k in list_keys]) for d in list_inputs]):
+        if not all(all(k in d[key] for k in list_keys) for d in list_inputs):
             raise ValueError(
-                f"Expected all samples in `covars` dicts to have identical covariate keys."
+                "Expected all samples in `covars` dicts to have identical covariate keys."
             )
         
+        out = []
         for d in list_inputs:
+            cov_tensors = []
             for k in list_keys:
-                t = torch.as_tensor(d[key][k], dtype=torch.float32)
-                if not (t.ndim == 1 or (t.ndim == 2 and 1 in t.shape)):
-                    raise ValueError("Expected covariates in a dict to be 1D Tensors.")
-
-        # for a given sample, concatenate all covariates in a single tensor:
-        try:
-            out = [
-                torch.stack(
-                    [
-                        torch.as_tensor(d[key][k], dtype=torch.float32).reshape(-1)
-                        for k in list_keys
-                    ],
-                    dim=0,  # (c, t)
-                ).unsqueeze(-1)  # (c, t, 1)
-                for d in list_inputs
-            ]
-        except Exception:
-            raise ValueError(
-                "For a given sample, all covariates should be aligned and of the same length, \
-                    not the case here: shapes. Check `covars` arg."
-            )
+                t = _to_float_tensor(d[key][k], name=f"{key}['{k}']")
+                if t.numel() == 0 or not (t.ndim == 1 or (t.ndim == 2 and 1 in t.shape)):
+                    raise ValueError("Expected covariates in a dict to be non-empty 1D Tensors.")
+                cov_tensors.append(t.reshape(-1))
+            try:
+                out.append(torch.stack(cov_tensors, dim=0).unsqueeze(-1))  # (c, t, 1)
+            except Exception as err:
+                raise ValueError(
+                    "For a given sample, all covariates should be aligned and of the same length. "
+                    "Check `covars` arg."
+                ) from err
         
-        # if all samples have the same covariate length, concat along time dimension:
-        if all([x.shape == out[0].shape for x in out]):
+        # if all samples have the same covariate length, concat along batch dimension:
+        if all(x.shape == out[0].shape for x in out):
             out = torch.stack(out, dim = 0) # (bs, c, t, 1)
 
     return out, _future_cov_keys
 
 
 def validate_covar_inputs(
-    covars: list | torch.Tensor | np.ndarray | None
+    covars: list | torch.Tensor | np.ndarray | None,
+    expected_past_lengths: Sequence[int] | None = None,
+    expected_future_length: int | None = None,
 ) -> Tuple[bool, list | torch.Tensor | None]:
     """Check dims and standardize all covariate tensor shapes.
 
@@ -226,6 +251,10 @@ def validate_covar_inputs(
     covars : list | torch.Tensor | np.ndarray | None
         Covariates of shape `(T, C)` or `(C, T, 1)`
         (possibly with an extra batch dimension)
+    expected_past_lengths : Sequence[int], optional
+        Expected per-sample historical lengths when validating dict covariates.
+    expected_future_length : int, optional
+        Expected horizon length when validating dict future covariates.
 
     Returns
     -------
@@ -238,18 +267,18 @@ def validate_covar_inputs(
     if covars is None:
         return True, None
     
-    if isinstance(covars, np.ndarray):
-        covars = torch.as_tensor(covars, dtype=torch.float32)
+    if isinstance(covars, (np.ndarray, torch.Tensor)):
+        covars = _to_float_tensor(covars, name="covars")
 
-    if isinstance(covars, list):
+    elif isinstance(covars, list):
 
-        if isinstance(covars[0], np.ndarray):
-            covars = [torch.as_tensor(x, dtype=torch.float32) for x in covars]
-        
-        elif isinstance(covars[0], pd.DataFrame):
-            covars = [torch.as_tensor(x.values, dtype=torch.float32) for x in covars]
+        if len(covars) == 0:
+            raise ValueError("`covars` list must not be empty.")
 
-        elif isinstance(covars[0], dict):
+        if any(isinstance(x, dict) for x in covars):
+
+            if not all(isinstance(x, dict) for x in covars):
+                raise ValueError("Cannot mix dict and non-dict elements in `covars`.")
 
             _future_cov_keys = []
 
@@ -273,6 +302,34 @@ def validate_covar_inputs(
             if past_covars is None:
                 return True, None
 
+            if expected_past_lengths is not None:
+                past_lens = (
+                    [past_covars.shape[-2]] * len(past_covars)
+                    if isinstance(past_covars, torch.Tensor)
+                    else [x.shape[-2] for x in past_covars]
+                )
+                if len(past_lens) != len(expected_past_lengths):
+                    raise ValueError(
+                        f"Number of covariate samples ({len(past_lens)}) does not match number of target samples ({len(expected_past_lengths)})."
+                    )
+                for idx, (p_len, exp_len) in enumerate(zip(past_lens, expected_past_lengths)):
+                    if p_len != exp_len:
+                        raise ValueError(
+                            f"Past covariate length {p_len} does not match target context length {exp_len} for sample {idx}."
+                        )
+
+            if expected_future_length is not None and future_covars is not None:
+                future_lens = (
+                    [future_covars.shape[-2]] * len(future_covars)
+                    if isinstance(future_covars, torch.Tensor)
+                    else [x.shape[-2] for x in future_covars]
+                )
+                for idx, f_len in enumerate(future_lens):
+                    if f_len != expected_future_length:
+                        raise ValueError(
+                            f"Future covariate length {f_len} does not match prediction_length {expected_future_length} for sample {idx}."
+                        )
+
             if future_covars is None:
                 covars = past_covars
             elif isinstance(past_covars, torch.Tensor) and isinstance(future_covars, torch.Tensor):
@@ -294,35 +351,64 @@ def validate_covar_inputs(
                 ] # list of (c, t, 1)
 
         else:
-            if not isinstance(covars[0], torch.Tensor):
-                raise RuntimeError(
-                    f"Was given a covariate of unsupported type {type(covars[0])}"
-                )
+            covars = [_to_float_tensor(x, name="covars") for x in covars]
 
-        if isinstance(covars, list) and all([val.shape == covars[0].shape for val in covars]):
+        if isinstance(covars, list) and all(val.shape == covars[0].shape for val in covars):
             covars = torch.stack(covars, dim=0) # (bs, T, c) or (bs, c, T, 1)
+
+    else:
+        raise ValueError(
+            f"Unsupported type {type(covars)}"
+        )
 
     # case 1: batched tensor:
     is_cov_tensor = True
     if isinstance(covars, torch.Tensor):
+        if covars.ndim == 0 or covars.numel() == 0:
+            raise ValueError(
+                f"Covariate tensor of shape {tuple(covars.shape)} must be non-empty and 1D-4D."
+            )
+        if torch.isinf(covars).any():
+            raise ValueError("Covariate tensor contains infinite values (inf / -inf).")
         if covars.ndim == 1:
             covars = rearrange(covars, 't -> 1 1 t 1') # (bs, c, t, 1)
         elif covars.ndim == 2:
             covars = rearrange(covars, 'b t -> b 1 t 1') # (bs, c, t, 1)
         elif covars.ndim == 3:
             covars = rearrange(covars, 'b t c -> b c t 1') # (bs, c, t, 1)
-        elif covars.ndim == 4:
-            assert covars.shape[-1] == 1 # (bs, c, t, 1)
+        elif covars.ndim == 4 and covars.shape[-1] == 1:
+            pass # already (bs, c, t, 1)
+        else:
+            raise ValueError(
+                f"Expected 1D-4D covariate tensor (with last dim 1 if 4D), got shape {tuple(covars.shape)}."
+            )
 
-    # case 2: list of 1D tensors (irregular lengths):
+    # case 2: list of tensors (irregular lengths):
     elif isinstance(covars, list):
-        if covars[0].ndim == 1:
-            covars = [rearrange(x, 't -> 1 1 t 1') for x in covars] # [(1, c, t, 1), (1, c, t, 1), ...]
-        elif covars[0].ndim == 2:
-            covars = [rearrange(x, 't c -> 1 c t 1') for x in covars] # [(1, c, t, 1), (1, c, t, 1), ...]
-        elif covars[0].ndim == 3:
-            assert covars[0].shape[-1] == 1
-            covars = [rearrange(x, 'c t 1 -> 1 c t 1') for x in covars] # [(1, c, t, 1), (1, c, t, 1), ...]
+        standardized = []
+        for x in covars:
+            if x.ndim == 0 or x.numel() == 0:
+                raise ValueError(
+                    f"Covariate tensor of shape {tuple(x.shape)} must be non-empty and 1D-3D."
+                )
+            if torch.isinf(x).any():
+                raise ValueError("Covariate tensor contains infinite values (inf / -inf).")
+            if x.ndim == 1:
+                standardized.append(rearrange(x, 't -> 1 1 t 1'))
+            elif x.ndim == 2:
+                standardized.append(rearrange(x, 't c -> 1 c t 1'))
+            elif x.ndim == 3 and x.shape[-1] == 1:
+                standardized.append(rearrange(x, 'c t 1 -> 1 c t 1'))
+            else:
+                raise ValueError(
+                    f"Expected 1D-3D covariate tensor in list (with last dim 1 if 3D), got shape {tuple(x.shape)}."
+                )
+        num_covs = [x.shape[1] for x in standardized]
+        if len(set(num_covs)) != 1:
+            raise ValueError(
+                f"All elements in `covars` list must have the same number of covariates, received {num_covs}."
+            )
+        covars = standardized
         is_cov_tensor = False
 
     else:
