@@ -279,10 +279,20 @@ class TSICL:
         """
         
         # make sure covariates are in covars:
-        if isinstance(inputs, list) and isinstance(inputs[0], dict):
-            has_covar_keys = any([k in inputs[0] for k in ('past_covariates', 'future_covariates')])
+        if isinstance(inputs, list) and len(inputs) > 0 and isinstance(inputs[0], dict):
+            has_covar_keys = any(
+                k in d for d in inputs for k in ('past_covariates', 'future_covariates')
+            )
             if has_covar_keys:
-                covars = [{k:v for k,v in x.items() if k != 'target'} for x in inputs]
+                if covars is not None:
+                    raise ValueError(
+                        "Covariates were provided both in `inputs` dicts and via the `covars` argument."
+                    )
+                if any('past_covariates' in d for d in inputs) and not all('past_covariates' in d for d in inputs):
+                    raise ValueError(
+                        "Inconsistent covariate keys across `inputs` dicts: some samples provide 'past_covariates' and others do not."
+                    )
+                covars = [{k: v for k, v in x.items() if k != 'target'} for x in inputs]
 
         # prepare inputs (targets):
         num_batches, is_tensor, num_var, inputs = validate_target_inputs(inputs, batch_size = batch_size)
@@ -297,7 +307,7 @@ class TSICL:
         if has_covar:
             # covars is now a tensor (bs, c, t, 1) or a list of tensors (c, t, 1)
             if isinstance(covars, torch.Tensor) and (len(covars) != len(inputs)):
-                assert (len(inputs) % len(covars)) == 0, print('covars {} vs inputs {}'.format(covars.shape, inputs.shape)) # pyright: ignore[reportAttributeAccessIssue]
+                assert (len(inputs) % len(covars)) == 0, f"covars {covars.shape} vs inputs {inputs.shape}" # pyright: ignore[reportAttributeAccessIssue]
                 covars = repeat(covars, 'n c t 1 -> (n b) c t 1', b = len(inputs) // len(covars))
 
             if isinstance(covars, list):
