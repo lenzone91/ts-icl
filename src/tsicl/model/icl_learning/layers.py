@@ -61,27 +61,21 @@ class MultiheadAttention(nn.Module):
 
         batch_size, seq_len, embed_dim = x.shape
 
-        # Projection conjointe Q, K, V : (B, T, E) -> 3 x (B, nh, T, hs)
-        q, k, v = F.linear(x, self.in_proj_weight, self.in_proj_bias).chunk(3, dim=-1)
-        q = q.view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
-        k = k.view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
-        v = v.view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        # Q on everything, K and V only on context [:train_size]
+        w_q, w_kv = self.in_proj_weight.split([embed_dim, 2 * embed_dim], dim=0)
+        b_q, b_kv = self.in_proj_bias.split([embed_dim, 2 * embed_dim], dim=0)
+
+        q = F.linear(x, w_q, b_q).view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        k_ctx, v_ctx = F.linear(x[:, :train_size], w_kv, b_kv).chunk(2, dim=-1)
+        k_ctx = k_ctx.view(batch_size, train_size, self.num_heads, self.head_dim).transpose(1, 2)
+        v_ctx = v_ctx.view(batch_size, train_size, self.num_heads, self.head_dim).transpose(1, 2)
 
         dropout_p = self.dropout if self.training else 0.0
 
-        # Le contexte ([:train_size]) s'observe lui-même
-        k_ctx = k[:, :, :train_size, :]
-        v_ctx = v[:, :, :train_size, :]
-        attn_ctx = F.scaled_dot_product_attention(q[:, :, :train_size, :], k_ctx, v_ctx, dropout_p=dropout_p)
-
-        # Les cibles ([train_size:]) observent uniquement le contexte
-        if train_size < seq_len:
-            attn_tgt = F.scaled_dot_product_attention(q[:, :, train_size:, :], k_ctx, v_ctx, dropout_p=dropout_p)
-            attn = torch.cat([attn_ctx, attn_tgt], dim=2)
-        else:
-            attn = attn_ctx
-
-        # Fusion des têtes + projection de sortie
+        # each token (context + target) only watch context (k_ctx, v_ctx)
+        attn = F.scaled_dot_product_attention(q, k_ctx, v_ctx, dropout_p=dropout_p)
+        
+        # Head merging + output projection
         attn = attn.transpose(1, 2).contiguous().view(batch_size, seq_len, embed_dim)
         return self.out_proj(attn)
 
