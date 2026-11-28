@@ -5,13 +5,12 @@ from warnings import warn
 import numpy as np
 import torch
 from einops import rearrange, repeat
-from huggingface_hub import hf_hub_download
-from huggingface_hub.errors import LocalEntryNotFoundError
 from hydra.utils import instantiate
 
 from .model.network import TSICLNetwork
 from .utils import batchify, complete_nans, make_grid
-from .utils.data_adapter import validate_covar_inputs, validate_target_inputs
+from .utils.checkpoint import load_checkpoint
+from .utils.data_adapter import adapt_inputs
 from .utils.scaler import CustomStandardScaler
 from .utils.task_utils import prepare_context_tensors
 
@@ -67,108 +66,37 @@ class TSICL:
     # CORE UTILS
     # ---------------
     
-    def _load_model(
-        self
-    ) -> None:
-        """Load a model from a given path or download it if not available.
+    def _load_model(self) -> None:
+        """Load the checkpoint, instantiate forecaster/imputer, and restore weights."""
+        checkpoint = load_checkpoint(
+            model_path=self.model_path,
+            checkpoint_version=self.checkpoint_version,
+            allow_auto_download=self.allow_auto_download,
+            hf_repo_id=self.hf_repo_id,
+        )
 
-        Credits: TabICL repo, https://github.com/soda-inria/tabicl/blob/main/src/tabicl/_sklearn/regressor.py
-
-        It uses `model_path`, `checkpoint_version`, and `hf_repo_id` to determine the source.
-         - If `model_path` is specified and exists, it's used directly.
-         - If `model_path` is specified but doesn't exist (and auto-download is enabled),
-           the version specified by `checkpoint_version` is downloaded to `model_path`.
-         - If `model_path` is None, the version specified by `checkpoint_version` is downloaded
-           from Hugging Face Hub and cached in the default Hugging Face cache directory.
-
-        Raises
-        ------
-        AssertionError
-            If the checkpoint doesn't contain the required 'config' or 'state_dict' keys.
-
-        ValueError
-            If a checkpoint cannot be found or downloaded based on the settings.
-        """
-
-        hf_repo_id = self.hf_repo_id
-        filename = self.checkpoint_version
-
-        if self.model_path is None:
-            try:
-                model_path = Path(
-                    hf_hub_download(
-                        repo_id=hf_repo_id,
-                        filename=filename,
-                        local_files_only=True,
-                    )
-                )
-            except LocalEntryNotFoundError:
-                if not self.allow_auto_download:
-                    raise ValueError(
-                        f"Checkpoint '{filename}' not cached and automatic download is disabled.\n"
-                        f"Set allow_auto_download=True to download the checkpoint from Hugging Face Hub ({hf_repo_id})."
-                    )
-                print(f"Checkpoint '{filename}' not cached.\n Downloading from Hugging Face Hub ({hf_repo_id}).\n")
-                model_path = Path(hf_hub_download(repo_id=hf_repo_id, filename=filename))
-        else:
-            model_path = Path(self.model_path)
-            if not model_path.exists():
-                if not self.allow_auto_download:
-                    raise ValueError(
-                        f"Checkpoint not found at '{model_path}' and automatic download is disabled.\n"
-                        f"Either provide a valid checkpoint path, or set allow_auto_download=True to download "
-                        f"'{filename}' from Hugging Face Hub ({hf_repo_id})."
-                    )
-                print(
-                    f"Checkpoint not found at '{model_path}'.\n"
-                    f"Downloading '{filename}' from Hugging Face Hub ({hf_repo_id}) to this location.\n"
-                )
-                model_path.parent.mkdir(parents=True, exist_ok=True)
-                cache_path = hf_hub_download(
-                    repo_id=hf_repo_id,
-                    filename=filename,
-                    local_dir=model_path.parent,
-                )
-                Path(cache_path).rename(model_path)
-
-        checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
-        
-        assert "config" in checkpoint, "The checkpoint doesn't contain the model configuration."
-
-        # instantiate models:
-        self.model_config = checkpoint['config']
-
-        #temp
-        if "encoder" in self.model_config:
-            for k in ("include_pos_in_value", "use_kl", "headwise_attn_output_gate", "decoder_ff", "encode_geo", "bottleneck_index"):
-                if k in self.model_config["encoder"]:
-                    del self.model_config["encoder"][k]
-        if "head" in self.model_config:
-            for k in ("quantile_median", "norm_first"):
-                if k in self.model_config["head"]:
-                    del self.model_config["head"][k]
-
+        self.model_config = checkpoint["config"]
         self.forecaster: TSICLNetwork = instantiate(self.model_config)
         self.imputer: TSICLNetwork = instantiate(self.model_config)
 
         # context / target lengths:
-        self.max_context_length: int = self.model_config['max_context_len']
-        self.max_target_length: int  = self.model_config['max_target_len']
+        self.max_context_length: int = self.model_config["max_context_len"]
+        self.max_target_length: int = self.model_config["max_target_len"]
 
         # grid lengths:
-        self._grid_len_imputation  = self.max_context_length
+        self._grid_len_imputation = self.max_context_length
         self._grid_len_forecasting = self.max_context_length + self.max_target_length
 
         # load weights:
-        if 'forecaster' in checkpoint:
-            self.forecaster.load_state_dict(checkpoint['forecaster'])
+        if "forecaster" in checkpoint:
+            self.forecaster.load_state_dict(checkpoint["forecaster"])
         else:
             print("The checkpoint doesn't contain the forecaster state, init as a random model")
-        if 'imputer' in checkpoint:
-            self.imputer.load_state_dict(checkpoint['imputer'])
+        if "imputer" in checkpoint:
+            self.imputer.load_state_dict(checkpoint["imputer"])
         else:
             print("The checkpoint doesn't contain the imputer state, init as a random model")
-        
+
         self.forecaster.eval()
         self.imputer.eval()
 
@@ -224,12 +152,12 @@ class TSICL:
         return quantile_indices
     
     def _get_device(self, device: torch.device | None) -> torch.device:
-
+        """Resolve the inference device, falling back to CPU when CUDA is unavailable."""
         if not torch.cuda.is_available():
             return torch.device('cpu')
 
         return torch.device('cuda') if device is None else device
-    
+
     # ---------------
     # ADAPTER UTILS
     # ---------------
@@ -241,114 +169,27 @@ class TSICL:
         batch_size: int = 32,
         prediction_length: int | None = None,
     ):
-        """Preprocess raw inputs of different formats to standardized TS-ICL inputs.
-        
-        Parameters
-        ----------
-        inputs
-            See `TSICL.impute` or `TSICL.forecast`.
-        
-        covars : optional
-            See `TSICL.impute` or `TSICL.forecast`.
-        
-        batch_size : int
-            The mini batch size used for prediction.
+        """Preprocess raw target and covariate inputs into standardized TS-ICL tensors.
 
-        Returns
-        -------
-        inputs : List[torch.Tensor] or torch.Tensor
-            Preprocessed inputs as Tensors of shape `(batch, seq_len, 1)`.
-            If multiple variables to predict, all are stacked in the batch dimension.
-
-        covars : List[torch.Tensor] or torch.Tensor or None
-            Preprocessed covariates, if any, of shape `(batch, num_covariates, covar_seq_len, 1)`.
-
-        num_var : int
-            Number of target variables now hidden in batch dimension.
-        
-        num_batches : int
-            The total number of mini batches to process.
-        
-        is_tensor : bool
-            Whether the returned inputs are torch Tensor.
-
-        has_covar : bool
-            Whether the returned inputs have covariates.
+        Delegates to `tsicl.utils.data_adapter.adapt_inputs`.
         """
-        
-        # make sure covariates are in covars:
-        if isinstance(inputs, list) and len(inputs) > 0 and isinstance(inputs[0], dict):
-            has_covar_keys = any(
-                k in d for d in inputs for k in ('past_covariates', 'future_covariates')
-            )
-            if has_covar_keys:
-                if covars is not None:
-                    raise ValueError(
-                        "Covariates were provided both in `inputs` dicts and via the `covars` argument."
-                    )
-                if any('past_covariates' in d for d in inputs) and not all('past_covariates' in d for d in inputs):
-                    raise ValueError(
-                        "Inconsistent covariate keys across `inputs` dicts: some samples provide 'past_covariates' and others do not."
-                    )
-                covars = [{k: v for k, v in x.items() if k != 'target'} for x in inputs]
-
-        # prepare inputs (targets):
-        num_batches, is_tensor, num_var, inputs = validate_target_inputs(inputs, batch_size = batch_size)
-
-        # prepare covariates:
-        expected_past_lengths = (
-            [inputs.shape[1]] * (len(inputs) // num_var)
-            if isinstance(inputs, torch.Tensor)
-            else [x.shape[1] for x in inputs]
+        return adapt_inputs(
+            inputs=inputs,
+            covars=covars,
+            batch_size=batch_size,
+            prediction_length=prediction_length,
         )
-        is_cov_tensor, covars = validate_covar_inputs(
-            covars,
-            expected_past_lengths  = expected_past_lengths,
-            expected_future_length = prediction_length,
-        )
-
-        # covar setting:
-        has_covar = covars is not None
-
-        # small check:
-        if has_covar:
-            # covars is now a tensor (bs, c, t, 1) or a list of tensors (1, c, t, 1)
-            if isinstance(covars, torch.Tensor) and (len(covars) != len(inputs)):
-                if (len(inputs) % len(covars)) != 0:
-                    raise ValueError(
-                        f"Incompatible batch sizes between covars ({covars.shape}) and inputs ({inputs.shape})." # pyright: ignore[reportAttributeAccessIssue]
-                    )
-                covars = repeat(covars, 'n c t 1 -> (n b) c t 1', b = len(inputs) // len(covars))
-
-            if isinstance(covars, list):
-                if len(covars) != len(inputs):
-                    raise ValueError(
-                        f"Number of covariate samples ({len(covars)}) does not match number of target samples ({len(inputs)})."
-                    )
-                if len(covars[0]) != len(inputs[0]):
-                    if not all(len(x) == 1 for x in covars):
-                        raise ValueError("Incompatible covariate and target batch dimensions in list inputs.")
-                    covars = [repeat(x, '1 c t 1 -> b c t 1', b = len(y)) for x, y in zip(covars, inputs)]
-
-            # safety checks:
-            if len(covars) != len(inputs):
-                raise ValueError(
-                    f"Number of covariate samples ({len(covars)}) does not match number of target samples ({len(inputs)})."
-                )
-            if is_cov_tensor != is_tensor:
-                raise ValueError(
-                    "Inconsistent alignment between `inputs` and `covars` (one has uniform sequence lengths and the other does not)."
-                )
-            
-
-        return inputs, covars, num_var, num_batches, is_tensor, has_covar
 
     # ---------------
     # TASK UTILS
     # ---------------
 
     def _impute_covariates(self, covariates: torch.Tensor) -> torch.Tensor:
-        """Impute missing values channel-by-channel in a covariate tensor `(bs, C, T, 1)`."""
+        """Impute missing values channel-by-channel in a covariate tensor `(bs, C, T, 1)`.
+
+        Processes each covariate channel separately so batch-level `min_missing` statistics
+        in `prepare_context_tensors` remain independent across channels.
+        """
         imputed_channels = []
         for c in range(covariates.shape[-3]):
             imputed_c, _ = self.impute(
@@ -1077,7 +918,11 @@ class TSICL:
         allow_covar_forecast: bool = False,
         context_length: int | None = None,
     ) -> torch.Tensor:
-        """Forecasting wrapper.
+        """Forecasting rollout wrapper.
+
+        Runs a single forward pass when `prediction_length <= max_target_length`, or
+        autoregressively rolls out chunks of `max_target_length` using predicted means
+        to extend the context (and slicing/padding covariates accordingly).
 
         Returns
         -------
@@ -1192,6 +1037,9 @@ class TSICL:
         replace_by_gt: bool = False
     ) -> torch.Tensor:
         """Imputation wrapper.
+
+        Validates that the input fits within `max_context_length` and runs a single
+        imputation forward pass over the full series grid.
 
         Returns
         -------
