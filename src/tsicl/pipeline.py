@@ -1105,9 +1105,7 @@ class TSICL:
                 
                 covar_past    = covariates[...,:series_c.shape[-2],:]
                 covar_horizon = covariates[...,series_c.shape[-2]:,:] if covar_on_future else \
-                    torch.nan * torch.ones(*covariates.shape[:-2], prediction_length, 1).to(covariates.device)
-                
-                covariates_ii = covariates[...,:series_c.shape[-2]+self.max_target_length,:] if covar_on_future else covariates
+                    torch.full((*covariates.shape[:-2], prediction_length, 1), torch.nan, device=covariates.device, dtype=covariates.dtype)
 
             for ii in range(n_rollouts):
 
@@ -1206,9 +1204,6 @@ class TSICL:
                 cannot handle series of len {context_length}. \
                 Rollout will be implemented in a future version."
             )
-
-            # n_rollouts = context_length // self.max_context_length + int(context_length % self.max_context_length > 0)
-            # yhat = []
 
         else:
 
