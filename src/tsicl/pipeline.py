@@ -336,6 +336,7 @@ class TSICL:
         covariates: torch.Tensor | None = None,
         allow_auto_complete: bool = False,
         allow_covar_forecast: bool = False,
+        context_length: int | None = None,
         **kwargs
     ) -> Dict[str, torch.Tensor]:
         """Extract context and target tensors of the forecasting task.
@@ -403,7 +404,12 @@ class TSICL:
         has_covar       = isinstance(covariates, torch.Tensor)
         covar_on_future = False
 
-        lookback_len = min(series_c.shape[1], self.this_context_length)
+        effective_context_len = (
+            self.max_context_length
+            if context_length is None
+            else min(self.max_context_length, context_length)
+        )
+        lookback_len = min(series_c.shape[1], effective_context_len)
 
         grid_threshold = self.max_context_length
         coords_c = grid[:,(grid_threshold-lookback_len):grid_threshold]
@@ -412,15 +418,15 @@ class TSICL:
         # handle covar:
         if has_covar:
 
+            # safety check (both past-only and fully-observed lengths):
+            if covariates.shape[-2] not in (series_c.shape[-2], series_c.shape[-2] + horizon_len):
+                raise ValueError(
+                    f"Covariate of seq len {covariates.shape[-2]} does not match "
+                    f"context len {series_c.shape[-2]} or context+horizon len {series_c.shape[-2] + horizon_len}"
+                )
+
             # determine whether the covariates are past-only or fully-observed:
             covar_on_future = covariates.shape[-2] > series_c.shape[-2]
-
-            # safety check:
-            if covar_on_future:
-                if covariates.shape[-2] != horizon_len + series_c.shape[-2]:
-                    raise ValueError(
-                        f"Covariate of seq len {covariates.shape[-2]} does not match context+horizon len {horizon_len + series_c.shape[-2]}"
-                    )
 
             # get covariates on the horizon only:
             covar_t = covariates[..., -horizon_len:, :] if covar_on_future else None
@@ -438,6 +444,7 @@ class TSICL:
                     inputs            = rearrange(covariates_c, 'b c t 1 -> b t c'),
                     prediction_length = horizon_len,
                     batch_size        = len(covariates_c),
+                    context_length    = effective_context_len,
                     device            = self._device,
                     denormalize       = True,
                     point_estimator   = 'median',
@@ -595,8 +602,6 @@ class TSICL:
         
         # define grid length:
         grid_len = self._grid_len_imputation if setting == 'imputation' else self._grid_len_forecasting
-
-        self.this_context_length = self.max_context_length
         
         # 1/3 INPUT ADAPTER
 
@@ -782,11 +787,6 @@ class TSICL:
 
         pred_fn = self._rollout_f
 
-        if context_length is None:
-            self.this_context_length = self.max_context_length
-        else:
-            self.this_context_length = min(self.max_context_length, context_length)
-
         mean, quantiles = self._predict_main(
             pred_fn              = pred_fn,
             inputs               = inputs,
@@ -799,7 +799,8 @@ class TSICL:
             denormalize          = denormalize,
             point_estimator      = point_estimator,
             allow_auto_complete  = allow_auto_complete,
-            allow_covar_forecast = allow_covar_forecast
+            allow_covar_forecast = allow_covar_forecast,
+            context_length       = context_length,
         )
         if squeeze_output:
             mean      = mean.squeeze() if isinstance(mean, torch.Tensor) else [x.squeeze() for x in mean]
@@ -1080,7 +1081,8 @@ class TSICL:
         prediction_length: int,
         denormalize: bool,
         allow_auto_complete: bool = False,
-        allow_covar_forecast: bool = False
+        allow_covar_forecast: bool = False,
+        context_length: int | None = None,
     ) -> torch.Tensor:
         """Forecasting wrapper.
 
@@ -1103,12 +1105,14 @@ class TSICL:
             if isinstance(covariates, torch.Tensor):
 
                 covar_len = covariates.shape[-2]
-                # determine whether the covariates are past-only or fully-observed:
+                if covar_len not in (series_c.shape[-2], series_c.shape[-2] + prediction_length):
+                    raise ValueError(
+                        f"Covariate of seq len {covar_len} does not match "
+                        f"context len {series_c.shape[-2]} or context+horizon len {series_c.shape[-2] + prediction_length}"
+                    )
 
+                # determine whether the covariates are past-only or fully-observed:
                 covar_on_future = covar_len > series_c.shape[-2]
-                # safety check:
-                if covar_on_future:
-                    assert covar_len == prediction_length + series_c.shape[-2]
                 
                 covar_past    = covariates[...,:series_c.shape[-2],:]
                 covar_horizon = covariates[...,series_c.shape[-2]:,:] if covar_on_future else \
@@ -1142,7 +1146,8 @@ class TSICL:
                     denormalize          = True,
                     save_scaler          = (ii==0),
                     allow_auto_complete  = allow_auto_complete,
-                    allow_covar_forecast = allow_covar_forecast       
+                    allow_covar_forecast = allow_covar_forecast,
+                    context_length       = context_length,
                 )
 
                 yhat.append(yhat_ii)
@@ -1178,7 +1183,8 @@ class TSICL:
                 denormalize          = denormalize,
                 save_scaler          = not denormalize,
                 allow_auto_complete  = allow_auto_complete,
-                allow_covar_forecast = allow_covar_forecast
+                allow_covar_forecast = allow_covar_forecast,
+                context_length       = context_length,
             )
             
         return yhat
