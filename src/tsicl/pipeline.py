@@ -328,6 +328,23 @@ class TSICL:
     # TASK UTILS
     # ---------------
 
+    def _impute_covariates(self, covariates: torch.Tensor) -> torch.Tensor:
+        """Impute missing values channel-by-channel in a covariate tensor `(bs, C, T, 1)`."""
+        imputed_channels = []
+        for c in range(covariates.shape[-3]):
+            imputed_c, _ = self.impute(
+                inputs          = covariates[..., c, :, :],
+                batch_size      = len(covariates),
+                device          = self._device,
+                denormalize     = True,
+                point_estimator = 'median',
+                replace_by_gt   = True,
+                squeeze_output  = False,
+            )  # (b, 1, t, 1)
+            assert isinstance(imputed_c, torch.Tensor)
+            imputed_channels.append(imputed_c)
+        return torch.cat(imputed_channels, dim=1).to(covariates.device)
+
     def _get_context_target_coords_f(
         self,
         grid: torch.Tensor,
@@ -387,19 +404,7 @@ class TSICL:
                 # imputed_lookback has shape (b c t 1) with c=1
                 # (c is already in batch dim at this stage)
             if isinstance(covariates, torch.Tensor) and covariates.isnan().any():
-                list_imputed_covar = []
-                for c in range(covariates.shape[-3]):
-                    imputed_covariates, _ = self.impute(
-                        inputs              = covariates[...,c,:,:],
-                        batch_size          = len(covariates),
-                        device              = self._device,
-                        denormalize         = True,
-                        point_estimator     = 'median',
-                        replace_by_gt       = True,
-                        squeeze_output      = False
-                    ) # (b 1 t 1)
-                    list_imputed_covar.append(imputed_covariates)
-                covariates = torch.cat(list_imputed_covar, dim=1).to(covariates.device)
+                covariates = self._impute_covariates(covariates)
         
         has_covar       = isinstance(covariates, torch.Tensor)
         covar_on_future = False
@@ -517,19 +522,7 @@ class TSICL:
 
         # optionally, use TS-ICL to fill missing values in the covariates:
         if allow_auto_complete and isinstance(covariates, torch.Tensor) and covariates.isnan().any():
-            list_imputed_covar = []
-            for c in range(covariates.shape[-3]):
-                imputed_covariates, _ = self.impute(
-                    inputs              = covariates[...,c,:,:],
-                    batch_size          = len(covariates),
-                    device              = self._device,
-                    denormalize         = True,
-                    point_estimator     = 'median',
-                    replace_by_gt       = True,
-                    squeeze_output      = False
-                ) # (b t 1)
-                list_imputed_covar.append(imputed_covariates)
-            covariates = torch.cat(list_imputed_covar, dim=1).to(covariates.device)
+            covariates = self._impute_covariates(covariates)
         
         out = prepare_context_tensors(
             grid       = grid,
