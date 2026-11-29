@@ -75,24 +75,17 @@ class MultiScaleNeRFEncoding(nn.Module):
 
         return bands
 
-    def forward(self, coords):
-        encoded_list = []
-
-        # for scale, bands in self.bands.items():
-        for band_name in self.band_names:
-            bands = getattr(self, band_name)
-            b = coords.shape[0]
-            N = coords.shape[1]
-            winded = (coords[..., None] * bands[None, :]).reshape(b, N, -1)
-            # .reshape(coords.shape[0], -1)
-            if self.include_input:
-                encoded_scale = torch.cat([coords, torch.sin(winded), torch.cos(winded)], dim=-1)
-            else:
-                encoded_scale = torch.cat([torch.sin(winded), torch.cos(winded)], dim=-1)
-            encoded_list.append(encoded_scale)
-            # print('encoded_scale', encoded_scale.shape)
-
-        return torch.stack(encoded_list, dim=-2)
+    def forward(self, coords: torch.Tensor) -> torch.Tensor:
+        """Vectorized multi-scale Fourier encoding across all frequency bands at once."""
+        bands = torch.stack([getattr(self, name) for name in self.band_names], dim=0)  # (S, F)
+        b, n = coords.shape[0], coords.shape[1]
+        num_scales = len(self.band_names)
+        winded = (coords[:, :, None, :, None] * bands[None, None, :, None, :]).reshape(b, n, num_scales, -1)
+        sin_cos = torch.cat([torch.sin(winded), torch.cos(winded)], dim=-1)
+        if self.include_input:
+            coords_exp = coords.unsqueeze(-2).expand(-1, -1, num_scales, -1)
+            return torch.cat([coords_exp, sin_cos], dim=-1)
+        return sin_cos
 
 class NeRFEncoding(nn.Module):
     """PyTorch implementation of regular positional embedding, as used in the original NeRF and Transformer papers."""

@@ -37,6 +37,14 @@ def prepare_context_tensors(
     
     has_covar = covariates is not None
 
+    # Fast-path when no target value in the batch is NaN (avoids Python loop + GPU->CPU syncs):
+    if not torch.isnan(series_c).any():
+        out = {"series_c": series_c, "coords_c": grid}
+        if has_covar:
+            assert covariates.shape[-2] == series_c.shape[-2]
+            out["covar_c"] = covariates
+        return out
+
     # get the total number of missing points in each sample:
     nb_missing_points = torch.isnan(series_c).sum(1).squeeze(-1)
 

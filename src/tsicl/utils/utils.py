@@ -71,7 +71,7 @@ def make_grid(
     return (
         torch.linspace(start_point, end_point, grid_length, dtype=torch.float32, device=device)
         .view(1, -1, 1)
-        .repeat(num_samples, 1, 1)
+        .expand(num_samples, -1, -1)
     )
 
 def complete_nans(
@@ -97,12 +97,10 @@ def complete_nans(
         Also contains `'covar'` tensor if `X_cov` was supplied.
     """
 
-    has_nans = torch.isnan(X).any().item()
-    
-    if not has_nans:
+    if not torch.isnan(X).any():
 
-        values_with_replacement = X.clone()
-        grids_with_replacement  = grid.clone()
+        values_with_replacement = X
+        grids_with_replacement  = grid
         cov_with_replacement    = X_cov
 
     else:
