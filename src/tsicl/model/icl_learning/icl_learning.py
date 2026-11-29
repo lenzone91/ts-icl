@@ -3,7 +3,8 @@ from __future__ import annotations
 from typing import Callable
 
 import torch
-from einops import rearrange, repeat
+import torch.nn.functional as F
+from einops import rearrange
 from torch import Tensor, nn
 
 from ..encoder.blocks.attention import CrossAttention, FeedForward
@@ -12,6 +13,7 @@ from .layers import Encoder
 
 # ACKNOWLEDGEMENT: code adapted from TabICL implementation:
 # https://github.com/soda-inria/tabicl/tree/main
+
 
 class ICLearningCrossAttn(nn.Module):
     """In-context quantile regressor with cross-attention over target values and covariates.
@@ -111,17 +113,234 @@ class ICLearningCrossAttn(nn.Module):
         self.end_quantile    = end_quantile
         self.nb_quantiles    = nb_quantiles
         self.d_model         = d_model
-        
+
         # check bf16 compatibility
         self._bf16_supported = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+        self._rank2_embed_fn = self._rank2_embed_core
+
+    @staticmethod
+    def _rank2_linear1d_params(
+        linear1d: nn.Linear,
+        norm_k: nn.LayerNorm,
+        norm_v: nn.LayerNorm,
+        w_kq: Tensor,
+        to_v_w: Tensor,
+        to_out_w: Tensor,
+    ) -> tuple[tuple[Tensor, Tensor, Tensor], tuple[Tensor, Tensor, Tensor], tuple[Tensor, Tensor, Tensor]]:
+        """Pre-contract a scalar `nn.Linear(1, D)` through `norm_k -> q1·to_k` and `norm_v -> to_v -> to_out`.
+
+        For any scalar `s`, `LayerNorm(s * w + b) = (r(s) * s) * (g * u0) + r(s) * (g * b0) + beta`,
+        where `r(s) = rsqrt(A * s^2 + 2 * B * s + C + eps)`. Contracting the downstream linear maps
+        into 3 constant vectors per head avoids materializing any `(N, D)` or `(N, K, D)` tensors.
+        """
+        w = linear1d.weight.squeeze(-1)  # (D,)
+        b = linear1d.bias                # (D,)
+        u0 = w - w.mean()
+        b0 = b - b.mean()
+        quad_a = (u0 * u0).mean()
+        quad_b = (u0 * b0).mean()
+        quad_c = (b0 * b0).mean()
+
+        # Attention score coefficients per head: (H,)
+        gk, bk = norm_k.weight, norm_k.bias
+        ck1 = w_kq @ (gk * u0)
+        ck2 = w_kq @ (gk * b0)
+        ck3 = w_kq @ bk
+
+        # Value -> output projection coefficients per head: (H, D)
+        h = w_kq.shape[0]
+        d_head = to_v_w.shape[0] // h
+        gv, bv = norm_v.weight, norm_v.bias
+        p1 = (to_v_w @ (gv * u0)).view(h, d_head)
+        p2 = (to_v_w @ (gv * b0)).view(h, d_head)
+        p3 = (to_v_w @ bv).view(h, d_head)
+        w_out_h = to_out_w.view(-1, h, d_head)
+        q1_out = torch.einsum("ohd,hd->ho", w_out_h, p1)
+        q2_out = torch.einsum("ohd,hd->ho", w_out_h, p2)
+        q3_out = torch.einsum("ohd,hd->ho", w_out_h, p3)
+        return (quad_a, quad_b, quad_c), (ck1, ck2, ck3), (q1_out, q2_out, q3_out)
+
+    def _rank2_embed_core(
+        self,
+        R: Tensor,
+        y_s: Tensor,
+        z_tr_raw: Tensor | None,
+        z_te_raw: Tensor | None,
+        y_quad: tuple[Tensor, Tensor, Tensor],
+        y_ck: tuple[Tensor, Tensor, Tensor],
+        z_quad: tuple[Tensor, Tensor, Tensor] | None,
+        z_ck: tuple[Tensor, Tensor, Tensor] | None,
+        s_sep: Tensor,
+        m_tr: Tensor,
+        m_sep: Tensor | None,
+        base_bias: Tensor,
+        eps_k: float,
+    ) -> Tensor:
+        """Compute `R + x_val` using exact rank-2 scalar cross-attention followed by `cross_ff`."""
+        cross_ff = self.cross_attn[1]
+        bs, train_size = y_s.shape
+        target_len = R.shape[1] - train_size
+        n_tr = bs * train_size
+
+        s_y = y_s.reshape(n_tr)
+        ay, by, cy = y_quad
+        r_y = torch.rsqrt((s_y * s_y) * ay + (2.0 * s_y) * by + (cy + eps_k))
+        a_y = r_y * s_y
+        sc_y = (a_y.unsqueeze(-1) * y_ck[0] + r_y.unsqueeze(-1) * y_ck[1] + y_ck[2]).unsqueeze(1)
+
+        if z_tr_raw is None:
+            scores = torch.cat([sc_y, s_sep.expand(n_tr, -1, -1)], dim=1)  # (N_tr, 3, H)
+            w = scores.softmax(dim=1, dtype=torch.float32)
+            w0 = w[:, 0]
+            coeffs = torch.cat(
+                [w0 * a_y.unsqueeze(-1), w0 * r_y.unsqueeze(-1), w0, w[:, 1], w[:, 2]],
+                dim=-1,
+            ).to(m_tr.dtype)
+            x_tr = F.linear(coeffs, m_tr, base_bias)
+            x_tr = (x_tr + cross_ff(x_tr)).view(bs, train_size, -1)
+
+            assert m_sep is not None
+            w_sep = s_sep.softmax(dim=1, dtype=torch.float32)
+            c_sep = torch.cat([w_sep[:, 0], w_sep[:, 1]], dim=-1).to(m_sep.dtype)
+            x_te = F.linear(c_sep, m_sep, base_bias)
+            x_te = (x_te + cross_ff(x_te)).unsqueeze(0)  # (1, 1, D) broadcasts over (bs, target_len)
+            return torch.cat(
+                [R[:, :train_size] + x_tr.to(R.dtype), R[:, train_size:] + x_te.to(R.dtype)],
+                dim=1,
+            )
+
+        assert z_quad is not None and z_ck is not None
+        az, bz, cz = z_quad
+        is_obs_tr = ~torch.isnan(z_tr_raw)
+        z_tr = torch.nan_to_num(z_tr_raw, nan=0.0)
+        r_z = torch.rsqrt((z_tr * z_tr) * az + (2.0 * z_tr) * bz + (cz + eps_k))
+        a_z = r_z * z_tr
+        sc_z = a_z.unsqueeze(-1) * z_ck[0] + r_z.unsqueeze(-1) * z_ck[1] + z_ck[2]
+        sc_z = torch.where(is_obs_tr.unsqueeze(-1), sc_z, float("-inf"))
+
+        scores = torch.cat([sc_y, sc_z, s_sep.expand(n_tr, -1, -1)], dim=1)
+        w = scores.softmax(dim=1, dtype=torch.float32)
+        w0 = w[:, 0]
+        wz = w[:, 1:-2]
+        coeffs_tr = torch.cat(
+            [
+                w0 * a_y.unsqueeze(-1),
+                w0 * r_y.unsqueeze(-1),
+                (wz * a_z.unsqueeze(-1)).sum(dim=1),
+                (wz * r_z.unsqueeze(-1)).sum(dim=1),
+                w0 + wz.sum(dim=1),
+                w[:, -2],
+                w[:, -1],
+            ],
+            dim=-1,
+        )
+
+        if z_te_raw is None:
+            x_tr = F.linear(coeffs_tr.to(m_tr.dtype), m_tr, base_bias)
+            x_tr = (x_tr + cross_ff(x_tr)).view(bs, train_size, -1)
+
+            assert m_sep is not None
+            w_sep = s_sep.softmax(dim=1, dtype=torch.float32)
+            c_sep = torch.cat([w_sep[:, 0], w_sep[:, 1]], dim=-1).to(m_sep.dtype)
+            x_te = F.linear(c_sep, m_sep, base_bias)
+            x_te = (x_te + cross_ff(x_te)).unsqueeze(0)
+            return torch.cat(
+                [R[:, :train_size] + x_tr.to(R.dtype), R[:, train_size:] + x_te.to(R.dtype)],
+                dim=1,
+            )
+
+        n_te = bs * target_len
+        is_obs_te = ~torch.isnan(z_te_raw)
+        z_te = torch.nan_to_num(z_te_raw, nan=0.0)
+        r_zt = torch.rsqrt((z_te * z_te) * az + (2.0 * z_te) * bz + (cz + eps_k))
+        a_zt = r_zt * z_te
+        sc_zt = a_zt.unsqueeze(-1) * z_ck[0] + r_zt.unsqueeze(-1) * z_ck[1] + z_ck[2]
+        sc_zt = torch.where(is_obs_te.unsqueeze(-1), sc_zt, float("-inf"))
+
+        scores_t = torch.cat([sc_zt, s_sep.expand(n_te, -1, -1)], dim=1)
+        wt = scores_t.softmax(dim=1, dtype=torch.float32)
+        wzt = wt[:, :-2]
+        # Pad 2*H leading zeros (qy1, qy2) so target timesteps reuse the exact same m_tr projection
+        zeros_y = torch.zeros(n_te, 2 * s_sep.shape[-1], device=wt.device, dtype=wt.dtype)
+        coeffs_te = torch.cat(
+            [
+                zeros_y,
+                (wzt * a_zt.unsqueeze(-1)).sum(dim=1),
+                (wzt * r_zt.unsqueeze(-1)).sum(dim=1),
+                wzt.sum(dim=1),
+                wt[:, -2],
+                wt[:, -1],
+            ],
+            dim=-1,
+        )
+
+        coeffs_all = torch.cat(
+            [coeffs_tr.view(bs, train_size, -1), coeffs_te.view(bs, target_len, -1)],
+            dim=1,
+        ).reshape(bs * R.shape[1], -1)
+        x_all = F.linear(coeffs_all.to(m_tr.dtype), m_tr, base_bias)
+        x_all = (x_all + cross_ff(x_all)).view(bs, R.shape[1], -1)
+        return R + x_all.to(R.dtype)
+
+    def _cross_attend_tokens(
+        self,
+        q1: Tensor,
+        s_sep: Tensor,
+        v_sep: Tensor,
+        dyn_tokens: Tensor | None,
+        dyn_mask: Tensor | None,
+        bs: int,
+        seq_len: int,
+    ) -> Tensor:
+        """Apply value/covariate cross-attention + FFN reusing pre-projected `target_token`/`sep_token`.
+
+        Used as fallback when `CrossAttention` dropout is active during training.
+        """
+        cross_attn, cross_ff = self.cross_attn
+        attn = cross_attn.fn
+        h = attn.heads
+        d_head = attn.to_q.out_features // h
+        dropout_p = attn.dropout if self.training else 0.0
+
+        if dyn_tokens is None and dropout_p == 0.0:
+            w_sep = s_sep.softmax(dim=1, dtype=torch.float32).to(v_sep.dtype).unsqueeze(-1)
+            out = (w_sep * v_sep).sum(dim=1).reshape(1, 1, -1)
+            x = attn.resid_drop(attn.to_out(out)) + self.target_token.unsqueeze(0)
+            x = cross_ff(x) + x
+            return x.expand(bs, seq_len, -1)
+
+        n_tokens = bs * seq_len
+        if dyn_tokens is None:
+            w = s_sep.expand(n_tokens, -1, -1).softmax(dim=1, dtype=torch.float32).to(v_sep.dtype)
+            w = F.dropout(w, p=dropout_p, training=self.training).unsqueeze(-1)
+            out = (w * v_sep).sum(dim=1).reshape(n_tokens, 1, -1)
+        else:
+            k_len = dyn_tokens.shape[1]
+            k_dyn = attn.to_k(cross_attn.norm_k(dyn_tokens)).view(n_tokens, k_len, h, d_head)
+            v_dyn = attn.to_v(cross_attn.norm_v(dyn_tokens)).view(n_tokens, k_len, h, d_head)
+            s_dyn = (k_dyn * q1).sum(dim=-1)  # (N, K, H)
+            if dyn_mask is not None:
+                s_dyn = s_dyn.masked_fill(~dyn_mask.unsqueeze(-1), float("-inf"))
+            scores = torch.cat([s_dyn, s_sep.expand(n_tokens, -1, -1)], dim=1)  # (N, K + 2, H)
+            w = scores.softmax(dim=1, dtype=torch.float32).to(v_dyn.dtype)
+            if dropout_p > 0.0:
+                w = F.dropout(w, p=dropout_p, training=self.training)
+            w = w.unsqueeze(-1)
+            out = (w[:, :k_len] * v_dyn).sum(dim=1) + (w[:, k_len:] * v_sep).sum(dim=1)
+            out = out.reshape(n_tokens, 1, -1)
+
+        x = attn.resid_drop(attn.to_out(out)) + self.target_token.unsqueeze(0)
+        x = cross_ff(x) + x
+        return x.view(bs, seq_len, -1)
 
     def _icl_predictions(
         self,
         R: Tensor,
         y_train: Tensor,
         y_cov: Tensor | None = None,
+        target_only: bool = True,
     ) -> Tensor:
-        """Compute quantile predictions for all timesteps (context + target).
+        """Compute quantile predictions for target timesteps (or all timesteps if `target_only=False`).
 
         Parameters
         ----------
@@ -132,112 +351,140 @@ class ICLearningCrossAttn(nn.Module):
             Observed context values.
         y_cov : Tensor of shape (B, C, T_cov, 1), optional
             Optional covariates (`T_cov == train_size` or `T_cov == T`), may contain NaNs.
+        target_only : bool, default=True
+            If True, skip computing context outputs in the final Transformer block, LayerNorm,
+            and quantile decoder, returning shape `(B, T - train_size, nb_quantiles)`.
 
         Returns
         -------
-        Tensor of shape (B, T, nb_quantiles)
-            Predicted quantiles for all timesteps.
+        Tensor of shape (B, T - train_size, nb_quantiles) or (B, T, nb_quantiles)
+            Predicted quantiles.
         """
-
         train_size = y_train.shape[1]
-        
+        target_len = R.shape[1] - train_size
         bs = len(y_train)
+        is_cuda = R.device.type == "cuda"
+        use_bf16 = is_cuda and self._bf16_supported
+        out_dtype = y_train.dtype
 
-        # prepare queries:
-        x = self.target_token.expand(bs * R.shape[1], 1, -1) # (bs x T, 1, d)
-        
-        # prepare keys, values (on context):
-        y = self.y_encoder(y_train.float())     # (bs, T_ctx, d)
-        train_seq = [
-            rearrange(y, 'b T d -> (b T) 1 d'),                                 # (bs x T_ctx, 1, d)
-            repeat(self.sep_token, "m d -> (b T) m d", b=bs, T = train_size)    # (bs x T_ctx, 2, d)
-        ]
+        cross_attn = self.cross_attn[0]
+        attn = cross_attn.fn
+        h = attn.heads
+        d_head = attn.to_q.out_features // h
+        use_rank2 = (
+            (not self.training or attn.dropout == 0.0)
+            and cross_attn.norm_k.eps == cross_attn.norm_v.eps
+        )
 
-        # prepare keys, values (on target):
-        test_seq = [
-            repeat(self.sep_token, "m d -> (b T) m d", b=bs, T = R.shape[1] - train_size)   # (bs x T_mis, 2, d)
-        ]
+        # The mean quantile loss can produce gradients below the FP16 range during training;
+        # keep the contractions in input precision when training, and use FP16 in eval on CUDA.
+        use_fp16 = is_cuda and not self.training
+        with torch.autocast(device_type=R.device.type, dtype=torch.float16, enabled=use_fp16):
+            if use_rank2:
+                has_cov = y_cov is not None and y_cov.shape[1] > 0
+                has_fut_cov = has_cov and y_cov.shape[-2] > train_size
+                dtype_m = torch.float16 if use_fp16 else out_dtype
 
-        attn_mask_train, attn_mask_test = None, None
+                # Pre-contract tiny weight matrices in FP32, then cast to autocast dtype
+                with torch.autocast(device_type=R.device.type, enabled=False):
+                    q1 = attn.to_q(cross_attn.norm(self.target_token.unsqueeze(0))).view(h, d_head) * (d_head ** -0.5)
+                    w_k = attn.to_k.weight.view(h, d_head, -1)
+                    w_kq = torch.einsum("hd,hde->he", q1, w_k)
 
-        # append covar to keys, values:
-        if y_cov is not None:
-            assert y_cov.shape[-2] >= train_size
+                    sep = self.sep_token.unsqueeze(0)
+                    k_sep = attn.to_k(cross_attn.norm_k(sep)).view(1, 2, h, d_head)
+                    v_sep = attn.to_v(cross_attn.norm_v(sep)).view(2, h, d_head)
+                    s_sep = (k_sep * q1.view(1, 1, h, d_head)).sum(dim=-1)  # (1, 2, H)
 
-            # get mask of observed covariates:
-            is_observed_mask = ~torch.isnan(y_cov) # (bs, c, T, 1)
+                    w_out_h = attn.to_out.weight.view(-1, h, d_head)
+                    q_sep0 = torch.einsum("ohd,hd->ho", w_out_h, v_sep[0])
+                    q_sep1 = torch.einsum("ohd,hd->ho", w_out_h, v_sep[1])
 
-            # replace nan (missing covars) by zeroes:
-            # (the replacing value does not matter, will be zeroed-out by attn mask)
-            y_cov = torch.nan_to_num(y_cov, nan=0.0)
+                    y_quad, y_ck, (qy1, qy2, qy3) = self._rank2_linear1d_params(
+                        self.y_encoder, cross_attn.norm_k, cross_attn.norm_v, w_kq, attn.to_v.weight, attn.to_out.weight
+                    )
+                    base_bias = (attn.to_out.bias + self.target_token.squeeze(0)).to(dtype_m)
 
-            # project covariates to latent space:
-            z = self.cov_encoder(y_cov)     # (bs, C, T, d)
+                    if has_cov:
+                        z_quad, z_ck, (qz1, qz2, _qz3) = self._rank2_linear1d_params(
+                            self.cov_encoder, cross_attn.norm_k, cross_attn.norm_v, w_kq, attn.to_v.weight, attn.to_out.weight
+                        )
+                        m_tr = torch.cat([qy1, qy2, qz1, qz2, qy3, q_sep0, q_sep1], dim=0).t().contiguous().to(dtype_m)
+                    else:
+                        z_quad = z_ck = None
+                        m_tr = torch.cat([qy1, qy2, qy3, q_sep0, q_sep1], dim=0).t().contiguous().to(dtype_m)
 
-            # complete TF-ICL train sequence:
-            train_seq.append(
-                rearrange(z[:,:,:train_size,:] , 'b c t d -> (b t) c d', b = bs, t = train_size)
-            )
+                    m_sep = None if has_fut_cov else torch.cat([q_sep0, q_sep1], dim=0).t().contiguous().to(dtype_m)
 
-            # if missing covar in train sequence, build attention mask:
-            if not is_observed_mask[..., :train_size, :].all():
-                attn_mask_train = torch.cat([
-                    torch.ones( len(train_seq[0]), 1 + train_seq[1].shape[1], 1, device=z.device, dtype=torch.bool), # (bs x T_ctx, 1+2, 1)
-                    rearrange( is_observed_mask[..., :train_size, :], 'b c T 1 -> (b T) c 1' )     # (bs x T_ctx, C, 1)
-                ], dim = 1) # (bs x T_ctx, 1+2+C, 1)
-            
-            if z.shape[-2] > train_size:
+                y_s = y_train.squeeze(-1).float()
+                z_tr_raw = z_te_raw = None
+                if has_cov:
+                    assert y_cov is not None and y_cov.shape[-2] >= train_size
+                    z_raw = y_cov[..., 0].float()
+                    z_tr_raw = z_raw[:, :, :train_size].permute(0, 2, 1).reshape(bs * train_size, -1)
+                    if has_fut_cov:
+                        z_te_raw = z_raw[:, :, train_size:].permute(0, 2, 1).reshape(bs * target_len, -1)
 
-                # complete TF-ICL test sequence:
-                test_seq.append( rearrange(z[:,:,train_size:,:] , 'b c t d -> (b t) c d', b = bs, t = R.shape[1] - train_size))
+                R_in = self._rank2_embed_fn(
+                    R,
+                    y_s,
+                    z_tr_raw,
+                    z_te_raw,
+                    y_quad,
+                    y_ck,
+                    z_quad,
+                    z_ck,
+                    s_sep,
+                    m_tr,
+                    m_sep,
+                    base_bias,
+                    cross_attn.norm_k.eps,
+                )
+            else:
+                # Fallback path when CrossAttention dropout is active during training
+                q1 = attn.to_q(cross_attn.norm(self.target_token.unsqueeze(0))).view(1, 1, h, d_head) * (d_head ** -0.5)
+                sep = self.sep_token.unsqueeze(0)
+                k_sep = attn.to_k(cross_attn.norm_k(sep)).view(1, 2, h, d_head)
+                v_sep = attn.to_v(cross_attn.norm_v(sep)).view(1, 2, h, d_head)
+                s_sep = (k_sep * q1).sum(dim=-1)  # (1, 2, H)
 
-                # if missing covar in test sequence, build attention mask:
-                if not is_observed_mask[..., train_size:, :].all():
-                    attn_mask_test = torch.cat([
-                        torch.ones( len(test_seq[0]), test_seq[0].shape[1], 1, device=z.device, dtype=torch.bool),     # (bs x T_mis, 2, 1)
-                        rearrange( is_observed_mask[..., train_size:, :], 'b c T 1 -> (b T) c 1' )     # (bs x T_mis, C, 1)
-                    ], dim = 1) # (bs x T_mis, 2+C, 1)
+                y = self.y_encoder(y_train.float())
+                train_dyn: list[Tensor] = [y.reshape(bs * train_size, 1, -1)]
+                train_mask: Tensor | None = None
+                test_dyn: Tensor | None = None
+                test_mask: Tensor | None = None
 
-        # build sequence of KV:
-        train_seq = torch.cat(train_seq, dim=1) # (bs x T_ctx, 1+2+C, d)
-        test_seq  = torch.cat(test_seq, dim=1)  # type: ignore # (bs x T_mis, 2+C, d)
+                if y_cov is not None:
+                    assert y_cov.shape[-2] >= train_size
+                    is_observed = ~torch.isnan(y_cov)  # (bs, C, T_cov, 1)
+                    z = self.cov_encoder(torch.nan_to_num(y_cov, nan=0.0))  # (bs, C, T_cov, d)
 
-        # do cross-attn on train and test separately:
-        cross_attn, cross_ff = self.cross_attn
-        # query_tr: x [(b T_tr) 1 d]
-        # kv_tr: [(b T_tr) 1+2+C d]
-        # mask: (b T_tr) 1+2+C
-        x_tr = cross_attn(
-            x[:len(train_seq)],
-            k    = train_seq,
-            v    = train_seq,
-            mask = attn_mask_train
-        ) + x[:len(train_seq)] # (bs x T_ctx, 1, d)
-        x_tr = cross_ff(x_tr) + x_tr
-        x_tr = rearrange(x_tr, '(b T) 1 d -> b T d', b=bs)
+                    train_dyn.append(
+                        rearrange(z[:, :, :train_size, :], "b c t d -> (b t) c d", b=bs, t=train_size)
+                    )
+                    train_mask = torch.cat(
+                        [
+                            torch.ones(bs * train_size, 1, device=z.device, dtype=torch.bool),
+                            rearrange(is_observed[..., :train_size, 0], "b c t -> (b t) c"),
+                        ],
+                        dim=1,
+                    )
 
-        x_te = cross_attn(
-            x[:len(test_seq)],
-            k    = test_seq,
-            v    = test_seq,
-            mask = attn_mask_test
-        ) + x[:len(test_seq)] # (bs x T_mis, 1, d)
-        x_te = cross_ff(x_te) + x_te
-        x_te = rearrange(x_te, '(b T) 1 d -> b T d', b=bs)
+                    if z.shape[-2] > train_size:
+                        test_dyn = rearrange(z[:, :, train_size:, :], "b c t d -> (b t) c d", b=bs, t=target_len)
+                        test_mask = rearrange(is_observed[..., train_size:, 0], "b c t -> (b t) c")
 
-        # update feature tensor:
-        R = R + torch.cat([x_tr, x_te], dim=1)
+                train_dyn_cat = train_dyn[0] if len(train_dyn) == 1 else torch.cat(train_dyn, dim=1)
+                x_tr = self._cross_attend_tokens(q1, s_sep, v_sep, train_dyn_cat, train_mask, bs, train_size)
+                x_te = self._cross_attend_tokens(q1, s_sep, v_sep, test_dyn, test_mask, bs, target_len)
+                R_in = R + torch.cat([x_tr, x_te], dim=1).to(R.dtype)
 
-        # to tf icl: (bf16 autocast on CUDA compatible hardware to use FlashAttention-2):
-        use_bf16 = R.device.type == "cuda" and self._bf16_supported
-        with torch.autocast(device_type = R.device.type, dtype=torch.bfloat16, enabled=use_bf16):
-            src = self.tf_icl(R, train_size=train_size)
-        src = self.ln(src.to(R.dtype))
-        
-        # quantile head:
-        out = self.decoder(src)  # (B, T, nb_quantiles)
+        with torch.autocast(device_type=R.device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            src = self.tf_icl(R_in, train_size=train_size, target_only=target_only)
 
-        return out
+        # Keep final LayerNorm and quantile decoder in FP32
+        src = self.ln(src.to(out_dtype))
+        return self.decoder(src)
 
     def forward(
         self,
@@ -261,12 +508,7 @@ class ICLearningCrossAttn(nn.Module):
         Tensor of shape (B, T - train_size, nb_quantiles)
             Predicted quantiles at target timesteps.
         """
-
         train_size = y_train.shape[1]
         if y_cov is not None:
             assert (y_cov.shape[2] == train_size) or (y_cov.shape[2] == R.shape[1])
-        out = self._icl_predictions(R, y_train, y_cov)
-        out = out[:, train_size:]
-
-        return out
-
+        return self._icl_predictions(R, y_train, y_cov, target_only=True)
