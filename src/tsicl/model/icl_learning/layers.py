@@ -40,7 +40,7 @@ class MultiheadAttention(nn.Module):
         nn.init.constant_(self.in_proj_bias, 0.0)
         nn.init.constant_(self.out_proj.bias, 0.0)
 
-    def forward(self, x: Tensor, train_size: int) -> Tensor:
+    def forward(self, x: Tensor, train_size: int, target_only: bool = False) -> Tensor:
         """Compute multi-head attention.
 
         Parameters
@@ -53,30 +53,45 @@ class MultiheadAttention(nn.Module):
               - The first `train_size` tokens perform self-attention only (attend to themselves)
               - The remaining tokens attend only to the first `train_size` tokens
 
+        target_only : bool, default=False
+            If True, compute queries and output only for target tokens (`x[:, train_size:]`),
+            still attending to context keys/values (`x[:, :train_size]`).
+
         Returns
         -------
         Tensor
-            Attention output of shape (..., tgt_len, embed_dim)
+            Attention output of shape (..., tgt_len, embed_dim) or
+            (..., tgt_len - train_size, embed_dim) when `target_only=True`.
         """
 
         batch_size, seq_len, embed_dim = x.shape
 
-        # Q on everything, K and V only on context [:train_size]
-        w_q, w_kv = self.in_proj_weight.split([embed_dim, 2 * embed_dim], dim=0)
-        b_q, b_kv = self.in_proj_bias.split([embed_dim, 2 * embed_dim], dim=0)
+        if target_only:
+            # Final block: Q on target tokens [train_size:] only, K/V on context [:train_size]
+            w_q, w_kv = self.in_proj_weight.split([embed_dim, 2 * embed_dim], dim=0)
+            b_q, b_kv = self.in_proj_bias.split([embed_dim, 2 * embed_dim], dim=0)
+            q_len = seq_len - train_size
+            q = F.linear(x[:, train_size:], w_q, b_q).view(batch_size, q_len, self.num_heads, self.head_dim).transpose(1, 2)
+            k_ctx, v_ctx = F.linear(x[:, :train_size], w_kv, b_kv).chunk(2, dim=-1)
+        else:
+            # Single contiguous QKV GEMM on all tokens; zero-copy slice of K/V to context [:train_size].
+            # Unconditional path avoids a second 12-block torch.compile specialization when target_len > train_size.
+            q_len = seq_len
+            q, k_ctx, v_ctx = F.linear(x, self.in_proj_weight, self.in_proj_bias).chunk(3, dim=-1)
+            q = q.view(batch_size, q_len, self.num_heads, self.head_dim).transpose(1, 2)
+            k_ctx = k_ctx[:, :train_size]
+            v_ctx = v_ctx[:, :train_size]
 
-        q = F.linear(x, w_q, b_q).view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
-        k_ctx, v_ctx = F.linear(x[:, :train_size], w_kv, b_kv).chunk(2, dim=-1)
         k_ctx = k_ctx.view(batch_size, train_size, self.num_heads, self.head_dim).transpose(1, 2)
         v_ctx = v_ctx.view(batch_size, train_size, self.num_heads, self.head_dim).transpose(1, 2)
 
         dropout_p = self.dropout if self.training else 0.0
 
-        # each token (context + target) only watch context (k_ctx, v_ctx)
+        # Each query token only attends to context (k_ctx, v_ctx)
         attn = F.scaled_dot_product_attention(q, k_ctx, v_ctx, dropout_p=dropout_p)
-        
+
         # Head merging + output projection
-        attn = attn.transpose(1, 2).contiguous().view(batch_size, seq_len, embed_dim)
+        attn = attn.transpose(1, 2).contiguous().view(batch_size, q_len, embed_dim)
         return self.out_proj(attn)
 
 class MultiheadAttentionBlock(nn.Module):
@@ -136,7 +151,7 @@ class MultiheadAttentionBlock(nn.Module):
         nn.init.zeros_(self.linear2.weight)
         nn.init.zeros_(self.linear2.bias)
 
-    def forward(self, x: Tensor, train_size: int) -> Tensor:
+    def forward(self, x: Tensor, train_size: int, target_only: bool = False) -> Tensor:
         """Process input through attention.
 
         Parameters
@@ -144,24 +159,34 @@ class MultiheadAttentionBlock(nn.Module):
         x : Tensor
             Input tensor of shape (..., tgt_len, d_model)
 
-        train_size : int, default=None
+        train_size : int
             Creates a split attention pattern where:
               - The first `train_size` tokens perform self-attention only (attend to themselves)
               - The remaining tokens attend only to the first `train_size` tokens
 
+        target_only : bool, default=False
+            If True, compute attention outputs and FFN only on target tokens (`x[:, train_size:]`),
+            returning shape `(..., tgt_len - train_size, d_model)`.
+
         Returns
         -------
         Tensor
-            Output tensor of shape (..., tgt_len, d_model)
+            Output tensor of shape (..., tgt_len, d_model) or (..., tgt_len - train_size, d_model)
         """
+
+        if target_only:
+            normed = self.norm1(x)
+            x_tgt = x[:, train_size:] + self._attn_block(normed, train_size, target_only=True)
+            x_tgt = x_tgt + self._ff_block(self.norm2(x_tgt))
+            return x_tgt
 
         # Pre-norm: normalize before attention and FFN
         x = x + self._attn_block(self.norm1(x), train_size)
         x = x + self._ff_block(self.norm2(x))
         return x
 
-    def _attn_block(self, x: Tensor, train_size: int) -> Tensor:
-        return self.dropout1(self.attn(x, train_size))
+    def _attn_block(self, x: Tensor, train_size: int, target_only: bool = False) -> Tensor:
+        return self.dropout1(self.attn(x, train_size, target_only=target_only))
 
     def _ff_block(self, x: Tensor) -> Tensor:
         x = self.linear2(self.dropout(self.activation(self.linear1(x))))
@@ -219,7 +244,7 @@ class Encoder(nn.Module):
             ]
         )
 
-    def forward(self, src: Tensor, train_size: int) -> Tensor:
+    def forward(self, src: Tensor, train_size: int, target_only: bool = False) -> Tensor:
         """Process input through the stacked blocks.
 
         Parameters
@@ -232,13 +257,17 @@ class Encoder(nn.Module):
               - The first `train_size` tokens perform self-attention only (attend to themselves)
               - The remaining tokens attend only to the first `train_size` tokens
 
+        target_only : bool, default=False
+            If True, the final block only computes and returns target tokens `[train_size:]`.
+
         Returns
         -------
         Tensor
-            Output tensor of shape (..., seq_len, d_model)
+            Output tensor of shape (..., seq_len, d_model) or (..., seq_len - train_size, d_model)
         """
         out = src
-        for block in self.blocks:
-            out = block(x=out, train_size=train_size)
+        last_idx = len(self.blocks) - 1
+        for i, block in enumerate(self.blocks):
+            out = block(x=out, train_size=train_size, target_only=target_only and i == last_idx)
 
         return out
