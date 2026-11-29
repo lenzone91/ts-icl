@@ -61,12 +61,24 @@ class TSICLNetwork(nn.Module):
         coords_covar: Optional[torch.Tensor] = None,
         mask: Optional[torch.Tensor] = None,
         undo_asinh_transform: bool = True,
-        return_latent_only: bool = False
+        return_latent_only: bool = False,
+        *,
+        covariate_observed: torch.Tensor | None = None,
+        covariates_complete: bool | None = None,
     ) -> torch.Tensor:
-        
+        """Predict quantiles or return the encoder latents.
 
+        A boolean `covariate_observed` tensor of shape (B, C, T) marks available
+        covariate values. Alternatively, set `covariates_complete=True` for inputs
+        known to contain no missing covariates. Both avoid checking completeness
+        on the host. By default, availability is inferred from NaNs.
+        """
         # prepare inputs (asinh transform, etc.):
         series, series_covar = self._prepare_inputs(series, series_covar)
+
+        # Fuse decoder_cross_attn.to_out + to_tf_icl into a single GEMM when dropout is inactive
+        dec_stochastic = self.training and getattr(self.encoder.decoder_cross_attn.fn, "dropout", 0.0) > 0.0
+        fuse_proj = (not return_latent_only) and (not dec_stochastic)
 
         # encode:
         out = self.encoder(
@@ -76,7 +88,10 @@ class TSICLNetwork(nn.Module):
                 coords_covar       = coords_covar,
                 mask               = mask,
                 target_coords      = target_coords,
-                return_latent_only = return_latent_only
+                return_latent_only = return_latent_only,
+                out_proj           = self.to_tf_icl if fuse_proj else None,
+                covariate_observed = covariate_observed,
+                covariates_complete = covariates_complete,
             )
         
         if return_latent_only:
@@ -84,19 +99,19 @@ class TSICLNetwork(nn.Module):
             assert isinstance(latents, torch.Tensor)
             return latents # (bs, num_tokens, hidden_dim)
         
+        if fuse_proj:
+            localized_latents = out # already (bs, seq_len, d_model)
         else:
-            localized_latents = out
-        # localized_latents -> (bs, seq_len, num_bandwidth, pos_embed_dim)
+            # localized_latents -> (bs, seq_len, num_bandwidth, pos_embed_dim)
+            localized_latents = rearrange(out, 'b t s d -> b t (s d)')
+            localized_latents = self.to_tf_icl(localized_latents) # (bs, seq_len, d_model)
 
-        # stack freq scales:
-        localized_latents = rearrange(localized_latents, 'b t s d -> b t (s d)')
-
-        # map to ICL d_model:
-        localized_latents = self.to_tf_icl(localized_latents) # (bs, seq_len, d_model)
-
-        # ICL Transformer head:
+        # Keep the ICL residual in the input precision (FP32 for standard inputs).
+        if covariate_observed is not None:
+            assert series_covar is not None
+            series_covar = series_covar.masked_fill(~covariate_observed.unsqueeze(-1), torch.nan)
         out = self.tf_icl(
-            R       = localized_latents, # (bs, seq_len, d_model)
+            R       = localized_latents.to(series.dtype), # (bs, seq_len, d_model)
             y_train = series,            # (bs, context_len, 1)
             y_cov   = series_covar
         )                                # --> (bs, seq_len - context_len, 1)

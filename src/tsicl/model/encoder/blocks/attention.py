@@ -182,7 +182,10 @@ class MultiScaleAttention(Attention):
         
         s = x.shape[2]
         context = context if context is not None else x
-        q = rearrange(self.to_q(x), "b n s (h d) -> b h (s n) d", h=self.heads)
+        if x.shape[0] > 1 and x.stride(0) == 0:
+            q = rearrange(self.to_q(x[:1]), "1 n s (h d) -> 1 h (s n) d", h=self.heads).expand(x.shape[0], -1, -1, -1)
+        else:
+            q = rearrange(self.to_q(x), "b n s (h d) -> b h (s n) d", h=self.heads)
         k, v = self.to_kv(context).chunk(2, dim=-1)
         k, v = (rearrange(t, "b n (h d) -> b h n d", h=self.heads) for t in (k, v))
         out = _sdpa(q, k, v, mask=mask, dropout_p=self.dropout if self.training else 0.0)

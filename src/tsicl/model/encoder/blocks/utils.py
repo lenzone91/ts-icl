@@ -27,8 +27,11 @@ class PreNorm(nn.Module):
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
 
-        # normalize inputs:
-        x = self.norm(x)
+        # normalize inputs (preserve batch-broadcast stride(0) == 0 to avoid redundant work):
+        if x.ndim >= 2 and x.shape[0] > 1 and x.stride(0) == 0:
+            x = self.norm(x[:1]).expand_as(x)
+        else:
+            x = self.norm(x)
 
         # normalize context if provided:
         if self.norm_context is not None:
