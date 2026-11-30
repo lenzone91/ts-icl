@@ -177,7 +177,16 @@ class TSICL:
         -------
         estimator : Callable[[torch.Tensor], torch.Tensor]
             Function extracting the median slice (if requested and present) or the mean over quantiles.
+
+        Raises
+        ------
+        ValueError
+            If `point_estimator` is not `'mean'` or `'median'`.
         """
+        if point_estimator not in ('mean', 'median'):
+            raise ValueError(
+                f"Point estimator should be `'mean'` or `'median'`, received `{point_estimator}` instead"
+            )
         if point_estimator == 'median':
             median_head_idx = self._quantile_index_map.get(50.0)
             if median_head_idx in quantile_indices:
@@ -924,11 +933,6 @@ class TSICL:
         quantiles : torch.Tensor or List[torch.Tensor]
             Estimated quantiles as tensors of shape `(bs, num_variates, seq_len, num_quantiles)`.
         """
-
-        if point_estimator not in ['mean', 'median']:
-            raise ValueError(
-                f"Point estimator should be `'mean'` or `'median'`, received `{point_estimator}` instead"
-            )
 
         # 0/3 INITIALIZE PIPELINE
 

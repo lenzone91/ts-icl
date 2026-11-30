@@ -179,3 +179,6 @@ def test_point_estimator_supports_numpy_quantile_levels_and_median_fallback(mode
     with pytest.warns(UserWarning, match="switch to `mean` estimator"):
         fallback = model._get_point_estimator("median", q_indices_no_median, q_no_median)
     assert fallback(torch.tensor([[[2.0, 8.0]]])).item() == pytest.approx(5.0)
+
+    with pytest.raises(ValueError, match="Point estimator should be"):
+        model._get_point_estimator("mode", q_indices, q_levels)
