@@ -1,3 +1,4 @@
+import numpy as np
 import pytest
 import torch
 
@@ -164,3 +165,17 @@ def test_irregular_rank2_value_cross_attention_matches_dense_fwd_and_bwd(model, 
     torch.testing.assert_close(out_rank2, out_dense, atol=1e-5, rtol=1e-5)
     for g_r2, g_ref in zip(grads_rank2, grads_dense):
         torch.testing.assert_close(g_r2, g_ref, atol=1e-5, rtol=1e-4)
+
+
+def test_point_estimator_supports_numpy_quantile_levels_and_median_fallback(model):
+    q_levels = np.linspace(0.1, 0.9, 9)
+    q_indices = model._get_quantile_indices(q_levels)
+    estimator = model._get_point_estimator("median", q_indices, q_levels)
+    sample = torch.arange(9, dtype=torch.float32).view(1, 1, 9)
+    assert estimator(sample).item() == pytest.approx(4.0)
+
+    q_no_median = [0.1, 0.9]
+    q_indices_no_median = model._get_quantile_indices(q_no_median)
+    with pytest.warns(UserWarning, match="switch to `mean` estimator"):
+        fallback = model._get_point_estimator("median", q_indices_no_median, q_no_median)
+    assert fallback(torch.tensor([[[2.0, 8.0]]])).item() == pytest.approx(5.0)

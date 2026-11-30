@@ -108,6 +108,11 @@ class TSICL:
         self.imputer.eval()
         self._model_devices: dict[str, torch.device | None] = {'forecasting': None, 'imputation': None}
 
+        # precompute quantile level -> output head index lookup (same for forecaster and imputer):
+        tf_icl = self.forecaster.tf_icl
+        grid_q = np.linspace(tf_icl.start_quantile * 100, tf_icl.end_quantile * 100, tf_icl.nb_quantiles)
+        self._quantile_index_map: dict[float, int] = {round(float(q), 6): i for i, q in enumerate(grid_q)}
+
         if self.compile:
             # Compile the forecaster hot paths only (skip imputer, which is rarely invoked on short slices)
             self.forecaster.tf_icl.tf_icl.compile(dynamic=True)
@@ -125,10 +130,10 @@ class TSICL:
         """Get the indices of selected quantiles in TS-ICL's output head.
 
         Parameters
-        -----------
+        ----------
         quantile_levels : Sequence[float]
             Selected quantile levels in (0, 1).
-        
+
         Returns
         -------
         quantile_indices : List[int]
@@ -139,35 +144,50 @@ class TSICL:
         ValueError
             If `quantile_levels` is empty, contains duplicates, or has a level not in the output distribution.
         """
-        if len(quantile_levels) == 0:
+        requested = [round(100 * float(q), 6) for q in quantile_levels]
+        if not requested:
             raise ValueError("`quantile_levels` must not be empty.")
-
-        # get model quantiles from forecaster (same for imputer):
-        start_quantile = self.forecaster.tf_icl.start_quantile
-        end_quantile   = self.forecaster.tf_icl.end_quantile
-        nb_quantiles   = self.forecaster.tf_icl.nb_quantiles
-
-        self.training_quantile_levels = [
-            round(q, 6)
-            for q in np.linspace(
-                start_quantile * 100,
-                end_quantile * 100,
-                nb_quantiles,
-            ).tolist()
-        ]
-
-        requested_levels = [round(100 * x, 6) for x in quantile_levels]
-
-        if len(set(requested_levels)) != len(requested_levels):
+        if len(set(requested)) != len(requested):
             raise ValueError(f"`quantile_levels` contains duplicate values: {quantile_levels}")
-
-        if not set(requested_levels).issubset(self.training_quantile_levels):
+        try:
+            return [self._quantile_index_map[q] for q in requested]
+        except KeyError as err:
             raise ValueError(
                 f"Misspecified arg `quantile_levels={quantile_levels}`, should be a subset of [0.01, 0.02, ..., 0.99]"
-            )
-        quantile_indices = [self.training_quantile_levels.index(q) for q in requested_levels]
+            ) from err
 
-        return quantile_indices
+    def _get_point_estimator(
+        self,
+        point_estimator: Literal['mean', 'median'],
+        quantile_indices: List[int],
+        quantile_levels: Sequence[float],
+    ) -> Callable[[torch.Tensor], torch.Tensor]:
+        """Return a callable mapping predicted quantiles `(..., Q)` to point estimates `(..., 1)`.
+
+        Parameters
+        ----------
+        point_estimator : Literal['mean', 'median']
+            Aggregation strategy across the selected quantiles.
+        quantile_indices : List[int]
+            Output-head indices corresponding to `quantile_levels`.
+        quantile_levels : Sequence[float]
+            Requested quantile levels (used for the fallback warning when `0.5` is missing).
+
+        Returns
+        -------
+        estimator : Callable[[torch.Tensor], torch.Tensor]
+            Function extracting the median slice (if requested and present) or the mean over quantiles.
+        """
+        if point_estimator == 'median':
+            median_head_idx = self._quantile_index_map.get(50.0)
+            if median_head_idx in quantile_indices:
+                median_idx = quantile_indices.index(median_head_idx)
+                return lambda x: x[..., median_idx:(median_idx + 1)]
+            warn(
+                f"Point estimator is `median` but `0.5` not in `quantile_levels`={quantile_levels}, "
+                "switch to `mean` estimator instead"
+            )
+        return lambda x: x.mean(-1, keepdim=True)
     
     def _get_device(self, device: torch.device | None) -> torch.device:
         """Resolve the inference device, falling back to CPU when CUDA is unavailable."""
@@ -178,6 +198,7 @@ class TSICL:
 
     @staticmethod
     def _validate_batch_size(batch_size: int) -> None:
+        """Ensure `batch_size` is a strictly positive integer (excluding booleans)."""
         if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
             raise ValueError(f"Arg `batch_size` must be a positive int, received {batch_size!r} instead.")
 
@@ -914,21 +935,9 @@ class TSICL:
         device = self._get_device(device)
         self._device = device
 
-        # get quantile indices:
+        # get quantile indices and pointwise estimator:
         quantile_indices = self._get_quantile_indices(quantile_levels)
-        
-        # get pointwise estimator fn:
-        def _get_median(x: torch.Tensor) -> torch.Tensor:
-            median_idx = quantile_levels.index(0.5)
-            return x[..., median_idx:(median_idx+1)]
-        
-        def _get_mean(x: torch.Tensor) -> torch.Tensor:
-            return x.mean(-1, keepdim = True)
-        
-        estimator = _get_median if point_estimator == 'median' else _get_mean
-        if point_estimator == 'median' and 0.5 not in quantile_levels:
-            warn(f"Point estimator is `median` but `0.5` not in `quantile_levels`={quantile_levels}, switch to `mean` estimator instead")
-            estimator = _get_mean
+        estimator = self._get_point_estimator(point_estimator, quantile_indices, quantile_levels)
 
         # 1/3 INPUT ADAPTER
 
