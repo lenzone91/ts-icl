@@ -238,7 +238,6 @@ def _predict_window_missing(
                         batch_size        = batch_size,
                         quantile_levels   = quantile_levels,
                         context_length    = max_context_length,
-                        device            = torch.device(device_map),
                         denormalize       = True,
                         squeeze_output    = False
                 )
@@ -304,7 +303,8 @@ def run_tsicl_experiment_missing(
     print("  Initializing model pipeline...")
     model = TSICL(
         model_path          = model_path,
-        allow_auto_download = False
+        allow_auto_download = False,
+        device              = device_map,
     )
 
     inference_time = 0.0

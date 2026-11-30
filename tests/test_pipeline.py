@@ -17,7 +17,7 @@ CPU_DEVICE = torch.device('cpu')
 
 
 def load_model() -> TSICL:
-    return TSICL(model_path = DUMMY_CKPT)
+    return TSICL(model_path = DUMMY_CKPT, device = GPU_DEVICE)
 
 def sparse_irregular_input_list(
     num_variates: int,
@@ -124,7 +124,6 @@ def test_impute_irregular(
         covars              = covars,
         batch_size          = BATCH_SIZE,
         quantile_levels     = q_levels,
-        device              = GPU_DEVICE,
         allow_auto_complete = auto_complete,
         replace_by_gt       = replace_by_gt,
         squeeze_output      = squeeze_out
@@ -277,7 +276,6 @@ def test_forecast_irregular(
         prediction_length    = pred_len,
         batch_size           = BATCH_SIZE,
         quantile_levels      = q_levels,
-        device               = GPU_DEVICE,
         allow_auto_complete  = auto_complete,
         allow_covar_forecast = covar_forecast,
         squeeze_output       = squeeze_out
@@ -387,7 +385,6 @@ def test_extract_latent_simple(
         covars,
         setting           = setting,
         batch_size        = BATCH_SIZE,
-        device            = GPU_DEVICE,
         prediction_length = pred_len,
     )
     assert isinstance(latents, torch.Tensor)

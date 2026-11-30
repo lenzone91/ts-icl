@@ -9,7 +9,7 @@ from tsicl.utils.scaler import CustomStandardScaler
 @pytest.fixture
 def model():
     torch.manual_seed(42)
-    return TSICL(model_path="tests/tsicl-dummy.ckpt", allow_auto_download=False)
+    return TSICL(model_path="tests/tsicl-dummy.ckpt", allow_auto_download=False, device="cpu")
 
 
 def test_ragged_forecast_checks_covariate_length_before_truncating(model):
@@ -17,7 +17,7 @@ def test_ragged_forecast_checks_covariate_length_before_truncating(model):
     covars = [torch.randn(8), torch.randn(20)]
 
     with pytest.raises(ValueError, match="Covariate of seq len 8 does not match context len 12"):
-        model.forecast(targets, covars=covars, prediction_length=4, context_length=4, device="cpu")
+        model.forecast(targets, covars=covars, prediction_length=4, context_length=4)
 
 
 @pytest.mark.parametrize("covars_on_horizon", [True, False])
@@ -33,7 +33,6 @@ def test_ragged_recursive_covariate_inference_keeps_sample_independent(model, co
         allow_auto_complete=covars_on_horizon,
         allow_covar_forecast=not covars_on_horizon,
         squeeze_output=False,
-        device="cpu",
     )
 
     _, batched = model.forecast(targets, covars=covars, **options)
@@ -45,7 +44,7 @@ def test_ragged_missing_targets_keep_all_variates_in_one_batch(model):
     target = torch.randn(12, 2)
     target[::3, 0] = torch.nan
     other = torch.randn(16, 2)
-    options = dict(prediction_length=4, squeeze_output=False, device="cpu")
+    options = dict(prediction_length=4, squeeze_output=False)
 
     _, predictions = model.forecast([target, other], batch_size=1, **options)
     _, expected = model.forecast(target.unsqueeze(0), batch_size=2, **options)
@@ -55,7 +54,7 @@ def test_ragged_missing_targets_keep_all_variates_in_one_batch(model):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_ragged_targets_can_live_on_different_devices(model):
     targets = [torch.randn(12), torch.randn(16), torch.randn(12).cuda()]
-    options = dict(prediction_length=4, squeeze_output=False, device="cpu")
+    options = dict(prediction_length=4, squeeze_output=False)
 
     _, mixed = model.forecast(targets, **options)
     _, cpu = model.forecast([x.cpu() for x in targets], **options)
@@ -68,7 +67,7 @@ def test_impute_replace_by_gt_preserves_only_original_observations(model, denorm
     targets[0, ::3] = torch.nan
     targets[1, 2] = torch.nan
     observed = ~targets.isnan()
-    options = dict(denormalize=denormalize, squeeze_output=False, device="cpu")
+    options = dict(denormalize=denormalize, squeeze_output=False)
 
     _, original = model.impute(targets, replace_by_gt=False, **options)
     _, replaced = model.impute(targets, replace_by_gt=True, **options)

@@ -50,7 +50,8 @@ def run_tsicl_experiment(
     # instantiate model:
     model = TSICL(
         model_path          = model_path,
-        allow_auto_download = False
+        allow_auto_download = False,
+        device              = device_map,
     )
 
     if quantile_levels is None:
@@ -81,7 +82,6 @@ def run_tsicl_experiment(
         _, batch_q = model.impute(
             inputs         = batch_x,
             batch_size     = len(batch_x),
-            device         = torch.device( device_map ),
             denormalize    = False,
             squeeze_output = False
         )

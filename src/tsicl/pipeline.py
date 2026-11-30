@@ -49,6 +49,10 @@ class TSICL:
     compile : bool, default=False
         If True, compiles the forecaster's ICL Transformer and its other hot paths
         with dynamic shapes for repeated inference.
+
+    device : torch.device or str, optional, default=None
+        Device used for inference (e.g. `'cuda'`, `'cuda:0'`, `'cpu'`).
+        Defaults to `'cuda'` when available, otherwise falls back to `'cpu'`.
     """
 
     def __init__(
@@ -58,6 +62,7 @@ class TSICL:
         allow_auto_download: bool = True,
         hf_repo_id: str = 'taharnbl/TS-ICL',
         compile: bool = False,
+        device: torch.device | str | None = None,
     ):
 
         self.model_path          = model_path
@@ -65,6 +70,7 @@ class TSICL:
         self.checkpoint_version  = checkpoint_version
         self.hf_repo_id          = hf_repo_id
         self.compile             = compile
+        self.device              = self._resolve_device(device)
         
         # load model:
         self._load_model()
@@ -198,12 +204,13 @@ class TSICL:
             )
         return lambda x: x.mean(-1, keepdim=True)
     
-    def _get_device(self, device: torch.device | None) -> torch.device:
+    @staticmethod
+    def _resolve_device(device: torch.device | str | None) -> torch.device:
         """Resolve the inference device, falling back to CPU when CUDA is unavailable."""
         if not torch.cuda.is_available():
             return torch.device('cpu')
 
-        return torch.device('cuda') if device is None else device
+        return torch.device('cuda' if device is None else device)
 
     @staticmethod
     def _validate_batch_size(batch_size: int) -> None:
@@ -226,7 +233,6 @@ class TSICL:
             imputed_c, _ = self.impute(
                 inputs          = covariates[..., c, :, :],
                 batch_size      = len(covariates),
-                device          = self._device,
                 denormalize     = True,
                 point_estimator = 'median',
                 replace_by_gt   = True,
@@ -284,7 +290,6 @@ class TSICL:
                 imputed_lookback, _ = self.impute(
                     inputs              = series_c,
                     batch_size          = len(series_c),
-                    device              = self._device,
                     denormalize         = True,
                     point_estimator     = 'median',
                     replace_by_gt       = True,
@@ -337,7 +342,6 @@ class TSICL:
                     prediction_length = horizon_len,
                     batch_size        = len(covariates_c),
                     context_length    = effective_context_len,
-                    device            = self._device,
                     denormalize       = True,
                     point_estimator   = 'median',
                     squeeze_output    = False
@@ -448,7 +452,6 @@ class TSICL:
         covars: List[torch.Tensor] | torch.Tensor | None = None,
         setting: Literal['imputation', 'forecasting'] = 'imputation',
         batch_size: int = 64,
-        device: torch.device | None = None,
         prediction_length: int = 0
     ) -> torch.Tensor | List[torch.Tensor]:
         """
@@ -467,16 +470,13 @@ class TSICL:
 
         batch_size : int
             The batch size used for prediction.
-
-        device : torch.device
-            Set device for inference run.
             
         Returns
         -------
         all_latents : torch.Tensor or List[torch.Tensor]
-            Extracted representations as a Tensor or a list of Tensor.
+            Extracted representations as a Tensor or a list of Tensors.
             If Tensor, the output shape is `(batch, num_variates, num_latents, hidden_dim)`, otherwise
-            each element of the list has shape `(num_variates, context_length, 1)`.
+            each element of the list has shape `(num_variates, num_latents, hidden_dim)`.
         """
 
         if setting not in ['imputation', 'forecasting']:
@@ -485,27 +485,15 @@ class TSICL:
             )
 
         self._validate_batch_size(batch_size)
-        device = self._get_device(device)
 
-        # define grid length:
-        grid_len = self._grid_len_imputation if setting == 'imputation' else self._grid_len_forecasting
-        
-        # 1/3 INPUT ADAPTER
-
-        # prepare inputs:
         inputs, covars, num_var = adapt_inputs(
             inputs            = inputs,
             covars            = covars,
             prediction_length = prediction_length if prediction_length > 0 else None,
         )
-        # inputs is now a tensor (bs, t, 1) or a list of tensors (num_var, t, 1)
-
-        # 2/3 RUN BATCH-WISE INFERENCE
 
         def _extract_batch(series_c: torch.Tensor, covars_idx: torch.Tensor | None) -> torch.Tensor:
-            grid = make_grid(grid_len, num_samples=len(series_c), device=device)
             z_ = self._run_forward(
-                grid               = grid,
                 series_c           = series_c,
                 covariates         = covars_idx,
                 prediction_length  = prediction_length,
@@ -516,31 +504,14 @@ class TSICL:
             )  # (bs, num_tokens, hidden_dim)
             return z_.cpu().detach()
 
-        if isinstance(inputs, list):
-            return self._run_bucketed_list(
-                inputs              = inputs,
-                covars              = covars if isinstance(covars, list) else None,
-                batch_size          = batch_size,
-                device              = device,
-                prediction_length   = prediction_length if setting == 'forecasting' else 0,
-                allow_auto_complete = False,
-                allow_covar_forecast = False,
-                context_length      = None,
-                run_batch_fn        = _extract_batch,
-            )
-
-        all_latents = [
-            _extract_batch(series_c, covars_idx)
-            for series_c, covars_idx in zip(
-                batchify(inputs, batch_size=batch_size, device=device),
-                batchify(covars, batch_size=batch_size, device=device, batch_len=len(inputs)),
-            )
-            if isinstance(series_c, torch.Tensor)
-        ]
-
-        # 3/3 COLLECT LATENTS
-        all_latents = torch.cat(all_latents, 0)
-        return rearrange(all_latents, '(b c) t d -> b c t d', c=num_var)
+        return self._run_batched(
+            inputs            = inputs,
+            covars            = covars,
+            num_var           = num_var,
+            batch_size        = batch_size,
+            run_batch_fn      = _extract_batch,
+            prediction_length = prediction_length if setting == 'forecasting' else 0,
+        )
 
     @torch.no_grad()
     def forecast(
@@ -551,7 +522,6 @@ class TSICL:
         batch_size: int = 64,
         quantile_levels: Sequence[float] = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9),
         context_length: int | None = None,
-        device: torch.device | None = None,
         denormalize: bool = True,
         point_estimator: Literal['mean', 'median'] = 'mean',
         allow_auto_complete: bool = False,
@@ -626,9 +596,6 @@ class TSICL:
             Maximum length used for the lookback window at inference.
             Defaults to the model maximum length, 4096.
         
-        device : torch.device
-            Set device for inference run.
-        
         denormalize : bool
             Whether to return z-normalized values (`False`) or denormalized values in data space (`True`).
         
@@ -672,11 +639,9 @@ class TSICL:
             pred_fn              = self._rollout_f,
             inputs               = inputs,
             covars               = covars,
-            grid_len             = self._grid_len_forecasting,
             prediction_length    = prediction_length,
             batch_size           = batch_size,
             quantile_levels      = quantile_levels,
-            device               = device,
             denormalize          = denormalize,
             point_estimator      = point_estimator,
             squeeze_output       = squeeze_output,
@@ -692,7 +657,6 @@ class TSICL:
         covars: List[torch.Tensor] | torch.Tensor | None = None,
         batch_size: int = 64,
         quantile_levels: Sequence[float] = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9),
-        device: torch.device | None = None,
         denormalize: bool = True,
         point_estimator: Literal['mean', 'median'] = 'mean',
         allow_auto_complete: bool = False,
@@ -743,9 +707,6 @@ class TSICL:
         quantile_levels : List[float]
             Quantile levels to compute, by default [0.1, 0.2, ..., 0.9].
             Must be a subset of [0.01, 0.02, ..., 0.99].
-
-        device : torch.device
-            Set device for inference run.
         
         denormalize : bool
             Whether to return z-normalized values (`False`) or denormalized values in data space (`True`).
@@ -782,10 +743,8 @@ class TSICL:
             pred_fn             = self._rollout_i,
             inputs              = inputs,
             covars              = covars,
-            grid_len            = self._grid_len_imputation,
             batch_size          = batch_size,
             quantile_levels     = quantile_levels,
-            device              = device,
             denormalize         = denormalize,
             point_estimator     = point_estimator,
             squeeze_output      = squeeze_output,
@@ -797,12 +756,77 @@ class TSICL:
     # FORWARD PASS
     # ---------------
 
+    def _run_batched(
+        self,
+        inputs: List[torch.Tensor] | torch.Tensor,
+        covars: List[torch.Tensor] | torch.Tensor | None,
+        num_var: int,
+        batch_size: int,
+        run_batch_fn: Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor],
+        prediction_length: int = 0,
+        allow_auto_complete: bool = False,
+        allow_covar_forecast: bool = False,
+        context_length: int | None = None,
+        preserve_batches: bool = False,
+    ) -> List[torch.Tensor] | torch.Tensor:
+        """Execute `run_batch_fn` across ragged lists (bucketed) or uniform tensors (`batchify`).
+
+        Parameters
+        ----------
+        inputs : List[torch.Tensor] or torch.Tensor
+            Standardized targets from `adapt_inputs`.
+        covars : List[torch.Tensor] or torch.Tensor or None
+            Standardized covariates aligned with `inputs`.
+        num_var : int
+            Number of target variates folded into the batch dimension.
+        batch_size : int
+            Maximum batch size per forward pass.
+        run_batch_fn : Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor]
+            Per-batch inference callback returning a CPU tensor of shape `(bs, T, D)`.
+        prediction_length : int, default=0
+            Forecast horizon length (0 for imputation).
+        allow_auto_complete : bool, default=False
+            Whether missing values may be imputed recursively.
+        allow_covar_forecast : bool, default=False
+            Whether past-only covariates may be forecasted recursively.
+        context_length : int, optional
+            Optional maximum lookback length for forecasting.
+        preserve_batches : bool, default=False
+            If True, skip cross-sample bucketing for ragged list inputs.
+
+        Returns
+        -------
+        outputs : List[torch.Tensor] or torch.Tensor
+            List of `(num_var, T, D)` tensors for ragged inputs, or `(B, num_var, T, D)` tensor.
+        """
+        if isinstance(inputs, list):
+            return self._run_bucketed_list(
+                inputs               = inputs,
+                covars               = covars if isinstance(covars, list) else None,
+                batch_size           = batch_size,
+                prediction_length    = prediction_length,
+                allow_auto_complete  = allow_auto_complete,
+                allow_covar_forecast = allow_covar_forecast,
+                context_length       = context_length,
+                run_batch_fn         = run_batch_fn,
+                preserve_batches     = preserve_batches,
+            )
+
+        batch_outs = [
+            run_batch_fn(series_ctx, covar_ctx)
+            for series_ctx, covar_ctx in zip(
+                batchify(inputs, batch_size=batch_size, device=self.device),
+                batchify(covars, batch_size=batch_size, device=self.device, batch_len=len(inputs)),
+            )
+            if isinstance(series_ctx, torch.Tensor)
+        ]
+        return rearrange(torch.cat(batch_outs, 0), '(b c) t d -> b c t d', c=num_var)
+
     def _run_bucketed_list(
         self,
         inputs: List[torch.Tensor],
         covars: List[torch.Tensor] | None,
         batch_size: int,
-        device: torch.device,
         prediction_length: int,
         allow_auto_complete: bool,
         allow_covar_forecast: bool,
@@ -817,7 +841,7 @@ class TSICL:
         """
         if preserve_batches:
             return [
-                run_batch_fn(series.to(device), covars[idx].to(device) if covars is not None else None)
+                run_batch_fn(series.to(self.device), covars[idx].to(self.device) if covars is not None else None)
                 for idx, series in enumerate(inputs)
             ]
 
@@ -842,7 +866,7 @@ class TSICL:
                 allow_covar_forecast and covar_t == orig_t
             )
             if cov_i is not None and uses_recursive_covar_inference and torch.isnan(cov_i).any():
-                results[idx] = run_batch_fn(series_i.to(device), cov_i.to(device))
+                results[idx] = run_batch_fn(series_i.to(self.device), cov_i.to(self.device))
                 continue
 
             if effective_ctx is not None and series_i.shape[1] > effective_ctx:
@@ -853,7 +877,7 @@ class TSICL:
 
             if torch.isnan(series_i).any():
                 results[idx] = run_batch_fn(
-                    series_i.to(device), cov_i.to(device) if cov_i is not None else None
+                    series_i.to(self.device), cov_i.to(self.device) if cov_i is not None else None
                 )
                 continue
 
@@ -867,12 +891,14 @@ class TSICL:
                 chunk = items[start:start + items_per_batch]
                 if len(chunk) == 1:
                     idx, series, covar = chunk[0]
-                    results[idx] = run_batch_fn(series.to(device), covar.to(device) if covar is not None else None)
+                    results[idx] = run_batch_fn(
+                        series.to(self.device), covar.to(self.device) if covar is not None else None
+                    )
                     continue
 
-                batch = torch.cat([series for _, series, _ in chunk]).to(device)
+                batch = torch.cat([series for _, series, _ in chunk]).to(self.device)
                 covariates = [covar for _, _, covar in chunk if covar is not None]
-                covar_batch = torch.cat(covariates).to(device) if covariates else None
+                covar_batch = torch.cat(covariates).to(self.device) if covariates else None
                 out = run_batch_fn(batch, covar_batch).unflatten(0, (len(chunk), num_var))
                 results.update((item[0], pred) for item, pred in zip(chunk, out.unbind(0)))
 
@@ -882,12 +908,10 @@ class TSICL:
         self,
         pred_fn: Callable,
         inputs,
-        grid_len: int,
         covars: List[torch.Tensor] | torch.Tensor | np.ndarray | None = None,
         prediction_length: int = 0,
         batch_size: int = 64,
         quantile_levels: Sequence[float] = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9),
-        device: torch.device | None = None,
         denormalize: bool = False,
         point_estimator: Literal['mean', 'median'] = 'mean',
         squeeze_output: bool = True,
@@ -899,13 +923,10 @@ class TSICL:
         Parameters
         ----------
         inputs
-            Available context values either has a tensor or a list of tensors.
-        
-        grid_len : int
-            Max grid length for imputation or forecasting.
+            Available context values either as a tensor or a list of tensors.
 
-        covar
-            The optional covariates available to help imputing `inputs`.
+        covars
+            The optional covariates available to help forecasting or imputing `inputs`.
         
         prediction_length : int
             Queried horizon length (forecasting only).
@@ -913,14 +934,11 @@ class TSICL:
         batch_size : int
             Max batch size to process the inputs.
         
-        quantiles_levels : list[float]
+        quantile_levels : Sequence[float]
             List of quantiles to fetch.
         
-        device : torch.device
-            Device to map the model to.
-        
         denormalize : bool
-            Whether the undo z-normalization after predicting.
+            Whether to undo z-normalization after predicting.
         
         point_estimator : Literal['mean', 'median']:
             Set pointwise estimator as the `mean` of all quantiles or as the 0.5 quantile (`'median'`).
@@ -936,10 +954,6 @@ class TSICL:
 
         # 0/3 INITIALIZE PIPELINE
 
-        device = self._get_device(device)
-        self._device = device
-
-        # get quantile indices and pointwise estimator:
         quantile_indices = self._get_quantile_indices(quantile_levels)
         estimator = self._get_point_estimator(point_estimator, quantile_indices, quantile_levels)
 
@@ -947,21 +961,16 @@ class TSICL:
 
         self._validate_batch_size(batch_size)
 
-        # prepare inputs:
         inputs, covars, num_var = adapt_inputs(
             inputs            = inputs,
             covars            = covars,
             prediction_length = prediction_length if prediction_length > 0 else None,
         )
-        # inputs is now a tensor (bs, t, 1) or a list of tensors (num_var, t, 1)
-        # covars is now a tensor (bs, c, t, 1) or a list of tensors (num_var, c, t, 1) or None
 
         # 2/3 RUN BATCH-WISE INFERENCE
 
         def _predict_one_batch(series_ctx: torch.Tensor, covar_ctx: torch.Tensor | None) -> torch.Tensor:
-            grid = make_grid(grid_len, num_samples=len(series_ctx), device=device)
             yhat = pred_fn(
-                grid              = grid,
                 series_c          = series_ctx,
                 covariates        = covar_ctx,
                 prediction_length = prediction_length,
@@ -972,31 +981,21 @@ class TSICL:
 
         # 3/3 COLLECT FORECASTS
 
-        if isinstance(inputs, list):
-            quantiles = self._run_bucketed_list(
-                inputs              = inputs,
-                covars              = covars if isinstance(covars, list) else None,
-                batch_size          = batch_size,
-                device              = device,
-                prediction_length   = prediction_length,
-                allow_auto_complete = kwargs.get('allow_auto_complete', False),
-                allow_covar_forecast = kwargs.get('allow_covar_forecast', False),
-                context_length      = kwargs.get('context_length'),
-                run_batch_fn        = _predict_one_batch,
-                preserve_batches    = not denormalize or prediction_length > self.max_target_length,
-            )
-            point_forecast = [estimator(x) for x in quantiles]  # (c, t, 1)
-        else:
-            batch_preds = [
-                _predict_one_batch(series_ctx, covar_ctx)
-                for series_ctx, covar_ctx in zip(
-                    batchify(inputs, batch_size=batch_size, device=device),
-                    batchify(covars, batch_size=batch_size, device=device, batch_len=len(inputs)),
-                )
-                if isinstance(series_ctx, torch.Tensor)
-            ]
-            quantiles = rearrange(torch.cat(batch_preds, 0), '(b c) t q -> b c t q', c=num_var)
-            point_forecast = estimator(quantiles)  # (b, c, t, 1)
+        quantiles = self._run_batched(
+            inputs               = inputs,
+            covars               = covars,
+            num_var              = num_var,
+            batch_size           = batch_size,
+            run_batch_fn         = _predict_one_batch,
+            prediction_length    = prediction_length,
+            allow_auto_complete  = kwargs.get('allow_auto_complete', False),
+            allow_covar_forecast = kwargs.get('allow_covar_forecast', False),
+            context_length       = kwargs.get('context_length'),
+            preserve_batches     = not denormalize or prediction_length > self.max_target_length,
+        )
+        point_forecast = (
+            [estimator(x) for x in quantiles] if isinstance(quantiles, list) else estimator(quantiles)
+        )
 
         # safety check:
         expected_len = len(inputs) if isinstance(inputs, list) else len(inputs) // num_var
@@ -1010,7 +1009,6 @@ class TSICL:
 
     def _rollout_f(
         self,
-        grid: torch.Tensor,
         series_c: torch.Tensor,
         covariates: torch.Tensor | None,
         prediction_length: int,
@@ -1070,7 +1068,6 @@ class TSICL:
                     ], dim=-2) if covar_on_future else covar_past
 
                 yhat_ii = self._run_forward(
-                    grid                 = grid,
                     series_c             = series_c,
                     covariates           = covariates_ii,
                     prediction_length    = pred_len,
@@ -1106,7 +1103,6 @@ class TSICL:
         else:
 
             yhat = self._run_forward(
-                grid                 = grid,
                 series_c             = series_c,
                 covariates           = covariates,
                 prediction_length    = prediction_length,
@@ -1122,7 +1118,6 @@ class TSICL:
 
     def _rollout_i(
         self,
-        grid: torch.Tensor,
         series_c: torch.Tensor,
         covariates: torch.Tensor | None,
         denormalize: bool,
@@ -1152,7 +1147,6 @@ class TSICL:
             )
 
         return self._run_forward(
-            grid                = grid,
             series_c            = series_c,
             covariates          = covariates,
             prediction_length   = prediction_length,
@@ -1165,7 +1159,6 @@ class TSICL:
             
     def _run_forward(
         self,
-        grid: torch.Tensor,
         series_c: torch.Tensor,
         covariates: torch.Tensor | None,
         prediction_length: int | None,
@@ -1185,9 +1178,11 @@ class TSICL:
                 f"Arg setting should either be 'imputation' or 'forecasting', received '{setting}' instead"
             )
 
-        assert grid.ndim == 3        
         assert series_c.ndim == 3
         assert series_c.shape[-1] == 1
+
+        grid_len = self._grid_len_imputation if setting == 'imputation' else self._grid_len_forecasting
+        grid = make_grid(grid_len, num_samples=len(series_c), device=series_c.device)
         
         if setting == 'forecasting':
             if (not isinstance(prediction_length, int)) or prediction_length <= 0:

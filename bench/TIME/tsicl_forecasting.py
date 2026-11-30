@@ -81,7 +81,8 @@ def run_tsicl_experiment(
         print(f"  Initializing model pipeline...")
         model = TSICL(
             model_path          = model_path,
-            allow_auto_download = False
+            allow_auto_download = False,
+            device              = device_map,
         )
 
         # Dataset Initialization
@@ -155,7 +156,6 @@ def run_tsicl_experiment(
                             batch_size        = batch_size,
                             quantile_levels   = quantile_levels,
                             context_length    = context_length,
-                            device            = torch.device(device_map),
                             denormalize       = True,
                             squeeze_output    = False
                     )

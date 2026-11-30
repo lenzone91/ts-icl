@@ -221,7 +221,6 @@ def _predict_window(
                         batch_size        = batch_size,
                         quantile_levels   = quantile_levels,
                         context_length    = max_context_length,
-                        device            = torch.device(device_map),
                         denormalize       = True,
                         squeeze_output    = False
                 )
@@ -288,6 +287,7 @@ def run_tsicl_experiment(
     model = TSICL(
         model_path          = model_path,
         allow_auto_download = True,
+        device              = device_map,
     )
 
     if make_plots:

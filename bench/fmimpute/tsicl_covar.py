@@ -52,7 +52,8 @@ def run_tsicl_experiment(
     # instantiate model:
     model = TSICL(
         model_path          = model_path,
-        allow_auto_download = False
+        allow_auto_download = False,
+        device              = device_map,
     )
 
     if quantile_levels is None:
@@ -92,7 +93,6 @@ def run_tsicl_experiment(
             inputs              = batch_x,
             covars              = x_covar if use_sparse_covariates else batch_covar if use_covariates else None,
             batch_size          = len(batch_x),
-            device              = torch.device( device_map ),
             denormalize         = False,
             allow_auto_complete = use_sparse_covariates,
             squeeze_output      = False
