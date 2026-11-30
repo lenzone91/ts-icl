@@ -261,17 +261,13 @@ def _standardize_covar_list(covars: list[torch.Tensor]) -> list[torch.Tensor]:
 
 def validate_target_inputs(
     inputs: list | torch.Tensor | np.ndarray | pd.DataFrame,
-    batch_size: int,
-) -> Tuple[int, bool, int, list[torch.Tensor] | torch.Tensor]:
+) -> Tuple[list[torch.Tensor] | torch.Tensor, int]:
     """Validate and standardize target inputs into `(bs * C, T, 1)` or `list[(C, T_i, 1)]`.
 
     Accepts a Tensor, NumPy array, DataFrame, or non-empty list of arrays/DataFrames/dicts.
-    Enforces a positive `batch_size` and uniform `num_variates` across list elements.
-    Returns `(num_batches, is_tensor, num_var, standardized_inputs)`.
+    Enforces uniform `num_variates` across list elements.
+    Returns `(standardized_inputs, num_var)`.
     """
-    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
-        raise ValueError(f"Arg `batch_size` must be a positive int, received {batch_size!r} instead.")
-
     if isinstance(inputs, list):
         if len(inputs) == 0:
             raise ValueError("`inputs` list must not be empty.")
@@ -292,8 +288,7 @@ def validate_target_inputs(
 
     if isinstance(out, torch.Tensor):
         out, num_var = _check_input_dim(out, has_batch_dim=True)
-        num_batches = (len(out) + batch_size - 1) // batch_size
-        return num_batches, True, num_var, out
+        return out, num_var
 
     checked = [_check_input_dim(x, has_batch_dim=False) for x in out]
     num_vars = [x[1] for x in checked]
@@ -302,21 +297,20 @@ def validate_target_inputs(
             f"All elements in `inputs` list must have the same number of variates, received {num_vars}."
         )
     tensors = [x[0] for x in checked]
-    return len(tensors), False, num_vars[0], tensors
+    return tensors, num_vars[0]
 
 
 def validate_covar_inputs(
     covars: list | torch.Tensor | np.ndarray | None,
     expected_past_lengths: Sequence[int] | None = None,
     expected_future_length: int | None = None,
-) -> Tuple[bool, list[torch.Tensor] | torch.Tensor | None]:
-    """Validate and standardize covariates into `(bs, C, T, 1)` or `list[(1, C, T_i, 1)]`.
+) -> list[torch.Tensor] | torch.Tensor | None:
+    """Validate and standardize covariates into `(bs, C, T, 1)`, `list[(1, C, T_i, 1)]`, or `None`.
 
     Accepts `None`, a Tensor/NumPy array, or a non-empty list of arrays/DataFrames/dicts.
-    Returns `(is_cov_tensor, standardized_covars)`.
     """
     if covars is None:
-        return True, None
+        return None
 
     if isinstance(covars, (np.ndarray, torch.Tensor)):
         parsed: torch.Tensor | list[torch.Tensor] | None = _to_float_tensor(covars, name="covars")
@@ -332,7 +326,7 @@ def validate_covar_inputs(
                 expected_future_length=expected_future_length,
             )
             if parsed is None:
-                return True, None
+                return None
         else:
             parsed = [_to_float_tensor(x, name="covars") for x in covars]
 
@@ -342,22 +336,18 @@ def validate_covar_inputs(
         raise ValueError(f"Unsupported type {type(covars)}")
 
     if isinstance(parsed, torch.Tensor):
-        return True, _standardize_covar_tensor(parsed)
-    return False, _standardize_covar_list(parsed)
+        return _standardize_covar_tensor(parsed)
+    return _standardize_covar_list(parsed)
 
 
 def adapt_inputs(
     inputs,
     covars: list | torch.Tensor | np.ndarray | None = None,
-    batch_size: int = 32,
     prediction_length: int | None = None,
 ) -> Tuple[
     list[torch.Tensor] | torch.Tensor,
     list[torch.Tensor] | torch.Tensor | None,
     int,
-    int,
-    bool,
-    bool,
 ]:
     """Preprocess raw target and covariate inputs into standardized TS-ICL tensors.
 
@@ -365,7 +355,7 @@ def adapt_inputs(
     validates targets and covariates independently, broadcasts covariates across target
     variates in multivariate settings, and verifies batch/alignment consistency.
 
-    Returns `(std_inputs, std_covars, num_var, num_batches, is_tensor, has_covar)`.
+    Returns `(std_inputs, std_covars, num_var)`.
     """
     if isinstance(inputs, list) and len(inputs) > 0 and all(isinstance(d, dict) for d in inputs):
         has_covar_keys = any(
@@ -383,21 +373,26 @@ def adapt_inputs(
                 )
             covars = [{k: v for k, v in x.items() if k != "target"} for x in inputs]
 
-    num_batches, is_tensor, num_var, std_inputs = validate_target_inputs(inputs, batch_size=batch_size)
+    std_inputs, num_var = validate_target_inputs(inputs)
 
     expected_past_lengths = (
         [std_inputs.shape[1]] * (len(std_inputs) // num_var)
         if isinstance(std_inputs, torch.Tensor)
         else [x.shape[1] for x in std_inputs]
     )
-    is_cov_tensor, std_covars = validate_covar_inputs(
+    std_covars = validate_covar_inputs(
         covars,
         expected_past_lengths=expected_past_lengths,
         expected_future_length=prediction_length,
     )
 
-    has_covar = std_covars is not None
-    if has_covar:
+    if std_covars is not None:
+        if isinstance(std_covars, torch.Tensor) != isinstance(std_inputs, torch.Tensor):
+            raise ValueError(
+                "Inconsistent alignment between `inputs` and `covars` "
+                "(one has uniform sequence lengths and the other does not)."
+            )
+
         if isinstance(std_covars, torch.Tensor) and len(std_covars) != len(std_inputs):
             if len(std_covars) * num_var != len(std_inputs):
                 raise ValueError(
@@ -421,10 +416,5 @@ def adapt_inputs(
                 f"Number of covariate samples ({len(std_covars)}) does not match "
                 f"number of target samples ({len(std_inputs)})."
             )
-        if is_cov_tensor != is_tensor:
-            raise ValueError(
-                "Inconsistent alignment between `inputs` and `covars` "
-                "(one has uniform sequence lengths and the other does not)."
-            )
 
-    return std_inputs, std_covars, num_var, num_batches, is_tensor, has_covar
+    return std_inputs, std_covars, num_var

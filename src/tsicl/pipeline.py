@@ -176,6 +176,11 @@ class TSICL:
 
         return torch.device('cuda') if device is None else device
 
+    @staticmethod
+    def _validate_batch_size(batch_size: int) -> None:
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
+            raise ValueError(f"Arg `batch_size` must be a positive int, received {batch_size!r} instead.")
+
     # ---------------
     # TASK UTILS
     # ---------------
@@ -449,6 +454,7 @@ class TSICL:
                 f"Arg setting should either be 'imputation' or 'forecasting', received '{setting}' instead"
             )
 
+        self._validate_batch_size(batch_size)
         device = self._get_device(device)
 
         # define grid length:
@@ -457,10 +463,9 @@ class TSICL:
         # 1/3 INPUT ADAPTER
 
         # prepare inputs:
-        inputs, covars, num_var, _, _, _ = adapt_inputs(
+        inputs, covars, num_var = adapt_inputs(
             inputs            = inputs,
             covars            = covars,
-            batch_size        = batch_size,
             prediction_length = prediction_length if prediction_length > 0 else None,
         )
         # inputs is now a tensor (bs, t, 1) or a list of tensors (num_var, t, 1)
@@ -927,11 +932,12 @@ class TSICL:
 
         # 1/3 INPUT ADAPTER
 
+        self._validate_batch_size(batch_size)
+
         # prepare inputs:
-        inputs, covars, num_var, _, is_tensor, _ = adapt_inputs(
+        inputs, covars, num_var = adapt_inputs(
             inputs            = inputs,
             covars            = covars,
-            batch_size        = batch_size,
             prediction_length = prediction_length if prediction_length > 0 else None,
         )
         # inputs is now a tensor (bs, t, 1) or a list of tensors (num_var, t, 1)
@@ -980,7 +986,7 @@ class TSICL:
             point_forecast = estimator(quantiles)  # (b, c, t, 1)
 
         # safety check:
-        expected_len = len(inputs) // num_var if is_tensor else len(inputs)
+        expected_len = len(inputs) if isinstance(inputs, list) else len(inputs) // num_var
         assert len(quantiles) == expected_len
 
         if squeeze_output:

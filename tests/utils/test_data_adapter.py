@@ -6,8 +6,9 @@ import random
 import torch
 
 from tsicl.utils.data_adapter import (
+    adapt_inputs,
     validate_target_inputs,
-    validate_covar_inputs
+    validate_covar_inputs,
 )
 
 
@@ -15,101 +16,100 @@ SEQ_LEN=10
 
 
 @pytest.mark.parametrize(
-    "inputs, bs, expected_infos",
+    "inputs, expected_infos",
     [
         # 1D tensor inputs
-        (torch.randn(10), 4, (1, True, 1)),
+        (torch.randn(10), (True, 1)),
 
         # 1D np array inputs
-        (np.random.rand(10), 4, (1, True, 1)),
+        (np.random.rand(10), (True, 1)),
         
         # 2D tensor inputs
-        (torch.randn(18, 10), 4, (5, True, 1)),
+        (torch.randn(18, 10), (True, 1)),
 
         # 2D np array inputs
-        (np.random.rand(18, 10), 4, (5, True, 1)),
+        (np.random.rand(18, 10), (True, 1)),
 
         # 2D DataFrame inputs
-        (pd.DataFrame(np.random.rand(18, 10)), 4, (5, True, 1)),
+        (pd.DataFrame(np.random.rand(18, 10)), (True, 1)),
 
         # 3D tensor inputs, univariate
-        (torch.randn(18, 10, 1), 4, (5, True, 1)),
+        (torch.randn(18, 10, 1), (True, 1)),
 
         # 3D tensor inputs, multivariate
-        (torch.randn(18, 10, 3), 4, (14, True, 3)),
+        (torch.randn(18, 10, 3), (True, 3)),
 
 
         # list of regular 1D Tensors
-        ([torch.randn(10) for _ in range(9)], 4, (3, True, 1)),
+        ([torch.randn(10) for _ in range(9)], (True, 1)),
 
         # list of regular 1D np arrays
-        ([np.random.rand(10) for _ in range(9)], 4, (3, True, 1)),
+        ([np.random.rand(10) for _ in range(9)], (True, 1)),
 
         # list of regular 1D DataFrame
-        ([pd.DataFrame(np.random.rand(10)) for _ in range(9)], 4, (3, True, 1)),
+        ([pd.DataFrame(np.random.rand(10)) for _ in range(9)], (True, 1)),
 
         # list of regular 2D Tensors (seq_len, covars)
-        ([torch.randn(10,2) for _ in range(9)], 4, (5, True, 2)),
+        ([torch.randn(10,2) for _ in range(9)], (True, 2)),
 
         # list of regular 2D np arrays (seq_len, covars)
-        ([np.random.rand(10,2) for _ in range(9)], 4, (5, True, 2)),
+        ([np.random.rand(10,2) for _ in range(9)], (True, 2)),
 
         # list of regular 2D DataFrame (seq_len, covars)
-        ([pd.DataFrame(np.random.rand(10,2)) for _ in range(9)], 4, (5, True, 2)),
+        ([pd.DataFrame(np.random.rand(10,2)) for _ in range(9)], (True, 2)),
 
 
         # list of irregular 1D Tensors
-        ([torch.randn(random.randint(8,12)) for _ in range(9)], 4, (9, False, 1)),
+        ([torch.randn(random.randint(8,12)) for _ in range(9)], (False, 1)),
 
         # list of irregular 1D np arrays
-        ([np.random.rand(random.randint(6,12)) for _ in range(9)], 4, (9, False, 1)),
+        ([np.random.rand(random.randint(6,12)) for _ in range(9)], (False, 1)),
 
         # list of irregular 1D DataFrame
-        ([pd.DataFrame(np.random.rand(random.randint(6,12))) for _ in range(9)], 4, (9, False, 1)),
+        ([pd.DataFrame(np.random.rand(random.randint(6,12))) for _ in range(9)], (False, 1)),
 
         # list of irregular 2D Tensors (seq_len, covars)
-        ([torch.randn(random.randint(6,12),2) for _ in range(9)], 4, (9, False, 2)),
+        ([torch.randn(random.randint(6,12),2) for _ in range(9)], (False, 2)),
 
         # list of irregular 2D np arrays (seq_len, covars)
-        ([np.random.rand(random.randint(6,12),2) for _ in range(9)], 4, (9, False, 2)),
+        ([np.random.rand(random.randint(6,12),2) for _ in range(9)], (False, 2)),
 
         # list of irregular 2D DataFrame (seq_len, covars)
-        ([pd.DataFrame(np.random.rand(random.randint(6,12),2)) for _ in range(9)], 4, (9, False, 2)),
+        ([pd.DataFrame(np.random.rand(random.randint(6,12),2)) for _ in range(9)], (False, 2)),
 
 
         # list of dicts with 1D regular Tensor targets
-        ([{'target': torch.randn(10)} for _ in range(10)], 4, (3, True, 1)),
+        ([{'target': torch.randn(10)} for _ in range(10)], (True, 1)),
 
         # list of dicts with 1D regular array targets
-        ([{'target': np.random.rand(10)} for _ in range(10)], 4, (3, True, 1)),
+        ([{'target': np.random.rand(10)} for _ in range(10)], (True, 1)),
 
         # list of dicts with 2D regular Tensor targets
-        ([{'target': torch.randn(10,3)} for _ in range(10)], 4, (8, True, 3)),
+        ([{'target': torch.randn(10,3)} for _ in range(10)], (True, 3)),
 
         # list of dicts with 2D regular array targets
-        ([{'target': np.random.rand(10,3)} for _ in range(10)], 4, (8, True, 3)),
+        ([{'target': np.random.rand(10,3)} for _ in range(10)], (True, 3)),
 
 
         # list of dicts with 1D irregular Tensor targets
-        ([{'target': torch.randn(random.randint(6,12))} for _ in range(10)], 4, (10, False, 1)),
+        ([{'target': torch.randn(random.randint(6,12))} for _ in range(10)], (False, 1)),
 
         # list of dicts with 1D irregular array targets
-        ([{'target': np.random.rand(random.randint(3,10))} for _ in range(10)], 4, (10, False, 1)),
+        ([{'target': np.random.rand(random.randint(3,10))} for _ in range(10)], (False, 1)),
 
         # list of dicts with 2D irregular Tensor targets
-        ([{'target': torch.randn(random.randint(6,12), 2)} for _ in range(10)], 4, (10, False, 2)),
+        ([{'target': torch.randn(random.randint(6,12), 2)} for _ in range(10)], (False, 2)),
 
         # list of dicts with 2D irregular array targets
-        ([{'target': np.random.rand(random.randint(3,10),4)} for _ in range(10)], 4, (10, False, 4)),
+        ([{'target': np.random.rand(random.randint(3,10),4)} for _ in range(10)], (False, 4)),
     ]
 )
 def test_validate_target_inputs_format_ok(
     inputs,
-    bs,
     expected_infos
 ):
     
-    num_batches, is_tensor, num_var, out = validate_target_inputs(inputs, batch_size=bs)
+    out, num_var = validate_target_inputs(inputs)
 
     # check all target tensors are 3D (bs, seq_len, 1)
     if isinstance(out, list):
@@ -118,32 +118,31 @@ def test_validate_target_inputs_format_ok(
         assert out.ndim == 3 and out.shape[-1] == 1
 
     # check that all infos are correct
-    assert (num_batches, is_tensor, num_var) == expected_infos
+    assert (isinstance(out, torch.Tensor), num_var) == expected_infos
 
 
     return
 
 
 @pytest.mark.parametrize(
-   "inputs, bs",
+   "inputs",
    [
        # one sample contains nan only
-       (torch.stack([torch.randn(10), torch.nan * torch.ones(10)], dim=0), 2),
+       torch.stack([torch.randn(10), torch.nan * torch.ones(10)], dim=0),
 
-       # Tensor  or array is 4D
-       (torch.randn(8,1,10,1), 4),
-       (np.random.randn(8,1,10,1), 4),
+       # Tensor or array is 4D
+       torch.randn(8,1,10,1),
+       np.random.randn(8,1,10,1),
 
        # dict has no key 'target'
-       ([{'tgt' : torch.randn(10)} for _ in range(3)], 4)
+       [{'tgt' : torch.randn(10)} for _ in range(3)],
    ]
 )
 def test_invalid_target_inputs_format_raise_value_error(
     inputs,
-    bs,
 ):
     with pytest.raises(ValueError):
-        _ = validate_target_inputs(inputs, batch_size=bs)
+        _ = validate_target_inputs(inputs)
 
     return
 
@@ -231,9 +230,9 @@ def test_validate_covar_inputs_format_ok(
     num_covars
 ):
     
-    is_cov_tensor, covars = validate_covar_inputs(covars)
-        
-    assert is_cov_tensor == is_tensor
+    covars = validate_covar_inputs(covars)
+
+    assert (covars is None or isinstance(covars, torch.Tensor)) == is_tensor
     if covars is None:
         return
     
@@ -274,3 +273,24 @@ def test_invalid_covar_inputs_format_raise_value_error( covars ):
         _ = validate_covar_inputs(covars)
 
     return
+
+
+def test_adapt_inputs_returns_standardized_triplet():
+    targets = torch.randn(2, SEQ_LEN, 3)
+    covars = torch.randn(2, SEQ_LEN, 2)
+
+    std_inputs, std_covars, num_var = adapt_inputs(targets, covars=covars)
+
+    assert isinstance(std_inputs, torch.Tensor)
+    assert isinstance(std_covars, torch.Tensor)
+    assert std_inputs.shape == (6, SEQ_LEN, 1)
+    assert std_covars.shape == (6, 2, SEQ_LEN, 1)
+    assert num_var == 3
+
+
+def test_adapt_inputs_rejects_mismatched_alignment():
+    targets = [torch.randn(8), torch.randn(10)]
+    covars = torch.randn(2, 10, 1)
+
+    with pytest.raises(ValueError, match="Inconsistent alignment"):
+        adapt_inputs(targets, covars=covars)
