@@ -177,28 +177,6 @@ class TSICL:
         return torch.device('cuda') if device is None else device
 
     # ---------------
-    # ADAPTER UTILS
-    # ---------------
-
-    def input_adapter(
-        self,
-        inputs,
-        covars: list | torch.Tensor | np.ndarray | None = None,
-        batch_size: int = 32,
-        prediction_length: int | None = None,
-    ):
-        """Preprocess raw target and covariate inputs into standardized TS-ICL tensors.
-
-        Delegates to `tsicl.utils.data_adapter.adapt_inputs`.
-        """
-        return adapt_inputs(
-            inputs=inputs,
-            covars=covars,
-            batch_size=batch_size,
-            prediction_length=prediction_length,
-        )
-
-    # ---------------
     # TASK UTILS
     # ---------------
 
@@ -479,7 +457,7 @@ class TSICL:
         # 1/3 INPUT ADAPTER
 
         # prepare inputs:
-        inputs, covars, num_var, _, _, _ = self.input_adapter(
+        inputs, covars, num_var, _, _, _ = adapt_inputs(
             inputs            = inputs,
             covars            = covars,
             batch_size        = batch_size,
@@ -950,7 +928,7 @@ class TSICL:
         # 1/3 INPUT ADAPTER
 
         # prepare inputs:
-        inputs, covars, num_var, _, is_tensor, _ = self.input_adapter(
+        inputs, covars, num_var, _, is_tensor, _ = adapt_inputs(
             inputs            = inputs,
             covars            = covars,
             batch_size        = batch_size,
