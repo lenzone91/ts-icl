@@ -213,10 +213,10 @@ class TSICL:
         return torch.device('cuda' if device is None else device)
 
     @staticmethod
-    def _validate_batch_size(batch_size: int) -> None:
-        """Ensure `batch_size` is a strictly positive integer (excluding booleans)."""
-        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
-            raise ValueError(f"Arg `batch_size` must be a positive int, received {batch_size!r} instead.")
+    def _validate_positive_int(value: int, name: str) -> None:
+        """Ensure `value` is a strictly positive integer (excluding booleans)."""
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"Arg `{name}` must be a positive int, received {value!r} instead.")
 
     # ---------------
     # TASK UTILS
@@ -299,11 +299,8 @@ class TSICL:
                 series_c = imputed_lookback.to(series_c.device).squeeze(1)
                 # imputed_lookback has shape (b c t 1) with c=1
                 # (c is already in batch dim at this stage)
-            if isinstance(covariates, torch.Tensor) and covariates.isnan().any():
+            if covariates is not None and covariates.isnan().any():
                 covariates = self._impute_covariates(covariates)
-        
-        has_covar       = isinstance(covariates, torch.Tensor)
-        covar_on_future = False
 
         effective_context_len = (
             self.max_context_length
@@ -317,7 +314,7 @@ class TSICL:
         coords_t = grid[:,grid_threshold:(grid_threshold+horizon_len)]
 
         # handle covar:
-        if has_covar:
+        if covariates is not None:
 
             # safety check (both past-only and fully-observed lengths):
             self._validate_forecast_covariate_length(covariates.shape[-2], series_c.shape[-2], horizon_len)
@@ -330,13 +327,10 @@ class TSICL:
 
             # get covariates on the lookback (max_context_len) only:
             covariates_c = covariates[..., :-horizon_len, :] if covar_on_future else covariates
-            covariates_c = covariates_c[..., -lookback_len:,:] #
-            assert covariates_c is not None
-
-            # covariates_c: (b, c, t, 1)
+            covariates_c = covariates_c[..., -lookback_len:, :]
 
             # optionally, forecast past-only covariates and use as GT:
-            if (not covar_on_future) and (allow_covar_forecast):
+            if (not covar_on_future) and allow_covar_forecast:
                 covar_t, _ = self.forecast(
                     inputs            = rearrange(covariates_c, 'b c t 1 -> b t c'),
                     prediction_length = horizon_len,
@@ -346,7 +340,6 @@ class TSICL:
                     point_estimator   = 'median',
                     squeeze_output    = False
                 )
-                covar_on_future = True
                 assert isinstance(covar_t, torch.Tensor)
                 covar_t = covar_t.to(series_c.device)
         else:
@@ -367,8 +360,7 @@ class TSICL:
         )
         out['coords_t'] = coords_t
 
-        if covar_on_future:
-            assert isinstance(covar_t, torch.Tensor)
+        if covar_t is not None:
             out['covar_t'] = covar_t # (bs, C, query_seq_len, 1)
 
         return out
@@ -418,13 +410,13 @@ class TSICL:
         seq_len   = series_c.shape[1]
         grid      = grid[:,:seq_len,:]
 
-        if isinstance(covariates, torch.Tensor) and covariates.shape[-2] != seq_len:
+        if covariates is not None and covariates.shape[-2] != seq_len:
             raise ValueError(
                 f"Target and covariate have different seq lengths {series_c.shape} vs {covariates.shape}"
             )
 
         # optionally, use TS-ICL to fill missing values in the covariates:
-        if allow_auto_complete and isinstance(covariates, torch.Tensor) and covariates.isnan().any():
+        if allow_auto_complete and covariates is not None and covariates.isnan().any():
             covariates = self._impute_covariates(covariates)
         
         out = prepare_context_tensors(
@@ -436,7 +428,7 @@ class TSICL:
         # set targets:
         # (NB: we query the entire grid, context + missing points)
         out['coords_t'] = grid # (bs, seq_len, 1)
-        if isinstance(covariates, torch.Tensor):
+        if covariates is not None:
             out['covar_t'] = covariates   # (bs, C, query_seq_len, 1)
 
         return out
@@ -479,12 +471,14 @@ class TSICL:
             each element of the list has shape `(num_variates, num_latents, hidden_dim)`.
         """
 
-        if setting not in ['imputation', 'forecasting']:
+        if setting not in ('imputation', 'forecasting'):
             raise ValueError(
                 f"Arg setting should either be 'imputation' or 'forecasting', received '{setting}' instead"
             )
+        if setting == 'forecasting':
+            self._validate_positive_int(prediction_length, 'prediction_length')
 
-        self._validate_batch_size(batch_size)
+        self._validate_positive_int(batch_size, 'batch_size')
 
         inputs, covars, num_var = adapt_inputs(
             inputs            = inputs,
@@ -626,14 +620,9 @@ class TSICL:
             each element of the list has shape `(num_variates, prediction_length, len(quantile_levels))`.
         """
 
-        if isinstance(prediction_length, bool) or not isinstance(prediction_length, int) or prediction_length <= 0:
-            raise ValueError(
-                f"arg `prediction_length` should be a positive int, received {prediction_length!r} instead"
-            )
-        if context_length is not None and (isinstance(context_length, bool) or not isinstance(context_length, int) or context_length <= 0):
-            raise ValueError(
-                f"arg `context_length` should be a positive int or None, received {context_length!r} instead"
-            )
+        self._validate_positive_int(prediction_length, 'prediction_length')
+        if context_length is not None:
+            self._validate_positive_int(context_length, 'context_length')
         
         return self._predict_main(
             pred_fn              = self._rollout_f,
@@ -818,7 +807,6 @@ class TSICL:
                 batchify(inputs, batch_size=batch_size, device=self.device),
                 batchify(covars, batch_size=batch_size, device=self.device, batch_len=len(inputs)),
             )
-            if isinstance(series_ctx, torch.Tensor)
         ]
         return rearrange(torch.cat(batch_outs, 0), '(b c) t d -> b c t d', c=num_var)
 
@@ -955,11 +943,11 @@ class TSICL:
         # 0/3 INITIALIZE PIPELINE
 
         quantile_indices = self._get_quantile_indices(quantile_levels)
-        estimator = self._get_point_estimator(point_estimator, quantile_indices, quantile_levels)
+        estimator = self._get_point_estimator(point_estimator, quantile_indices, quantile_levels) # mean or median
 
         # 1/3 INPUT ADAPTER
 
-        self._validate_batch_size(batch_size)
+        self._validate_positive_int(batch_size, 'batch_size')
 
         inputs, covars, num_var = adapt_inputs(
             inputs            = inputs,
@@ -996,10 +984,6 @@ class TSICL:
         point_forecast = (
             [estimator(x) for x in quantiles] if isinstance(quantiles, list) else estimator(quantiles)
         )
-
-        # safety check:
-        expected_len = len(inputs) if isinstance(inputs, list) else len(inputs) // num_var
-        assert len(quantiles) == expected_len
 
         if squeeze_output:
             point_forecast = point_forecast.squeeze() if isinstance(point_forecast, torch.Tensor) else [x.squeeze() for x in point_forecast]
@@ -1039,7 +1023,7 @@ class TSICL:
 
             covar_on_future = False
             covariates_ii = None
-            if isinstance(covariates, torch.Tensor):
+            if covariates is not None:
 
                 covar_len = covariates.shape[-2]
                 self._validate_forecast_covariate_length(covar_len, series_c.shape[-2], prediction_length)
@@ -1061,7 +1045,7 @@ class TSICL:
                 pred_len = (prediction_length - start) if ii == (n_rollouts - 1) else self.max_target_length
 
                 # update covariates:
-                if isinstance(covariates, torch.Tensor):
+                if covariates is not None:
                     covariates_ii = torch.cat([
                         covar_past,
                         covar_horizon[...,start:start+pred_len,:]
@@ -1088,7 +1072,7 @@ class TSICL:
                 ], dim = 1)
 
                 # update covariates:
-                if isinstance(covariates_ii, torch.Tensor):
+                if covariates_ii is not None:
                     covar_past = torch.cat([
                         covar_past,
                         covar_horizon[...,start:start+pred_len,:]
@@ -1161,7 +1145,7 @@ class TSICL:
         self,
         series_c: torch.Tensor,
         covariates: torch.Tensor | None,
-        prediction_length: int | None,
+        prediction_length: int,
         setting: Literal['imputation', 'forecasting'],
         denormalize: bool,
         save_scaler: bool,
@@ -1172,23 +1156,10 @@ class TSICL:
         replace_by_gt: bool = False,
     ) -> torch.Tensor:
         """Build task-specific context/target tensors and run one TS-ICL forward pass."""
-        
-        if setting not in ['imputation', 'forecasting']:
-            raise ValueError(
-                f"Arg setting should either be 'imputation' or 'forecasting', received '{setting}' instead"
-            )
-
-        assert series_c.ndim == 3
-        assert series_c.shape[-1] == 1
-
         grid_len = self._grid_len_imputation if setting == 'imputation' else self._grid_len_forecasting
         grid = make_grid(grid_len, num_samples=len(series_c), device=series_c.device)
-        
+
         if setting == 'forecasting':
-            if (not isinstance(prediction_length, int)) or prediction_length <= 0:
-                raise ValueError(
-                    f"Arg `prediction_length` should be a >0 `int`, received {prediction_length} instead"
-                )
             processed_inputs = self._get_context_target_coords_f(
                 grid                 = grid,
                 series_c             = series_c,
