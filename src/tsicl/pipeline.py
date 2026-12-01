@@ -13,7 +13,6 @@ from .utils import batchify, make_grid
 from .utils.checkpoint import load_checkpoint
 from .utils.data_adapter import adapt_inputs
 from .utils.scaler import CustomStandardScaler
-from .utils.task_utils import prepare_context_tensors
 
 
 class TSICL:
@@ -223,24 +222,17 @@ class TSICL:
     # ---------------
 
     def _impute_covariates(self, covariates: torch.Tensor) -> torch.Tensor:
-        """Impute missing values channel-by-channel in a covariate tensor `(bs, C, T, 1)`.
-
-        Processes each covariate channel separately so batch-level `min_missing` statistics
-        in `prepare_context_tensors` remain independent across channels.
-        """
-        imputed_channels = []
-        for c in range(covariates.shape[-3]):
-            imputed_c, _ = self.impute(
-                inputs          = covariates[..., c, :, :],
-                batch_size      = len(covariates),
-                denormalize     = True,
-                point_estimator = 'median',
-                replace_by_gt   = True,
-                squeeze_output  = False,
-            )  # (b, 1, t, 1)
-            assert isinstance(imputed_c, torch.Tensor)
-            imputed_channels.append(imputed_c)
-        return torch.cat(imputed_channels, dim=1).to(covariates.device)
+        """Impute missing values across all covariate channels `(bs, C, T, 1)` in one batched pass."""
+        imputed, _ = self.impute(
+            inputs          = rearrange(covariates, 'b c t 1 -> b t c'),
+            batch_size      = covariates.shape[0] * covariates.shape[1],
+            denormalize     = True,
+            point_estimator = 'median',
+            replace_by_gt   = True,
+            squeeze_output  = False,
+        )  # (b, C, t, 1)
+        assert isinstance(imputed, torch.Tensor)
+        return imputed.to(covariates.device)
 
     def _get_context_target_coords_f(
         self,
@@ -342,15 +334,15 @@ class TSICL:
                 f"Context window of length {lookback_len} contains at least one sample with no observed values (all NaNs)."
             )
 
-        out = prepare_context_tensors(
-            grid       = coords_c,
-            series_c   = series_c,
-            covariates = covar_c,
-        )
-        out['coords_t'] = coords_t
-
+        out = {
+            'series_c': series_c,
+            'coords_c': coords_c,
+            'coords_t': coords_t,
+        }
+        if covar_c is not None:
+            out['covar_c'] = covar_c
         if covar_t is not None:
-            out['covar_t'] = covar_t # (bs, C, query_seq_len, 1)
+            out['covar_t'] = covar_t  # (bs, C, query_seq_len, 1)
 
         return out
 
@@ -406,18 +398,16 @@ class TSICL:
         # optionally, use TS-ICL to fill missing values in the covariates:
         if allow_auto_complete and covariates is not None and covariates.isnan().any():
             covariates = self._impute_covariates(covariates)
-        
-        out = prepare_context_tensors(
-            grid       = grid,
-            series_c   = series_c,
-            covariates = covariates
-        )
 
-        # set targets:
         # (NB: we query the entire grid, context + missing points)
-        out['coords_t'] = grid # (bs, seq_len, 1)
+        out = {
+            'series_c': series_c,
+            'coords_c': grid,
+            'coords_t': grid,
+        }
         if covariates is not None:
-            out['covar_t'] = covariates   # (bs, C, query_seq_len, 1)
+            out['covar_c'] = covariates
+            out['covar_t'] = covariates  # (bs, C, query_seq_len, 1)
 
         return out
 
@@ -851,7 +841,7 @@ class TSICL:
                     covar_t = effective_ctx + (covar_t - orig_t)
                     cov_i = cov_i[:, :, -covar_t:, :]
 
-            if torch.isnan(series_i).any():
+            if allow_auto_complete and torch.isnan(series_i).any():
                 results[idx] = run_batch_fn(
                     series_i.to(self.device), cov_i.to(self.device) if cov_i is not None else None
                 )
@@ -1166,8 +1156,8 @@ class TSICL:
             )
         
         return self._predict_batch(
-            series_c           = processed_inputs['series_c'], # (bs, max_context_len, 1)
-            coords_c           = processed_inputs['coords_c'], # (bs, max_context_len, 1)
+            series_c           = processed_inputs['series_c'], # (bs, context_len, 1)
+            coords_c           = processed_inputs['coords_c'], # (bs, context_len, 1)
             coords_t           = processed_inputs['coords_t'], # (bs, query_seq_len, 1)
             covar_c            = processed_inputs.get('covar_c'),
             covar_t            = processed_inputs.get('covar_t'),
@@ -1175,7 +1165,7 @@ class TSICL:
             denormalize        = denormalize,
             save_scaler        = save_scaler,
             return_latent_only = return_latent_only,
-            observed_values    = series_c if replace_by_gt else None,
+            replace_by_gt      = replace_by_gt,
         )
 
     def _predict_batch(
@@ -1189,7 +1179,7 @@ class TSICL:
         denormalize: bool = False,
         save_scaler: bool = False,
         return_latent_only: bool = False,
-        observed_values: torch.Tensor | None = None,
+        replace_by_gt: bool = False,
     ) -> torch.Tensor:
         """Run one forward of TS-ICL on batched data."""
 
@@ -1201,10 +1191,13 @@ class TSICL:
 
         series_covar = None
 
-        # z-normalize context series (prepare_context_tensors already guarantees no NaNs in series_c):
+        # z-normalize context series on observed points only (CustomStandardScaler uses nanmean):
         scaler = CustomStandardScaler(dim=1, epsilon=1e-5)
         scaler.fit(series_c)
         series_c_norm = scaler.transform(series_c)
+
+        missing = torch.isnan(series_c[..., 0])
+        context_mask = ~missing if missing.any() else None
 
         # z-normalize covariate series (fit on target window, transform full sequence in one call):
         if (covar_c is not None) and (covar_t is not None):
@@ -1225,8 +1218,9 @@ class TSICL:
             target_coords        = query_coords,
             series_covar         = series_covar,
             coords_covar         = query_coords,
+            mask                 = context_mask,
             undo_asinh_transform = True,
-            return_latent_only   = return_latent_only
+            return_latent_only   = return_latent_only,
         )
         if return_latent_only:
             return out
@@ -1237,10 +1231,9 @@ class TSICL:
             self.scaler = scaler
 
         # optionally force available context positions to ground truth (imputation only):
-        if observed_values is not None:
-            observed_norm = scaler.transform(observed_values).to(quantiles.dtype)
-            quantiles = torch.where(observed_values.isnan(), quantiles, observed_norm)
-            
+        if replace_by_gt:
+            quantiles = torch.where(missing.unsqueeze(-1), quantiles, series_c_norm.to(quantiles.dtype))
+
         if denormalize:
             quantiles = scaler.inv_transform(quantiles)
 

@@ -40,7 +40,13 @@ class MultiheadAttention(nn.Module):
         nn.init.constant_(self.in_proj_bias, 0.0)
         nn.init.constant_(self.out_proj.bias, 0.0)
 
-    def forward(self, x: Tensor, train_size: int, target_only: bool = False) -> Tensor:
+    def forward(
+        self,
+        x: Tensor,
+        train_size: int,
+        target_only: bool = False,
+        context_mask: Tensor | None = None,
+    ) -> Tensor:
         """Compute multi-head attention.
 
         Parameters
@@ -56,6 +62,10 @@ class MultiheadAttention(nn.Module):
         target_only : bool, default=False
             If True, compute queries and output only for target tokens (`x[:, train_size:]`),
             still attending to context keys/values (`x[:, :train_size]`).
+
+        context_mask : Tensor, optional
+            Boolean tensor of shape `(batch_size, train_size)` where `True` marks valid
+            (observed) context tokens and `False` masks out missing/padded context tokens.
 
         Returns
         -------
@@ -87,8 +97,16 @@ class MultiheadAttention(nn.Module):
 
         dropout_p = self.dropout if self.training else 0.0
 
-        # Each query token only attends to context (k_ctx, v_ctx)
-        attn = F.scaled_dot_product_attention(q, k_ctx, v_ctx, dropout_p=dropout_p)
+        # Each query token only attends to valid context keys/values (k_ctx, v_ctx)
+        if context_mask is not None:
+            attn_mask = context_mask.bool().view(batch_size, 1, 1, train_size)
+            valid_rows = attn_mask.any(dim=-1, keepdim=True)
+            attn = F.scaled_dot_product_attention(
+                q, k_ctx, v_ctx, attn_mask=attn_mask | ~valid_rows, dropout_p=dropout_p
+            )
+            attn = attn * valid_rows
+        else:
+            attn = F.scaled_dot_product_attention(q, k_ctx, v_ctx, dropout_p=dropout_p)
 
         # Head merging + output projection
         attn = attn.transpose(1, 2).contiguous().view(batch_size, q_len, embed_dim)
@@ -151,7 +169,13 @@ class MultiheadAttentionBlock(nn.Module):
         nn.init.zeros_(self.linear2.weight)
         nn.init.zeros_(self.linear2.bias)
 
-    def forward(self, x: Tensor, train_size: int, target_only: bool = False) -> Tensor:
+    def forward(
+        self,
+        x: Tensor,
+        train_size: int,
+        target_only: bool = False,
+        context_mask: Tensor | None = None,
+    ) -> Tensor:
         """Process input through attention.
 
         Parameters
@@ -168,6 +192,9 @@ class MultiheadAttentionBlock(nn.Module):
             If True, compute attention outputs and FFN only on target tokens (`x[:, train_size:]`),
             returning shape `(..., tgt_len - train_size, d_model)`.
 
+        context_mask : Tensor, optional
+            Boolean tensor of shape `(batch_size, train_size)` where `True` marks valid context tokens.
+
         Returns
         -------
         Tensor
@@ -176,17 +203,25 @@ class MultiheadAttentionBlock(nn.Module):
 
         if target_only:
             normed = self.norm1(x)
-            x_tgt = x[:, train_size:] + self._attn_block(normed, train_size, target_only=True)
+            x_tgt = x[:, train_size:] + self._attn_block(
+                normed, train_size, target_only=True, context_mask=context_mask
+            )
             x_tgt = x_tgt + self._ff_block(self.norm2(x_tgt))
             return x_tgt
 
         # Pre-norm: normalize before attention and FFN
-        x = x + self._attn_block(self.norm1(x), train_size)
+        x = x + self._attn_block(self.norm1(x), train_size, context_mask=context_mask)
         x = x + self._ff_block(self.norm2(x))
         return x
 
-    def _attn_block(self, x: Tensor, train_size: int, target_only: bool = False) -> Tensor:
-        return self.dropout1(self.attn(x, train_size, target_only=target_only))
+    def _attn_block(
+        self,
+        x: Tensor,
+        train_size: int,
+        target_only: bool = False,
+        context_mask: Tensor | None = None,
+    ) -> Tensor:
+        return self.dropout1(self.attn(x, train_size, target_only=target_only, context_mask=context_mask))
 
     def _ff_block(self, x: Tensor) -> Tensor:
         x = self.linear2(self.dropout(self.activation(self.linear1(x))))
@@ -244,7 +279,13 @@ class Encoder(nn.Module):
             ]
         )
 
-    def forward(self, src: Tensor, train_size: int, target_only: bool = False) -> Tensor:
+    def forward(
+        self,
+        src: Tensor,
+        train_size: int,
+        target_only: bool = False,
+        context_mask: Tensor | None = None,
+    ) -> Tensor:
         """Process input through the stacked blocks.
 
         Parameters
@@ -260,6 +301,9 @@ class Encoder(nn.Module):
         target_only : bool, default=False
             If True, the final block only computes and returns target tokens `[train_size:]`.
 
+        context_mask : Tensor, optional
+            Boolean tensor of shape `(batch_size, train_size)` where `True` marks valid context tokens.
+
         Returns
         -------
         Tensor
@@ -268,6 +312,11 @@ class Encoder(nn.Module):
         out = src
         last_idx = len(self.blocks) - 1
         for i, block in enumerate(self.blocks):
-            out = block(x=out, train_size=train_size, target_only=target_only and i == last_idx)
+            out = block(
+                x=out,
+                train_size=train_size,
+                target_only=target_only and i == last_idx,
+                context_mask=context_mask,
+            )
 
         return out

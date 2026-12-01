@@ -339,6 +339,7 @@ class ICLearningCrossAttn(nn.Module):
         y_train: Tensor,
         y_cov: Tensor | None = None,
         target_only: bool = True,
+        context_mask: Tensor | None = None,
     ) -> Tensor:
         """Compute quantile predictions for target timesteps (or all timesteps if `target_only=False`).
 
@@ -354,6 +355,9 @@ class ICLearningCrossAttn(nn.Module):
         target_only : bool, default=True
             If True, skip computing context outputs in the final Transformer block, LayerNorm,
             and quantile decoder, returning shape `(B, T - train_size, nb_quantiles)`.
+        context_mask : Tensor of shape (B, train_size), optional
+            Boolean mask where `True` marks observed context tokens and `False` masks out
+            missing/padded context tokens in `tf_icl` attention.
 
         Returns
         -------
@@ -363,6 +367,9 @@ class ICLearningCrossAttn(nn.Module):
         train_size = y_train.shape[1]
         target_len = R.shape[1] - train_size
         bs = len(y_train)
+        if context_mask is not None:
+            context_mask = context_mask.bool().reshape(bs, train_size)
+            y_train = torch.where(context_mask.unsqueeze(-1), y_train, torch.zeros_like(y_train))
         is_cuda = R.device.type == "cuda"
         use_bf16 = is_cuda and self._bf16_supported
         out_dtype = y_train.dtype
@@ -480,7 +487,7 @@ class ICLearningCrossAttn(nn.Module):
                 R_in = R + torch.cat([x_tr, x_te], dim=1).to(R.dtype)
 
         with torch.autocast(device_type=R.device.type, dtype=torch.bfloat16, enabled=use_bf16):
-            src = self.tf_icl(R_in, train_size=train_size, target_only=target_only)
+            src = self.tf_icl(R_in, train_size=train_size, target_only=target_only, context_mask=context_mask)
 
         # Keep final LayerNorm and quantile decoder in FP32
         src = self.ln(src.to(out_dtype))
@@ -491,6 +498,7 @@ class ICLearningCrossAttn(nn.Module):
         R: Tensor,
         y_train: Tensor,
         y_cov: Tensor | None = None,
+        context_mask: Tensor | None = None,
     ) -> Tensor:
         """Predict target quantiles conditioned on context observations and optional covariates.
 
@@ -502,6 +510,9 @@ class ICLearningCrossAttn(nn.Module):
             Observed context values.
         y_cov : Tensor of shape (B, C, T_cov, 1), optional
             Optional covariates (`T_cov == train_size` or `T_cov == T`), may contain NaNs.
+        context_mask : Tensor of shape (B, train_size), optional
+            Boolean mask where `True` marks observed context tokens and `False` masks out
+            missing/padded context tokens.
 
         Returns
         -------
@@ -511,4 +522,4 @@ class ICLearningCrossAttn(nn.Module):
         train_size = y_train.shape[1]
         if y_cov is not None:
             assert (y_cov.shape[2] == train_size) or (y_cov.shape[2] == R.shape[1])
-        return self._icl_predictions(R, y_train, y_cov, target_only=True)
+        return self._icl_predictions(R, y_train, y_cov, target_only=True, context_mask=context_mask)

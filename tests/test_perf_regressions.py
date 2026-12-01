@@ -181,3 +181,99 @@ def test_point_estimator_supports_numpy_quantile_levels_and_median_fallback(mode
 
     with pytest.raises(ValueError, match="Point estimator should be"):
         model._get_point_estimator("mode", q_indices, q_levels)
+
+
+def test_context_mask_matches_physical_deletion(model):
+    net = model.forecaster
+    torch.manual_seed(0)
+    t_ctx, t_tgt = 16, 4
+    coords = torch.linspace(0.0, 1.0, t_ctx + t_tgt).view(1, -1, 1)
+    coords_c, coords_t = coords[:, :t_ctx], coords[:, t_ctx:]
+    series = torch.randn(1, t_ctx, 1)
+    mask = torch.ones(1, t_ctx, dtype=torch.bool)
+    mask[0, [1, 4, 5, 11, 14]] = False
+    series_with_nans = series.masked_fill(~mask.unsqueeze(-1), torch.nan)
+
+    with torch.no_grad():
+        out_masked = net(
+            series=series_with_nans,
+            coords=coords_c,
+            target_coords=torch.cat([coords_c, coords_t], dim=1),
+            mask=mask,
+            undo_asinh_transform=True,
+        )
+        obs = mask[0]
+        out_compact = net(
+            series=series[:, obs],
+            coords=coords_c[:, obs],
+            target_coords=torch.cat([coords_c[:, obs], coords_t], dim=1),
+            mask=None,
+            undo_asinh_transform=True,
+        )
+
+    torch.testing.assert_close(out_masked, out_compact, atol=1e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize("use_covar", [False, True])
+def test_missing_values_are_batch_invariant(model, use_covar):
+    torch.manual_seed(7)
+    t_ctx, horizon = 20, 4
+    targets = torch.randn(4, t_ctx)
+    targets[1, [2, 7, 13, 18]] = torch.nan
+    targets[2, ::2] = torch.nan
+    targets[3, :15] = torch.nan  # 75% missing vs 0% missing in sample 0
+
+    covars_f = torch.randn(4, t_ctx + horizon, 2) if use_covar else None
+    covars_i = torch.randn(4, t_ctx, 2) if use_covar else None
+    if covars_f is not None and covars_i is not None:
+        covars_f[2, [1, 5], 0] = torch.nan
+        covars_i[2, [1, 5], 0] = torch.nan
+
+    _, q_f_batched = model.forecast(targets, covars=covars_f, prediction_length=horizon, batch_size=4, squeeze_output=False)
+    _, q_f_single = model.forecast(targets, covars=covars_f, prediction_length=horizon, batch_size=1, squeeze_output=False)
+    torch.testing.assert_close(q_f_batched, q_f_single, atol=1e-5, rtol=1e-4)
+
+    _, q_i_batched = model.impute(targets, covars=covars_i, batch_size=4, squeeze_output=False)
+    _, q_i_single = model.impute(targets, covars=covars_i, batch_size=1, squeeze_output=False)
+    torch.testing.assert_close(q_i_batched, q_i_single, atol=1e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize("use_covar", [False, True])
+def test_masked_training_backward_zero_grad_on_masked_positions(model, use_covar):
+    net = model.forecaster
+    net.train()
+    try:
+        torch.manual_seed(11)
+        bs, t_ctx, t_tgt = 2, 16, 4
+        coords = torch.linspace(0.0, 1.0, t_ctx + t_tgt).view(1, -1, 1).expand(bs, -1, -1)
+        coords_c = coords[:, :t_ctx]
+        series = torch.randn(bs, t_ctx, 1, requires_grad=True)
+        mask = torch.ones(bs, t_ctx, dtype=torch.bool)
+        mask[0, [0, 3, 9]] = False
+        mask[1, [2, 5, 6, 12, 15]] = False
+
+        covar = torch.randn(bs, 2, t_ctx + t_tgt, 1) if use_covar else None
+        if covar is not None:
+            covar[0, 1, [4, 10], 0] = torch.nan
+
+        out = net(
+            series=series,
+            coords=coords_c,
+            target_coords=coords,
+            series_covar=covar,
+            coords_covar=coords if use_covar else None,
+            mask=mask,
+            undo_asinh_transform=False,
+        )
+        out.mean().backward()
+
+        assert series.grad is not None
+        assert torch.isfinite(series.grad).all()
+        assert (series.grad[~mask] == 0).all()
+        assert (series.grad[mask].abs() > 0).any()
+        for p in net.parameters():
+            if p.grad is not None:
+                assert torch.isfinite(p.grad).all()
+    finally:
+        net.zero_grad(set_to_none=True)
+        net.eval()

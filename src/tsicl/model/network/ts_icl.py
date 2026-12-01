@@ -73,6 +73,10 @@ class TSICLNetwork(nn.Module):
         known to contain no missing covariates. Both avoid checking completeness
         on the host. By default, availability is inferred from NaNs.
         """
+        if mask is not None:
+            mask = mask.bool().reshape(series.shape[0], series.shape[1])
+            series = torch.where(mask.unsqueeze(-1), series, torch.zeros_like(series))
+
         # prepare inputs (asinh transform, etc.):
         series, series_covar = self._prepare_inputs(series, series_covar)
 
@@ -111,9 +115,10 @@ class TSICLNetwork(nn.Module):
             assert series_covar is not None
             series_covar = series_covar.masked_fill(~covariate_observed.unsqueeze(-1), torch.nan)
         out = self.tf_icl(
-            R       = localized_latents.to(series.dtype), # (bs, seq_len, d_model)
-            y_train = series,            # (bs, context_len, 1)
-            y_cov   = series_covar
+            R            = localized_latents.to(series.dtype), # (bs, seq_len, d_model)
+            y_train      = series,            # (bs, context_len, 1)
+            y_cov        = series_covar,
+            context_mask = mask,
         )                                # --> (bs, seq_len - context_len, 1)
 
         if undo_asinh_transform:
