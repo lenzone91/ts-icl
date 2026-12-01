@@ -307,34 +307,26 @@ class TSICL:
             if context_length is None
             else min(self.max_context_length, context_length)
         )
-        lookback_len = min(series_c.shape[1], effective_context_len)
+        ctx_len = series_c.shape[1]
+        lookback_len = min(ctx_len, effective_context_len)
 
         grid_threshold = self.max_context_length
-        coords_c = grid[:,(grid_threshold-lookback_len):grid_threshold]
-        coords_t = grid[:,grid_threshold:(grid_threshold+horizon_len)]
+        coords_c = grid[:, grid_threshold - lookback_len : grid_threshold]
+        coords_t = grid[:, grid_threshold : grid_threshold + horizon_len]
 
         # handle covar:
         if covariates is not None:
+            self._validate_forecast_covariate_length(covariates.shape[-2], ctx_len, horizon_len)
 
-            # safety check (both past-only and fully-observed lengths):
-            self._validate_forecast_covariate_length(covariates.shape[-2], series_c.shape[-2], horizon_len)
-
-            # determine whether the covariates are past-only or fully-observed:
-            covar_on_future = covariates.shape[-2] > series_c.shape[-2]
-
-            # get covariates on the horizon only:
-            covar_t = covariates[..., -horizon_len:, :] if covar_on_future else None
-
-            # get covariates on the lookback (max_context_len) only:
-            covariates_c = covariates[..., :-horizon_len, :] if covar_on_future else covariates
-            covariates_c = covariates_c[..., -lookback_len:, :]
+            covar_c = covariates[..., ctx_len - lookback_len : ctx_len, :]
+            covar_t = covariates[..., ctx_len:, :] if covariates.shape[-2] > ctx_len else None
 
             # optionally, forecast past-only covariates and use as GT:
-            if (not covar_on_future) and allow_covar_forecast:
+            if covar_t is None and allow_covar_forecast:
                 covar_t, _ = self.forecast(
-                    inputs            = rearrange(covariates_c, 'b c t 1 -> b t c'),
+                    inputs            = rearrange(covar_c, 'b c t 1 -> b t c'),
                     prediction_length = horizon_len,
-                    batch_size        = len(covariates_c),
+                    batch_size        = len(covar_c),
                     context_length    = effective_context_len,
                     denormalize       = True,
                     point_estimator   = 'median',
@@ -343,20 +335,19 @@ class TSICL:
                 assert isinstance(covar_t, torch.Tensor)
                 covar_t = covar_t.to(series_c.device)
         else:
-            covariates_c, covar_t = None, None
+            covar_c, covar_t = None, None
 
         # make sure we don't exceed max context len:
-        series_c = series_c[:,-lookback_len:]
+        series_c = series_c[:, -lookback_len:]
         if series_c.isnan().all(dim=1).any():
             raise ValueError(
                 f"Context window of length {lookback_len} contains at least one sample with no observed values (all NaNs)."
             )
 
         out = prepare_context_tensors(
-            grid        = coords_c,
-            series_c    = series_c,
-            covariates  = covariates_c
-            
+            grid       = coords_c,
+            series_c   = series_c,
+            covariates = covar_c,
         )
         out['coords_t'] = coords_t
 
