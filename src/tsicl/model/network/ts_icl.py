@@ -1,4 +1,4 @@
-from typing import Optional, Tuple
+from typing import Optional
 
 import torch
 import torch.nn as nn
@@ -9,49 +9,45 @@ from ..icl_learning import ICLearningCrossAttn
 
 
 class TSICLNetwork(nn.Module):
-    """ TS-ICL Network: Perceiver-based encoder + Transformer ICL decoder."""
+    """TS-ICL Network: Perceiver encoder followed by a Transformer ICL quantile decoder.
+
+    Parameters
+    ----------
+    encoder : PerceiverEncoder
+        Encodes observed `(series, coords)` (and optional covariates) into localized
+        representations at `target_coords`.
+    head : ICLearningCrossAttn
+        In-context learning Transformer head predicting target quantiles from localized
+        encoder representations and observed values.
+    apply_asinh_transform : bool, default=False
+        If `True`, applies `torch.asinh` to normalized inputs before encoding and
+        `torch.sinh` to predicted quantiles when `undo_asinh_transform=True`.
+    max_context_len : int, optional
+        Maximum historical context length stored in checkpoint Hydra configs.
+    max_target_len : int, optional
+        Maximum single-pass forecast horizon stored in checkpoint Hydra configs.
+    """
 
     def __init__(
         self,
         encoder: PerceiverEncoder,
         head: ICLearningCrossAttn,
         apply_asinh_transform: bool = False,
-        *args, **kwargs
-    ):        
+        max_context_len: int | None = None,
+        max_target_len: int | None = None,
+    ):
         super().__init__()
 
+        assert isinstance(encoder, PerceiverEncoder)
+        assert isinstance(head, ICLearningCrossAttn)
+
         self.encoder = encoder
-        assert isinstance(self.encoder, PerceiverEncoder)
-
         self.tf_icl = head
-        assert isinstance(self.tf_icl, ICLearningCrossAttn)
-
         self.to_tf_icl = nn.Linear(self.encoder.out_dim, self.tf_icl.d_model)
         self.apply_asinh_transform = apply_asinh_transform
-        
-    def _prepare_inputs(
-        self,
-        series: torch.Tensor,
-        series_covar: torch.Tensor | None = None
-    ) -> Tuple[torch.Tensor, torch.Tensor | None]:
-        
-        if self.apply_asinh_transform:
-            series = torch.asinh(series)
-            if series_covar is not None:
-                series_covar = torch.asinh(series_covar)
-        
-        return series, series_covar
-    
-    def _prepare_outputs(
-        self,
-        series: torch.Tensor
-    ) -> torch.Tensor:
-        
-        if self.apply_asinh_transform:
-            series = torch.sinh(series)
-        
-        return series
-    
+        self.max_context_len = max_context_len
+        self.max_target_len = max_target_len
+
     def forward(
         self,
         series: torch.Tensor,
@@ -66,62 +62,88 @@ class TSICLNetwork(nn.Module):
         covariate_observed: torch.Tensor | None = None,
         covariates_complete: bool | None = None,
     ) -> torch.Tensor:
-        """Predict quantiles or return the encoder latents.
+        """Predict target quantiles or return Perceiver encoder latents.
 
-        A boolean `covariate_observed` tensor of shape (B, C, T) marks available
-        covariate values. Alternatively, set `covariates_complete=True` for inputs
-        known to contain no missing covariates. Both avoid checking completeness
-        on the host. By default, availability is inferred from NaNs.
+        Parameters
+        ----------
+        series : torch.Tensor
+            Normalized context target values of shape `(B, T_ctx, 1)`. Missing entries
+            are masked out via `mask`.
+        coords : torch.Tensor
+            Context timestamps of shape `(B, T_ctx, 1)`.
+        target_coords : torch.Tensor
+            Combined `[context, query]` timestamps of shape `(B, T_ctx + T_q, 1)`.
+        series_covar : torch.Tensor, optional
+            Normalized covariates of shape `(B, C, T_cov, 1)` where `T_cov == T_ctx`
+            (past-only) or `T_cov == T_ctx + T_q` (known-future / mixed). May contain `NaN`s.
+        coords_covar : torch.Tensor, optional
+            Timestamps aligned with `series_covar` of shape `(B, T_cov, 1)`.
+        mask : torch.Tensor, optional
+            Boolean observation mask of shape `(B, T_ctx)` where `True` marks observed
+            context points and `False` masks out missing/padded positions end-to-end.
+        undo_asinh_transform : bool, default=True
+            If `True` (and `apply_asinh_transform=True`), applies `torch.sinh` to the
+            predicted quantiles. Set `False` to compute training loss in `asinh` space.
+        return_latent_only : bool, default=False
+            If `True`, stops after the Perceiver latent processor and returns `(B, L, D_lat)`.
+        covariate_observed : torch.Tensor, optional
+            Precomputed boolean availability mask `(B, C, T_cov)` for `series_covar`.
+            Avoids host-side NaN scans when provided.
+        covariates_complete : bool, optional
+            Set `True` when `series_covar` is known to have no missing values, avoiding
+            completeness checks on the host.
+
+        Returns
+        -------
+        torch.Tensor
+            Predicted quantiles of shape `(B, T_q, nb_quantiles)`, or encoder latents
+            of shape `(B, num_latents, hidden_dim)` when `return_latent_only=True`.
         """
         if mask is not None:
             mask = mask.bool().reshape(series.shape[0], series.shape[1])
             series = torch.where(mask.unsqueeze(-1), series, torch.zeros_like(series))
 
-        # prepare inputs (asinh transform, etc.):
-        series, series_covar = self._prepare_inputs(series, series_covar)
+        if self.apply_asinh_transform:
+            series = torch.asinh(series)
+            if series_covar is not None:
+                series_covar = torch.asinh(series_covar)
 
-        # Fuse decoder_cross_attn.to_out + to_tf_icl into a single GEMM when dropout is inactive
-        dec_stochastic = self.training and getattr(self.encoder.decoder_cross_attn.fn, "dropout", 0.0) > 0.0
-        fuse_proj = (not return_latent_only) and (not dec_stochastic)
+        # Fuse decoder_cross_attn.to_out + to_tf_icl into a single GEMM when decoder dropout is inactive.
+        fuse_proj = (not return_latent_only) and self.encoder.can_fuse_out_proj
 
-        # encode:
         out = self.encoder(
-                series             = series,
-                coords             = coords,
-                series_covar       = series_covar,
-                coords_covar       = coords_covar,
-                mask               = mask,
-                target_coords      = target_coords,
-                return_latent_only = return_latent_only,
-                out_proj           = self.to_tf_icl if fuse_proj else None,
-                covariate_observed = covariate_observed,
-                covariates_complete = covariates_complete,
-            )
-        
+            series=series,
+            coords=coords,
+            series_covar=series_covar,
+            coords_covar=coords_covar,
+            mask=mask,
+            target_coords=target_coords,
+            return_latent_only=return_latent_only,
+            out_proj=self.to_tf_icl if fuse_proj else None,
+            covariate_observed=covariate_observed,
+            covariates_complete=covariates_complete,
+        )
         if return_latent_only:
-            latents = out
-            assert isinstance(latents, torch.Tensor)
-            return latents # (bs, num_tokens, hidden_dim)
-        
-        if fuse_proj:
-            localized_latents = out # already (bs, seq_len, d_model)
-        else:
-            # localized_latents -> (bs, seq_len, num_bandwidth, pos_embed_dim)
-            localized_latents = rearrange(out, 'b t s d -> b t (s d)')
-            localized_latents = self.to_tf_icl(localized_latents) # (bs, seq_len, d_model)
+            return out  # (B, num_latents, hidden_dim)
 
-        # Keep the ICL residual in the input precision (FP32 for standard inputs).
+        if fuse_proj:
+            localized_latents = out  # already (B, T_ctx + T_q, d_model)
+        else:
+            localized_latents = self.to_tf_icl(rearrange(out, "b t s d -> b t (s d)"))
+
         if covariate_observed is not None:
             assert series_covar is not None
             series_covar = series_covar.masked_fill(~covariate_observed.unsqueeze(-1), torch.nan)
-        out = self.tf_icl(
-            R            = localized_latents.to(series.dtype), # (bs, seq_len, d_model)
-            y_train      = series,            # (bs, context_len, 1)
-            y_cov        = series_covar,
-            context_mask = mask,
-        )                                # --> (bs, seq_len - context_len, 1)
 
-        if undo_asinh_transform:
-            out = self._prepare_outputs(out) # (bs, seq_len - context_len, 1)
+        # Keep the ICL residual in the input precision (FP32 for standard inputs).
+        out = self.tf_icl(
+            R=localized_latents.to(series.dtype),
+            y_train=series,
+            y_cov=series_covar,
+            context_mask=mask,
+        )  # (B, T_q, nb_quantiles)
+
+        if undo_asinh_transform and self.apply_asinh_transform:
+            out = torch.sinh(out)
 
         return out

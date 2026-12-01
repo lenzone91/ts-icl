@@ -385,6 +385,11 @@ class PerceiverEncoder(nn.Module):
 
         return x
 
+    @property
+    def can_fuse_out_proj(self) -> bool:
+        """True when `decoder_cross_attn` is deterministic so `to_out` can fuse with `out_proj`."""
+        return not (self.training and self.decoder_cross_attn.fn.dropout > 0.0)
+
     def _decode_fused_proj(
         self,
         queries: torch.Tensor,
@@ -643,8 +648,7 @@ class PerceiverEncoder(nn.Module):
                 return x.to(series.dtype)
 
             # 5/5 Cross-attn with target coords to get decoder features
-            dec_stochastic = self.training and getattr(self.decoder_cross_attn.fn, "dropout", 0.0) > 0.0
-            if out_proj is not None and not dec_stochastic:
+            if out_proj is not None and self.can_fuse_out_proj:
                 return self._decode_fused_proj(queries, x, out_proj)
 
             latents = self.decoder_cross_attn(queries, context=x)   # (bs, target_seq_len, num_bandwidth, mlp_feature_dim)
