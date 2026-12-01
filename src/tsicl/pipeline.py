@@ -732,7 +732,6 @@ class TSICL:
         run_batch_fn: Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor],
         prediction_length: int = 0,
         allow_auto_complete: bool = False,
-        allow_covar_forecast: bool = False,
         context_length: int | None = None,
         preserve_batches: bool = False,
     ) -> List[torch.Tensor] | torch.Tensor:
@@ -754,8 +753,6 @@ class TSICL:
             Forecast horizon length (0 for imputation).
         allow_auto_complete : bool, default=False
             Whether missing values may be imputed recursively.
-        allow_covar_forecast : bool, default=False
-            Whether past-only covariates may be forecasted recursively.
         context_length : int, optional
             Optional maximum lookback length for forecasting.
         preserve_batches : bool, default=False
@@ -768,15 +765,14 @@ class TSICL:
         """
         if isinstance(inputs, list):
             return self._run_bucketed_list(
-                inputs               = inputs,
-                covars               = covars if isinstance(covars, list) else None,
-                batch_size           = batch_size,
-                prediction_length    = prediction_length,
-                allow_auto_complete  = allow_auto_complete,
-                allow_covar_forecast = allow_covar_forecast,
-                context_length       = context_length,
-                run_batch_fn         = run_batch_fn,
-                preserve_batches     = preserve_batches,
+                inputs              = inputs,
+                covars              = covars if isinstance(covars, list) else None,
+                batch_size          = batch_size,
+                prediction_length   = prediction_length,
+                allow_auto_complete = allow_auto_complete,
+                context_length      = context_length,
+                run_batch_fn        = run_batch_fn,
+                preserve_batches    = preserve_batches,
             )
 
         batch_outs = [
@@ -795,15 +791,14 @@ class TSICL:
         batch_size: int,
         prediction_length: int,
         allow_auto_complete: bool,
-        allow_covar_forecast: bool,
         context_length: int | None,
         run_batch_fn: Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor],
         preserve_batches: bool = False,
     ) -> List[torch.Tensor]:
         """Group variable-length series by effective shape into GPU mini-batches, preserving order.
 
-        Keep each list element's variates together. Missing-value preparation and
-        recursive covariate inference must see the original batch for that element.
+        Splits auto-completed sparse series from clean series via bucket keys so clean
+        samples never pay for unnecessary recursive imputation passes.
         """
         if preserve_batches:
             return [
@@ -828,26 +823,22 @@ class TSICL:
             if cov_i is not None and prediction_length > 0:
                 self._validate_forecast_covariate_length(covar_t, orig_t, prediction_length)
 
-            uses_recursive_covar_inference = allow_auto_complete or (
-                allow_covar_forecast and covar_t == orig_t
-            )
-            if cov_i is not None and uses_recursive_covar_inference and torch.isnan(cov_i).any():
-                results[idx] = run_batch_fn(series_i.to(self.device), cov_i.to(self.device))
-                continue
-
             if effective_ctx is not None and series_i.shape[1] > effective_ctx:
                 series_i = series_i[:, -effective_ctx:, :]
                 if cov_i is not None:
                     covar_t = effective_ctx + (covar_t - orig_t)
                     cov_i = cov_i[:, :, -covar_t:, :]
 
-            if allow_auto_complete and torch.isnan(series_i).any():
-                results[idx] = run_batch_fn(
-                    series_i.to(self.device), cov_i.to(self.device) if cov_i is not None else None
-                )
-                continue
-
-            key = (series_i.shape[1], series_i.device, covar_t, cov_i.device if cov_i is not None else None)
+            impute_series = allow_auto_complete and bool(torch.isnan(series_i).any())
+            impute_covar = allow_auto_complete and cov_i is not None and bool(torch.isnan(cov_i).any())
+            key = (
+                series_i.shape[1],
+                series_i.device,
+                covar_t,
+                cov_i.device if cov_i is not None else None,
+                impute_series,
+                impute_covar,
+            )
             buckets[key].append((idx, series_i, cov_i))
 
         num_var = inputs[0].shape[0]
@@ -948,16 +939,15 @@ class TSICL:
         # 3/3 COLLECT FORECASTS
 
         quantiles = self._run_batched(
-            inputs               = inputs,
-            covars               = covars,
-            num_var              = num_var,
-            batch_size           = batch_size,
-            run_batch_fn         = _predict_one_batch,
-            prediction_length    = prediction_length,
-            allow_auto_complete  = kwargs.get('allow_auto_complete', False),
-            allow_covar_forecast = kwargs.get('allow_covar_forecast', False),
-            context_length       = kwargs.get('context_length'),
-            preserve_batches     = not denormalize or prediction_length > self.max_target_length,
+            inputs              = inputs,
+            covars              = covars,
+            num_var             = num_var,
+            batch_size          = batch_size,
+            run_batch_fn        = _predict_one_batch,
+            prediction_length   = prediction_length,
+            allow_auto_complete = kwargs.get('allow_auto_complete', False),
+            context_length      = kwargs.get('context_length'),
+            preserve_batches    = not denormalize or prediction_length > self.max_target_length,
         )
         point_forecast = (
             [estimator(x) for x in quantiles] if isinstance(quantiles, list) else estimator(quantiles)
