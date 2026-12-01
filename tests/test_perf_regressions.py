@@ -308,7 +308,6 @@ def test_long_rollout_handles_all_covariate_modes(model, covar_mode, denormalize
     torch.manual_seed(19)
     orig_max_tgt = model.max_target_length
     model.max_target_length = 4
-    model._grid_len_forecasting = model.max_context_length + model.max_target_length
     try:
         t_ctx, horizon = 12, 10  # 3 rollout chunks: 4 + 4 + 2
         y = torch.randn(2, t_ctx)
@@ -338,7 +337,6 @@ def test_long_rollout_handles_all_covariate_modes(model, covar_mode, denormalize
         assert torch.isfinite(mean).all() and torch.isfinite(quantiles).all()
     finally:
         model.max_target_length = orig_max_tgt
-        model._grid_len_forecasting = model.max_context_length + model.max_target_length
 
 
 @pytest.mark.parametrize("covar_mode", ["none", "past_only", "known_future", "mixed"])
@@ -415,7 +413,6 @@ def test_impute_and_forecast_supports_mixed_dicts_long_rollout_and_enforces_cont
     orig_max_tgt = model.max_target_length
     orig_max_ctx = model.max_context_length
     model.max_target_length = 4
-    model._grid_len_forecasting = model.max_context_length + model.max_target_length
     try:
         pt, q = model.impute_and_forecast(
             mixed_dicts,
@@ -443,4 +440,3 @@ def test_impute_and_forecast_supports_mixed_dicts_long_rollout_and_enforces_cont
     finally:
         model.max_target_length = orig_max_tgt
         model.max_context_length = orig_max_ctx
-        model._grid_len_forecasting = model.max_context_length + model.max_target_length
