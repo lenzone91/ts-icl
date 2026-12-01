@@ -23,11 +23,46 @@ from .blocks.attention import _sdpa
 # itself adapted from perceiver implementation by lucidrains
 
 class PerceiverEncoder(nn.Module):
+    """Perceiver-based time-series encoder with channel mixing and multi-scale decoding.
+
+    Compresses observed `(series, coords)` and optional covariates `(series_covar, coords_covar)`
+    into `num_latents` latent tokens via geometry + value cross-attention, processes latents with
+    weight-shared self-attention and channel cross-attention, and decodes localized features at
+    `target_coords` using multi-scale Fourier queries.
+
+    Adapted from AROMA (https://github.com/LouisSerrano/aroma) and lucidrains' Perceiver.
+
+    Parameters
+    ----------
+    num_latents : int, default=64
+        Number of learnable latent tokens (`M`).
+    hidden_dim : int, default=64
+        Hidden dimension of latent tokens during encoding and processing.
+    latent_dim : int, default=16
+        Bottleneck dimension (`mean_fc` -> `lift_z`) before latent self-attention.
+    depth : int, default=3
+        Number of weight-shared passes for pre-mix self-attention, channel cross-attention,
+        and post-mix self-attention.
+    latent_heads : int, default=8
+        Number of attention heads in latent self-attention.
+    latent_dim_head : int, default=64
+        Per-head dimension in latent self-attention.
+    cross_heads : int, default=8
+        Number of attention heads in geometry, value, channel, and decoder cross-attention.
+    cross_dim_head : int, default=64
+        Per-head dimension in cross-attention blocks.
+    max_pos_encoding_freq : int, default=4
+        Maximum log2 frequency for the encoder NeRF positional encoding.
+    num_freq : int, default=12
+        Number of frequencies per scale for encoder and decoder Fourier embeddings.
+    scales : Sequence[int], default=[3, 4, 5]
+        Log2 frequency bounds for each band of the multi-scale decoder queries.
+    mlp_feature_dim : int, default=16
+        Output feature dimension per scale from `decoder_cross_attn` (`out_dim = len(scales) * mlp_feature_dim`).
+    """
 
     def __init__(
         self,
-        input_dim: int = 1,
-        num_channels: int = 1,
         num_latents: int = 64,
         hidden_dim: int = 64,
         latent_dim: int = 16,
@@ -41,50 +76,22 @@ class PerceiverEncoder(nn.Module):
         scales: Sequence[int] = [3, 4, 5],
         mlp_feature_dim: int = 16,
     ):
-        """
-        Modified AROMA encoder based on a Perceiver architecture.
-
-        Args:
-            input_dim (int): number of coordinates
-            num_channels (int): number of channels in values tensors
-            num_latents (int): number of query tokens (*encode*)
-            hidden_dim: (int): dim of the query tokens (*encode*)
-            latent_dim: (int): dim of the tokens in latent space (*process*)
-            depth (int): number of SA layers in latent space (*process*)
-            latent_heads (int): number of latent self-attn heads (*process*)
-            latent_dim_head (int): dim of each latent self-attn head (*process*)
-            cross_heads: (int): number of cross-attn heads (*encode* and *decode*)
-            cross_dim_head (int): dim of each cross-attn head (*encode* and *decode*)
-            max_pos_encoding_freq (int): max frequ (log2 scale) for Fourier feature pos embeddings of the geo encoder (*encode*)
-            num_freq (int): number of frequ bands to sample for Fourier features (*encode* and *decode*)
-            scales (Sequence[int]): in log2 scale, Fourier features bounds of each band (multi-band, *decode*)
-            mlp_feature_dim: (int): feature dimensions before the MLP (*decode*)
-        """
-        
         super().__init__()
 
-        self.depth                = depth
-        self.num_latents          = num_latents
+        self.depth = depth
+        self.num_latents = num_latents
 
         self.pos_encoding = NeRFEncoding(
-            num_freq      = num_freq,
-            max_freq_log2 = max_pos_encoding_freq,
-            input_dim     = input_dim,
-            base_freq     = 2,
-            log_sampling  = True,
-            include_input = True,
-            min_freq_log2 = 0
+            num_freq=num_freq,
+            max_freq_log2=max_pos_encoding_freq,
         )
         key_dim = self.pos_encoding.out_dim
 
         # initialize latent tokens:
         self.latents = nn.Parameter(torch.randn(num_latents, hidden_dim))
 
-        # get QK dim:
-        value_dim = hidden_dim
-
-        # a. project (scalar or 2D) values to higher dim space:
-        self.lift_values = nn.Linear(num_channels, hidden_dim)
+        # a. project scalar values to hidden_dim:
+        self.lift_values = nn.Linear(1, hidden_dim)
 
         # b. cross attend the coordinates:
         self.cross_attend_geo = nn.ModuleList(
@@ -105,7 +112,7 @@ class PerceiverEncoder(nn.Module):
             ]
         )
 
-        # c. cross attend the pixels:
+        # c. cross-attend the values:
         self.cross_attend_blocks = nn.ModuleList(
             [
                 PreNormCross(
@@ -113,19 +120,18 @@ class PerceiverEncoder(nn.Module):
                     CrossAttention(
                         query_dim = hidden_dim,
                         key_dim   = key_dim,
-                        value_dim = value_dim,
+                        value_dim = hidden_dim,
                         heads     = cross_heads,
                         dim_head  = cross_dim_head,
                     ),
                     k_dim = key_dim,
-                    v_dim = value_dim,
+                    v_dim = hidden_dim,
                 ),
                 PreNorm(hidden_dim, FeedForward(hidden_dim)),
             ]
         )
 
-        # d. self-attention in latent space:
-        # Un seul bloc SA + FFN partagé sur les `depth` passes avant ET après le channel mixing
+        # d. self-attention in latent space (one shared SA + FFN block reused across `depth` passes before & after mixing):
         shared_latent_block = nn.ModuleList([
             PreNorm(hidden_dim, Attention(query_dim=hidden_dim, heads=latent_heads, dim_head=latent_dim_head)),
             PreNorm(hidden_dim, FeedForward(hidden_dim)),
@@ -133,9 +139,7 @@ class PerceiverEncoder(nn.Module):
         self.layers_before_mixing = nn.ModuleList([shared_latent_block for _ in range(depth)])
         self.layers_after_mixing  = nn.ModuleList([shared_latent_block for _ in range(depth)])
 
-        # e. cross attend channels:
-        
-        # Un seul bloc Cross-Attention + FFN partagé sur les `depth` passes de channel mixing
+        # e. cross-attend channels (one shared Cross-Attention + FFN block reused across `depth` passes):
         shared_channel_block = nn.ModuleList([
             PreNorm(hidden_dim, CrossAttention(query_dim=hidden_dim, key_dim=hidden_dim,
                                                value_dim=hidden_dim, heads=cross_heads,
@@ -146,14 +150,8 @@ class PerceiverEncoder(nn.Module):
 
         # f. multi-scale cross-attention decoder:
         self.pos_query = MultiScaleNeRFEncoding(
-            num_freqs_per_scale = num_freq,
-            log_sampling        = True,
-            include_input       = True,
-            input_dim           = input_dim,
-            base_freq           = 2,
-            scales              = scales,
-            use_pi              = True,
-            disjoint            = True
+            num_freqs_per_scale=num_freq,
+            scales=scales,
         )
         queries_dim = self.pos_query.out_dim_per_scale
 
@@ -435,6 +433,7 @@ class PerceiverEncoder(nn.Module):
         covariate_observed: torch.Tensor | None,
         covariates_complete: bool,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Align target and covariate sequence lengths by zero-padding the shorter side and merging masks."""
         bs, seq_len = series.shape[0], series.shape[1]
         missing_len = series_covar.shape[2] - seq_len
 
@@ -477,14 +476,45 @@ class PerceiverEncoder(nn.Module):
         covariate_observed: torch.Tensor | None = None,
         covariates_complete: bool | None = None,
     ) -> torch.Tensor:
-        
-        '''
-        series is shape (B, T_shared, 1)
-        coords is shape (B, T_shared, 1)
-        mask is shape (B, T_shared, 1)
-        series_covar is shape (B, C-1, T_shared, 1)
-        coords_covar is shape (B, C-1, T_shared, 1)
-        '''
+        """Encode observed series/covariates into latents and decode localized features at `target_coords`.
+
+        Parameters
+        ----------
+        series : torch.Tensor
+            Observed target context values of shape `(B, T_ctx, 1)`.
+        coords : torch.Tensor
+            Context timestamps of shape `(B, T_ctx, 1)`.
+        series_covar : torch.Tensor, optional
+            Covariate values of shape `(B, C_cov, T_cov, 1)`. May contain `NaN`s
+            and have `T_cov != T_ctx` (aligned internally via `_pad`).
+        coords_covar : torch.Tensor, optional
+            Covariate timestamps of shape `(B, T_cov, 1)` or `(B, C_cov, T_cov, 1)`.
+            Required when `series_covar` is provided.
+        mask : torch.Tensor, optional
+            Boolean observation mask for `series` of shape `(B, T_ctx)` (or `(B, T_ctx, 1)`),
+            where `True` marks observed points and `False` masks out missing/padded positions.
+        target_coords : torch.Tensor, optional
+            Timestamps at which to decode localized features, of shape `(B, T_out, 1)`.
+            Defaults to `coords` when `None`.
+        return_latent_only : bool, default=False
+            If `True`, skip the decoder cross-attention and return the processed latent tokens.
+        out_proj : nn.Linear, optional
+            Optional downstream linear projection (`to_tf_icl`) to fuse with `decoder_cross_attn.to_out`
+            when `can_fuse_out_proj` is `True`.
+        covariate_observed : torch.Tensor, optional
+            Precomputed boolean availability mask `(B, C_cov, T_cov)` for `series_covar`.
+            Mutually exclusive with `covariates_complete=True`; avoids host-side NaN checks.
+        covariates_complete : bool, optional
+            Set `True` when `series_covar` is guaranteed to have no missing values, enabling the
+            shared-grid fast path without a host-device completeness sync.
+
+        Returns
+        -------
+        torch.Tensor
+            - `(B, num_latents, hidden_dim)` if `return_latent_only=True`,
+            - `(B, T_out, out_proj.out_features)` if `out_proj` is provided and `can_fuse_out_proj=True`,
+            - `(B, T_out, len(scales), mlp_feature_dim)` otherwise.
+        """
 
         # Temporal attention gradients are sensitive to BF16 rounding of the encoded grid.
         use_bf16 = series.device.type == "cuda" and self._bf16_supported and not self.training
@@ -567,8 +597,7 @@ class PerceiverEncoder(nn.Module):
         val_stochastic = self.training and getattr(cross_attn.fn, "dropout", 0.0) > 0.0
 
         can_rank2_val = (
-            (self.lift_values.in_features == 1)
-            and not val_stochastic
+            not val_stochastic
             and (cross_attn.fn.to_q.out_features // cross_attn.fn.heads) >= 2
         )
         use_shared_univar = (series_covar is None) and shared_coords and (mask is None) and not geo_stochastic

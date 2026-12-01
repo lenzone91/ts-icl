@@ -7,6 +7,8 @@ from huggingface_hub.errors import LocalEntryNotFoundError
 # Keys from older checkpoints removed during model simplification.
 _LEGACY_CONFIG_KEYS: dict[str, tuple[str, ...]] = {
     "encoder": (
+        "input_dim",
+        "num_channels",
         "include_pos_in_value",
         "use_kl",
         "headwise_attn_output_gate",
