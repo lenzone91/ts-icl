@@ -251,7 +251,6 @@ class TSICL:
         allow_auto_complete: bool = False,
         allow_covar_forecast: bool = False,
         context_length: int | None = None,
-        **kwargs
     ) -> Dict[str, torch.Tensor]:
         """Extract context and target tensors of the forecasting task.
 
@@ -280,8 +279,8 @@ class TSICL:
         -------
         out : Dict[str, torch.Tensor]
             Dict with keys `coords_c` (context coordinates), `coords_t` (target coordinates),
-            `series_c` (context values), `series_t` (target values),
-            `covar_c` (context covariates, if any), `covar_t` (target covariates, if any).
+            `series_c` (context values), `covar_c` (context covariates, if any),
+            `covar_t` (target covariates, if any).
         """
         
         if allow_auto_complete:
@@ -310,9 +309,8 @@ class TSICL:
         ctx_len = series_c.shape[1]
         lookback_len = min(ctx_len, effective_context_len)
 
-        grid_threshold = self.max_context_length
-        coords_c = grid[:, grid_threshold - lookback_len : grid_threshold]
-        coords_t = grid[:, grid_threshold : grid_threshold + horizon_len]
+        coords_c = grid[:, self.max_context_length - lookback_len : self.max_context_length]
+        coords_t = grid[:, self.max_context_length : self.max_context_length + horizon_len]
 
         # handle covar:
         if covariates is not None:
@@ -370,7 +368,6 @@ class TSICL:
         series_c: torch.Tensor,
         covariates: torch.Tensor | None = None,
         allow_auto_complete: bool = False,
-        **kwargs
     ) -> Dict[str, torch.Tensor]:
         """Extract context and target tensors of the imputation task.
 
@@ -393,8 +390,8 @@ class TSICL:
         -------
         out : Dict[str, torch.Tensor]
             Dict with keys `coords_c` (context coordinates), `coords_t` (target coordinates),
-            `series_c` (context values), `series_t` (target values),
-            `covar_c` (context covariates, if any), `covar_t` (target covariates, if any).
+            `series_c` (context values), `covar_c` (context covariates, if any),
+            `covar_t` (target covariates, if any).
         """
 
         # grid (bs, T, 1)
