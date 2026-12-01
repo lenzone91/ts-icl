@@ -53,52 +53,44 @@ def test_instantiate_pipeline():
 
 # check .impute
 @pytest.mark.parametrize(
-    "use_covariate, auto_complete, replace_by_gt, squeeze_out, num_variates",
+    "use_covariate, replace_by_gt, squeeze_out, num_variates",
     [
         # univariate
-        (False, False, False, False, 1),
+        (False, False, False, 1),
 
         # multivariate
-        (False, False, False, False, 2),
+        (False, False, False, 2),
 
         # univariate + squeeze
-        (False, False, False, True, 1),
+        (False, False, True, 1),
 
         # multivariate + squeeze
-        (False, False, False, True, 2),
+        (False, False, True, 2),
 
         # multivariate + replace by gt
-        (False, False, True, False, 2),
+        (False, True, False, 2),
 
         # multivariate + replace by gt + squeeze
-        (False, False, True, True, 2),
-
+        (False, True, True, 2),
 
         # with covar
-        (True, False, False, False, 1),
+        (True, False, False, 1),
 
-        # with covar + autocomplete
-        (True, True, False, False, 1),
+        # with covar + squeeze
+        (True, False, True, 1),
 
-        # with covar + autocomplete + squeeze
-        (True, True, False, True, 1),
-
-        # with covar + autocomplete + replace by gt + squeeze
-        (True, True, True, True, 1),
+        # with covar + replace by gt + squeeze
+        (True, True, True, 1),
 
         # multivariate with multi covar
-        (True, False, False, False, 2),
+        (True, False, False, 2),
 
-        # multivariate with multi covar + autocomplete
-        (True, True, False, False, 2),
-
-        # multivariate with multi covar + autocomplete + squeeze + replace by gt
-        (True, True, True, True, 2),
+        # multivariate with multi covar + squeeze + replace by gt
+        (True, True, True, 2),
     ]
 )
 def test_impute_irregular(
     use_covariate,
-    auto_complete,
     replace_by_gt,
     squeeze_out,
     num_variates
@@ -113,20 +105,16 @@ def test_impute_irregular(
 
     if not use_covariate:
         covars = None
-    # else:
-    #     print([x.shape for x in inputs])
-    #     print([x.shape for x in covars])
     
     q_levels = DEFAULT_Q_LEVELS
 
     mean, quantiles = model.impute(
-        inputs              = inputs,
-        covars              = covars,
-        batch_size          = BATCH_SIZE,
-        quantile_levels     = q_levels,
-        allow_auto_complete = auto_complete,
-        replace_by_gt       = replace_by_gt,
-        squeeze_output      = squeeze_out
+        inputs          = inputs,
+        covars          = covars,
+        batch_size      = BATCH_SIZE,
+        quantile_levels = q_levels,
+        replace_by_gt   = replace_by_gt,
+        squeeze_output  = squeeze_out
     )
 
     # check output types
@@ -192,56 +180,40 @@ def test_impute_raise_error(
 
 # check .forecast
 @pytest.mark.parametrize(
-    "pred_len, use_covariate, num_variates, auto_complete, squeeze_out, past_only",
+    "pred_len, use_covariate, num_variates, squeeze_out, past_only",
     [
         # univariate
-        (5, False, 1, False, False, True),
+        (5, False, 1, False, True),
 
         # multivariate
-        (5, False, 2, False, False, True),
+        (5, False, 2, False, True),
 
         # univariate + squeeze
-        (5, False, 1, False, True, True),
+        (5, False, 1, True, True),
 
         # multivariate + squeeze
-        (5, False, 2, False, True, True),
-
-        # univariate + autocomplete
-        (5, False, 1, True, False, True),
-
-        # multivariate + autocomplete
-        (5, False, 2, True, False, True),
-
+        (5, False, 2, True, True),
 
         # with past-only covar
-        (5, True, 1, False, False, True),
+        (5, True, 1, False, True),
 
         # past-only covar + multivariate
-        (5, True, 2, False, False, True),
-
-        # past-only covar + autocomplete
-        (5, True, 1, True, False, True),
-
-        # past-only covar + multivariate + autocomplete
-        (5, True, 2, True, False, True),
+        (5, True, 2, False, True),
 
         # past-only covar + multivariate + squeeze
-        (5, True, 2, False, True, True),
+        (5, True, 2, True, True),
 
+        # known covar + multivariate
+        (5, True, 2, False, False),
 
-        # known covar + multivariate + autocomplete
-        (5, True, 2, True, False, False),
-
-        # known covar + multivariate + autocomplete + squeeze
-        (5, True, 2, True, True, False),
-
+        # known covar + multivariate + squeeze
+        (5, True, 2, True, False),
     ]
 )
 def test_forecast_irregular(
     pred_len,
     use_covariate,
     num_variates,
-    auto_complete,
     squeeze_out,
     past_only,
 ):
@@ -261,13 +233,12 @@ def test_forecast_irregular(
     q_levels = DEFAULT_Q_LEVELS
 
     mean, quantiles = model.forecast(
-        inputs              = inputs,
-        covars              = covars,
-        prediction_length   = pred_len,
-        batch_size          = BATCH_SIZE,
-        quantile_levels     = q_levels,
-        allow_auto_complete = auto_complete,
-        squeeze_output      = squeeze_out
+        inputs            = inputs,
+        covars            = covars,
+        prediction_length = pred_len,
+        batch_size        = BATCH_SIZE,
+        quantile_levels   = q_levels,
+        squeeze_output    = squeeze_out
     )
 
     # check output types
@@ -302,6 +273,69 @@ def test_forecast_irregular(
     assert all([not x.isnan().any() for x in quantiles])
     
     return
+
+
+# check .impute_and_forecast
+@pytest.mark.parametrize(
+    "pred_len, use_covariate, num_variates, replace_by_gt, squeeze_out, past_only",
+    [
+        (5, False, 1, True, False, True),
+        (5, False, 2, False, True, True),
+        (5, True, 1, True, True, True),
+        (5, True, 2, True, False, False),
+        (5, True, 2, False, True, False),
+    ]
+)
+def test_impute_and_forecast_irregular(
+    pred_len,
+    use_covariate,
+    num_variates,
+    replace_by_gt,
+    squeeze_out,
+    past_only,
+):
+    model = load_model()
+    assert isinstance(model, TSICL)
+
+    inputs, covars = sparse_irregular_input_list(
+        num_variates,
+        horizon_len = 0 if past_only else pred_len
+    )
+    if not use_covariate:
+        covars = None
+
+    q_levels = DEFAULT_Q_LEVELS
+    mean, quantiles = model.impute_and_forecast(
+        inputs            = inputs,
+        covars            = covars,
+        prediction_length = pred_len,
+        batch_size        = BATCH_SIZE,
+        quantile_levels   = q_levels,
+        replace_by_gt     = replace_by_gt,
+        squeeze_output    = squeeze_out,
+    )
+
+    assert isinstance(mean, list) and isinstance(quantiles, list)
+    assert len(mean) == len(quantiles) == len(inputs)
+
+    expected_mean_shape = [
+        (len(x) + pred_len,)
+        if (squeeze_out and num_variates == 1)
+        else (num_variates, len(x) + pred_len) if squeeze_out
+        else (num_variates, len(x) + pred_len, 1)
+        for x in inputs
+    ]
+    assert all(m.shape == s for m, s in zip(mean, expected_mean_shape))
+
+    expected_quantile_shape = [
+        (len(x) + pred_len, len(q_levels))
+        if (squeeze_out and num_variates == 1)
+        else (num_variates, len(x) + pred_len, len(q_levels))
+        for x in inputs
+    ]
+    assert all(q.shape == s for q, s in zip(quantiles, expected_quantile_shape))
+    assert all(not m.isnan().any() for m in mean)
+    assert all(not q.isnan().any() for q in quantiles)
 
 @pytest.mark.parametrize(
     "inputs, covars, pred_len, q_levels",

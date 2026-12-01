@@ -21,7 +21,7 @@ def test_ragged_forecast_checks_covariate_length_before_truncating(model):
 
 
 @pytest.mark.parametrize("covars_on_horizon", [True, False])
-def test_ragged_recursive_covariate_inference_keeps_sample_independent(model, covars_on_horizon):
+def test_ragged_sparse_covariate_inference_keeps_sample_independent(model, covars_on_horizon):
     horizon = 4
     targets = [torch.randn(12), torch.randn(16), torch.randn(12)]
     extra = horizon if covars_on_horizon else 0
@@ -30,7 +30,6 @@ def test_ragged_recursive_covariate_inference_keeps_sample_independent(model, co
     covars[2][1] = torch.nan
     options = dict(
         prediction_length=horizon,
-        allow_auto_complete=True,
         squeeze_output=False,
     )
 
@@ -299,7 +298,7 @@ def test_past_only_and_mixed_covariates_are_used_directly(model):
         }
         for i in range(2)
     ]
-    _, q_mixed = model.forecast(mixed_dicts, prediction_length=horizon, allow_auto_complete=True, squeeze_output=False)
+    _, q_mixed = model.forecast(mixed_dicts, prediction_length=horizon, squeeze_output=False)
     assert torch.isfinite(q_mixed).all()
 
 
@@ -332,7 +331,6 @@ def test_long_rollout_handles_all_covariate_modes(model, covar_mode, denormalize
             covars=covars,
             prediction_length=horizon,
             denormalize=denormalize,
-            allow_auto_complete=True,
             squeeze_output=False,
         )
         assert mean.shape == (2, 1, horizon, 1)
@@ -340,4 +338,109 @@ def test_long_rollout_handles_all_covariate_modes(model, covar_mode, denormalize
         assert torch.isfinite(mean).all() and torch.isfinite(quantiles).all()
     finally:
         model.max_target_length = orig_max_tgt
+        model._grid_len_forecasting = model.max_context_length + model.max_target_length
+
+
+@pytest.mark.parametrize("covar_mode", ["none", "past_only", "known_future", "mixed"])
+@pytest.mark.parametrize("denormalize", [True, False])
+@pytest.mark.parametrize("replace_by_gt", [True, False])
+def test_impute_and_forecast_is_independent_and_concatenated(model, covar_mode, denormalize, replace_by_gt):
+    torch.manual_seed(29)
+    t_ctx, horizon = 16, 4
+    y = torch.randn(2, t_ctx)
+    y[0, [1, 7, 13]] = torch.nan
+    y[1, [3, 10]] = torch.nan
+
+    if covar_mode == "none":
+        covars = None
+        covars_past = None
+    elif covar_mode == "past_only":
+        covars = torch.randn(2, t_ctx, 2)
+        covars[0, [2, 8], 0] = torch.nan
+        covars_past = covars
+    elif covar_mode == "known_future":
+        covars = torch.randn(2, t_ctx + horizon, 2)
+        covars[0, [2, 17], 0] = torch.nan
+        covars_past = covars[:, :t_ctx]
+    else:
+        covars = torch.randn(2, t_ctx + horizon, 2)
+        covars[:, t_ctx:, 0] = torch.nan
+        covars[1, [4, 11], 1] = torch.nan
+        covars_past = covars[:, :t_ctx]
+
+    pt_both, q_both = model.impute_and_forecast(
+        y,
+        covars=covars,
+        prediction_length=horizon,
+        denormalize=denormalize,
+        replace_by_gt=replace_by_gt,
+        squeeze_output=False,
+    )
+    pt_imp, q_imp = model.impute(
+        y,
+        covars=covars_past,
+        denormalize=denormalize,
+        replace_by_gt=replace_by_gt,
+        squeeze_output=False,
+    )
+    pt_fc, q_fc = model.forecast(
+        y,
+        covars=covars,
+        prediction_length=horizon,
+        denormalize=denormalize,
+        squeeze_output=False,
+    )
+
+    assert pt_both.shape == (2, 1, t_ctx + horizon, 1)
+    assert q_both.shape == (2, 1, t_ctx + horizon, 9)
+    assert torch.isfinite(pt_both).all() and torch.isfinite(q_both).all()
+    torch.testing.assert_close(pt_both, torch.cat([pt_imp, pt_fc], dim=-2))
+    torch.testing.assert_close(q_both, torch.cat([q_imp, q_fc], dim=-2))
+
+
+def test_impute_and_forecast_supports_mixed_dicts_long_rollout_and_enforces_context_limit(model):
+    torch.manual_seed(31)
+    t_ctx, horizon = 12, 10
+    y = torch.randn(2, t_ctx)
+    y[0, [2, 9]] = torch.nan
+    mixed_dicts = [
+        {
+            "target": y[i],
+            "past_covariates": {"c_past": torch.randn(t_ctx), "c_known": torch.randn(t_ctx)},
+            "future_covariates": {"c_known": torch.randn(horizon)},
+        }
+        for i in range(2)
+    ]
+
+    orig_max_tgt = model.max_target_length
+    orig_max_ctx = model.max_context_length
+    model.max_target_length = 4
+    model._grid_len_forecasting = model.max_context_length + model.max_target_length
+    try:
+        pt, q = model.impute_and_forecast(
+            mixed_dicts,
+            prediction_length=horizon,
+            denormalize=True,
+            squeeze_output=False,
+        )
+        assert isinstance(pt, torch.Tensor) and isinstance(q, torch.Tensor)
+        assert pt.shape == (2, 1, t_ctx + horizon, 1)
+        assert q.shape == (2, 1, t_ctx + horizon, 9)
+        assert torch.isfinite(pt).all() and torch.isfinite(q).all()
+        for i in range(2):
+            obs = ~y[i].isnan()
+            torch.testing.assert_close(pt[i, 0, :t_ctx, 0][obs], y[i][obs])
+
+        # Option A: T > max_context_length must raise NotImplementedError (both tensor and ragged list)
+        model.max_context_length = 8
+        with pytest.raises(NotImplementedError):
+            model.impute_and_forecast(torch.randn(1, 10), prediction_length=2)
+        with pytest.raises(NotImplementedError):
+            model.impute_and_forecast([torch.randn(6), torch.randn(10)], prediction_length=2)
+
+        with pytest.raises(ValueError):
+            model.impute_and_forecast(torch.randn(1, 6), prediction_length=0)
+    finally:
+        model.max_target_length = orig_max_tgt
+        model.max_context_length = orig_max_ctx
         model._grid_len_forecasting = model.max_context_length + model.max_target_length

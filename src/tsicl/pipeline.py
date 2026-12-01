@@ -221,38 +221,12 @@ class TSICL:
     # TASK UTILS
     # ---------------
 
-    def _impute_covariates(self, covariates: torch.Tensor) -> torch.Tensor:
-        """Impute missing values across covariate channels `(bs, C, T, 1)` in one batched pass.
-
-        Skips already-complete channels and leaves all-NaN channels untouched as `NaN`.
-        """
-        has_nan = covariates.isnan().any(dim=-2).squeeze(-1)     # (bs, C)
-        has_obs = (~covariates.isnan()).any(dim=-2).squeeze(-1)  # (bs, C)
-        to_impute = has_nan & has_obs
-        if not to_impute.any():
-            return covariates
-
-        flat_inputs = covariates.squeeze(-1)[to_impute]          # (N_valid, T)
-        imputed, _ = self.impute(
-            inputs          = flat_inputs,
-            batch_size      = len(flat_inputs),
-            denormalize     = True,
-            point_estimator = 'median',
-            replace_by_gt   = True,
-            squeeze_output  = False,
-        )  # (N_valid, 1, T, 1)
-        assert isinstance(imputed, torch.Tensor)
-        out = covariates.clone()
-        out[to_impute] = imputed.squeeze(1).to(covariates.device)
-        return out
-
     def _get_context_target_coords_f(
         self,
         grid: torch.Tensor,
         series_c: torch.Tensor,
         horizon_len: int,
         covariates: torch.Tensor | None = None,
-        allow_auto_complete: bool = False,
         context_length: int | None = None,
     ) -> Dict[str, torch.Tensor]:
         """Extract context and target tensors of the forecasting task.
@@ -272,10 +246,8 @@ class TSICL:
             Tensor of covariates of shape `(bs, C, T_cov, 1)`
             where T_cov=T (past-only) or T_cov=T+H (known-future or mixed).
 
-        allow_auto_complete : bool
-            If True, impute missing values in the lookback window and observed covariate
-            segments before forecasting (never extrapolates unknown future segments of
-            past-only covariates).
+        context_length : int, optional
+            Maximum lookback window length.
         
         Returns
         -------
@@ -284,19 +256,6 @@ class TSICL:
             `series_c` (context values), `covar_c` (context covariates, if any),
             `covar_t` (target covariates, if any).
         """
-        
-        if allow_auto_complete and series_c.isnan().any():
-            imputed_lookback, _ = self.impute(
-                inputs          = series_c,
-                batch_size      = len(series_c),
-                denormalize     = True,
-                point_estimator = 'median',
-                replace_by_gt   = True,
-                squeeze_output  = False,
-            )  # (b, 1, t, 1)
-            assert isinstance(imputed_lookback, torch.Tensor)
-            series_c = imputed_lookback.to(series_c.device).squeeze(1)
-
         effective_context_len = (
             self.max_context_length
             if context_length is None
@@ -311,30 +270,8 @@ class TSICL:
         # handle covar:
         if covariates is not None:
             self._validate_forecast_covariate_length(covariates.shape[-2], ctx_len, horizon_len)
-
             covar_c = covariates[..., ctx_len - lookback_len : ctx_len, :]
             covar_t = covariates[..., ctx_len:, :] if covariates.shape[-2] > ctx_len else None
-
-            if allow_auto_complete:
-                if covar_t is None:
-                    covar_c = self._impute_covariates(covar_c)
-                else:
-                    # Only auto-complete the full [past, future] span on channels with known future values;
-                    # past-only channels (all-NaN horizon) only impute their historical lookback.
-                    has_future = (~covar_t.isnan()).any(dim=-2).squeeze(-1)  # (bs, C)
-                    if has_future.any() and (lookback_len + horizon_len) <= self.max_context_length:
-                        full = torch.cat([covar_c, covar_t], dim=-2)
-                        known_full = full[has_future].unsqueeze(1)  # (N_known, 1, L+H, 1)
-                        imputed_known = self._impute_covariates(known_full).squeeze(1)
-                        covar_c = covar_c.clone()
-                        covar_t = covar_t.clone()
-                        covar_c[has_future] = imputed_known[:, :lookback_len]
-                        covar_t[has_future] = imputed_known[:, lookback_len:]
-                    if (~has_future).any():
-                        past_only_hist = covar_c[~has_future].unsqueeze(1)
-                        imputed_past = self._impute_covariates(past_only_hist).squeeze(1)
-                        covar_c = covar_c.clone()
-                        covar_c[~has_future] = imputed_past
         else:
             covar_c, covar_t = None, None
 
@@ -370,7 +307,6 @@ class TSICL:
         grid: torch.Tensor,
         series_c: torch.Tensor,
         covariates: torch.Tensor | None = None,
-        allow_auto_complete: bool = False,
     ) -> Dict[str, torch.Tensor]:
         """Extract context and target tensors of the imputation task.
 
@@ -384,10 +320,6 @@ class TSICL:
 
         covariates : torch.Tensor, optional
             Tensor of covariates of shape `(bs, c, T, 1)`.
-
-        allow_auto_complete : bool, default=`False`
-            Allow imputation of the missing covariates, if any, and use the reconstructed covariates
-            to impute the target time series.
         
         Returns
         -------
@@ -405,10 +337,6 @@ class TSICL:
             raise ValueError(
                 f"Target and covariate have different seq lengths {series_c.shape} vs {covariates.shape}"
             )
-
-        # optionally, use TS-ICL to fill missing values in the covariates:
-        if allow_auto_complete and covariates is not None and covariates.isnan().any():
-            covariates = self._impute_covariates(covariates)
 
         # (NB: we query the entire grid, context + missing points)
         out = {
@@ -494,6 +422,7 @@ class TSICL:
             batch_size        = batch_size,
             run_batch_fn      = _extract_batch,
             prediction_length = prediction_length if setting == 'forecasting' else 0,
+            crop_context      = (setting == 'forecasting'),
         )
 
     @torch.no_grad()
@@ -507,7 +436,6 @@ class TSICL:
         context_length: int | None = None,
         denormalize: bool = True,
         point_estimator: Literal['mean', 'median'] = 'mean',
-        allow_auto_complete: bool = False,
         squeeze_output: bool = True
     ) -> Tuple[torch.Tensor | List[torch.Tensor], torch.Tensor | List[torch.Tensor]]:
         """
@@ -588,17 +516,13 @@ class TSICL:
         point_estimator : Literal['mean', 'median']:
             Set pointwise estimator as the `mean` of all quantiles or as the 0.5 quantile (`'median'`).
         
-        allow_auto_complete : bool
-            Allow imputation of both the lookback window and/or the missing covariates, if any,
-            and use the reconstructed values as extended context for the target time series.
-        
         squeeze_output : bool
             If `True` squeeze all unit dims in the outputs.
 
         Returns
         -------
         mean : torch.Tensor or List[torch.Tensor]
-            A batched torch Tensor or a list of torch Tensors containing containing the pointwise forecasts.
+            A batched torch Tensor or a list of torch Tensors containing the pointwise forecasts.
             If Tensor, the output shape is `(batch, num_variates, prediction_length, 1)`, otherwise
             each element of the list has shape `(num_variates, prediction_length, 1)`.
 
@@ -622,7 +546,7 @@ class TSICL:
             denormalize         = denormalize,
             point_estimator     = point_estimator,
             squeeze_output      = squeeze_output,
-            allow_auto_complete = allow_auto_complete,
+            crop_context        = True,
             context_length      = context_length,
         )
     
@@ -635,7 +559,6 @@ class TSICL:
         quantile_levels: Sequence[float] = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9),
         denormalize: bool = True,
         point_estimator: Literal['mean', 'median'] = 'mean',
-        allow_auto_complete: bool = False,
         replace_by_gt: bool = False,
         squeeze_output: bool = True
     ) -> Tuple[torch.Tensor | List[torch.Tensor], torch.Tensor | List[torch.Tensor]]:
@@ -662,7 +585,7 @@ class TSICL:
 
         covars : optional
             The optional covariates available to help imputing `inputs`.
-            The covariates must be aligned on the same grid as  `inputs` (sequence length is `context_length`),
+            The covariates must be aligned on the same grid as `inputs` (sequence length is `context_length`),
             but may contain missing values (`NaN`s) at arbitrary instants.
             Can be one of:
 
@@ -672,7 +595,7 @@ class TSICL:
             If 3D, the array has shape `(batch, context_length, num_covariates)` with `num_covariates >= 1`.
             If 4D, the array has shape `(batch, num_covariates, context_length, 1)`.
             
-            * A list of array-likes (`torch.Tensor` or `np.ndarray`). Each element mutli-dimensional.
+            * A list of array-likes (`torch.Tensor` or `np.ndarray`). Each element multi-dimensional.
             If 1D, the array has shape `(context_length,)` (single covariate).
             If 2D, the array has shape `(context_length, num_covariates)` with `num_covariates >= 1`.
             If 3D, the array has shape `(context_length, num_covariates, 1)`.
@@ -689,10 +612,6 @@ class TSICL:
         
         point_estimator : Literal['mean', 'median']:
             Set pointwise estimator as the `mean` of all quantiles or as the 0.5 quantile (`'median'`).
-        
-        allow_auto_complete : bool
-            Allow imputation of the missing covariates, if any, and use the reconstructed covariates
-            to impute the target time series.
 
         replace_by_gt : bool
             The method always reconstructs the whole time series, incl. the available observation.
@@ -705,27 +624,106 @@ class TSICL:
         Returns
         -------
         mean : torch.Tensor or List[torch.Tensor]
-            A batched torch Tensor or a list of torch Tensors containing containing the pointwise reconstructions.
+            A batched torch Tensor or a list of torch Tensors containing the pointwise reconstructions.
             If Tensor, the output shape is `(batch, num_variates, context_length, 1)`, otherwise
             each element of the list has shape `(num_variates, context_length, 1)`.
 
         quantiles : torch.Tensor or List[torch.Tensor]
-            A batched torch Tensor or a list of torch Tensors containing quantile forecasts.
+            A batched torch Tensor or a list of torch Tensors containing quantile reconstructions.
             If Tensor, the output shape is `(batch, num_variates, context_length, len(quantile_levels))`, otherwise
             each element of the list has shape `(num_variates, context_length, len(quantile_levels))`.
         """
 
         return self._predict_main(
-            pred_fn             = self._rollout_i,
-            inputs              = inputs,
-            covars              = covars,
-            batch_size          = batch_size,
-            quantile_levels     = quantile_levels,
-            denormalize         = denormalize,
-            point_estimator     = point_estimator,
-            squeeze_output      = squeeze_output,
-            allow_auto_complete = allow_auto_complete,
-            replace_by_gt       = replace_by_gt,
+            pred_fn         = self._rollout_i,
+            inputs          = inputs,
+            covars          = covars,
+            batch_size      = batch_size,
+            quantile_levels = quantile_levels,
+            denormalize     = denormalize,
+            point_estimator = point_estimator,
+            squeeze_output  = squeeze_output,
+            replace_by_gt   = replace_by_gt,
+        )
+
+    @torch.no_grad()
+    def impute_and_forecast(
+        self,
+        inputs,
+        covars: List[torch.Tensor] | torch.Tensor | np.ndarray | None = None,
+        prediction_length: int = 0,
+        batch_size: int = 64,
+        quantile_levels: Sequence[float] = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9),
+        denormalize: bool = True,
+        point_estimator: Literal['mean', 'median'] = 'mean',
+        replace_by_gt: bool = True,
+        squeeze_output: bool = True,
+    ) -> Tuple[torch.Tensor | List[torch.Tensor], torch.Tensor | List[torch.Tensor]]:
+        """
+        Independently impute the historical series and forecast the future horizon from raw observations.
+
+        Neither task consumes values generated by the other: the imputer runs on the raw historical
+        context (and historical covariate slice), while the forecaster runs independently on the same
+        raw context (and full covariates). Outputs are concatenated along time as `[history, horizon]`
+        of total length `context_length + prediction_length`. Requires `context_length <= max_context_length`.
+
+        Parameters
+        ----------
+        inputs
+            The historical time series (may contain `NaN`s). Accepts the same formats as `TSICL.forecast`
+            (arrays, ragged lists, or lists of dicts with `target`, `past_covariates`, `future_covariates`).
+
+        covars : optional
+            Optional covariates of length `context_length` (past-only) or
+            `context_length + prediction_length` (known-future or mixed).
+
+        prediction_length : int
+            Number of future timesteps to forecast (horizon).
+
+        batch_size : int
+            The batch size used for prediction.
+
+        quantile_levels : Sequence[float]
+            Quantile levels to compute, by default [0.1, 0.2, ..., 0.9].
+
+        denormalize : bool
+            Whether to return z-normalized values (`False`) or denormalized values in data space (`True`).
+
+        point_estimator : Literal['mean', 'median']
+            Set pointwise estimator as the `mean` of all quantiles or as the 0.5 quantile (`'median'`).
+
+        replace_by_gt : bool, default=True
+            If `True`, keep ground-truth observations on the historical segment and only fill `NaN`s.
+            If `False`, return the full model reconstruction over the historical segment as well.
+
+        squeeze_output : bool
+            If `True` squeeze all unit dims in the outputs.
+
+        Returns
+        -------
+        point : torch.Tensor or List[torch.Tensor]
+            Concatenated pointwise `[imputation, forecast]` of shape
+            `(batch, num_variates, context_length + prediction_length, 1)` (or list of
+            `(num_variates, context_length + prediction_length, 1)` for ragged inputs).
+
+        quantiles : torch.Tensor or List[torch.Tensor]
+            Concatenated quantile `[imputation, forecast]` of shape
+            `(batch, num_variates, context_length + prediction_length, len(quantile_levels))`.
+        """
+        self._validate_positive_int(prediction_length, 'prediction_length')
+
+        return self._predict_main(
+            pred_fn           = self._rollout_if,
+            inputs            = inputs,
+            covars            = covars,
+            prediction_length = prediction_length,
+            batch_size        = batch_size,
+            quantile_levels   = quantile_levels,
+            denormalize       = denormalize,
+            point_estimator   = point_estimator,
+            squeeze_output    = squeeze_output,
+            crop_context      = False,
+            replace_by_gt     = replace_by_gt,
         )
 
     # ---------------
@@ -740,7 +738,7 @@ class TSICL:
         batch_size: int,
         run_batch_fn: Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor],
         prediction_length: int = 0,
-        allow_auto_complete: bool = False,
+        crop_context: bool = False,
         context_length: int | None = None,
         preserve_batches: bool = False,
     ) -> List[torch.Tensor] | torch.Tensor:
@@ -760,8 +758,8 @@ class TSICL:
             Per-batch inference callback returning a CPU tensor of shape `(bs, T, D)`.
         prediction_length : int, default=0
             Forecast horizon length (0 for imputation).
-        allow_auto_complete : bool, default=False
-            Whether missing values may be imputed recursively.
+        crop_context : bool, default=False
+            If True, crop lookback windows exceeding `effective_ctx` before bucketing.
         context_length : int, optional
             Optional maximum lookback length for forecasting.
         preserve_batches : bool, default=False
@@ -774,14 +772,14 @@ class TSICL:
         """
         if isinstance(inputs, list):
             return self._run_bucketed_list(
-                inputs              = inputs,
-                covars              = covars if isinstance(covars, list) else None,
-                batch_size          = batch_size,
-                prediction_length   = prediction_length,
-                allow_auto_complete = allow_auto_complete,
-                context_length      = context_length,
-                run_batch_fn        = run_batch_fn,
-                preserve_batches    = preserve_batches,
+                inputs            = inputs,
+                covars            = covars if isinstance(covars, list) else None,
+                batch_size        = batch_size,
+                prediction_length = prediction_length,
+                crop_context      = crop_context,
+                context_length    = context_length,
+                run_batch_fn      = run_batch_fn,
+                preserve_batches  = preserve_batches,
             )
 
         batch_outs = [
@@ -799,16 +797,12 @@ class TSICL:
         covars: List[torch.Tensor] | None,
         batch_size: int,
         prediction_length: int,
-        allow_auto_complete: bool,
+        crop_context: bool,
         context_length: int | None,
         run_batch_fn: Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor],
         preserve_batches: bool = False,
     ) -> List[torch.Tensor]:
-        """Group variable-length series by effective shape into GPU mini-batches, preserving order.
-
-        Splits auto-completed sparse series from clean series via bucket keys so clean
-        samples never pay for unnecessary recursive imputation passes.
-        """
+        """Group variable-length series by effective shape into GPU mini-batches, preserving order."""
         if preserve_batches:
             return [
                 run_batch_fn(series.to(self.device), covars[idx].to(self.device) if covars is not None else None)
@@ -816,7 +810,7 @@ class TSICL:
             ]
 
         effective_ctx: int | None = None
-        if prediction_length > 0 and not allow_auto_complete:
+        if crop_context:
             effective_ctx = (
                 self.max_context_length
                 if context_length is None
@@ -838,15 +832,11 @@ class TSICL:
                     covar_t = effective_ctx + (covar_t - orig_t)
                     cov_i = cov_i[:, :, -covar_t:, :]
 
-            impute_series = allow_auto_complete and bool(torch.isnan(series_i).any())
-            impute_covar = allow_auto_complete and cov_i is not None and bool(torch.isnan(cov_i).any())
             key = (
                 series_i.shape[1],
                 series_i.device,
                 covar_t,
                 cov_i.device if cov_i is not None else None,
-                impute_series,
-                impute_covar,
             )
             buckets[key].append((idx, series_i, cov_i))
 
@@ -881,6 +871,7 @@ class TSICL:
         denormalize: bool = False,
         point_estimator: Literal['mean', 'median'] = 'mean',
         squeeze_output: bool = True,
+        crop_context: bool = False,
         **kwargs
     ) -> Tuple[torch.Tensor | List[torch.Tensor], torch.Tensor | List[torch.Tensor]]:
         """
@@ -948,15 +939,15 @@ class TSICL:
         # 3/3 COLLECT FORECASTS
 
         quantiles = self._run_batched(
-            inputs              = inputs,
-            covars              = covars,
-            num_var             = num_var,
-            batch_size          = batch_size,
-            run_batch_fn        = _predict_one_batch,
-            prediction_length   = prediction_length,
-            allow_auto_complete = kwargs.get('allow_auto_complete', False),
-            context_length      = kwargs.get('context_length'),
-            preserve_batches    = not denormalize or prediction_length > self.max_target_length,
+            inputs            = inputs,
+            covars            = covars,
+            num_var           = num_var,
+            batch_size        = batch_size,
+            run_batch_fn      = _predict_one_batch,
+            prediction_length = prediction_length,
+            crop_context      = crop_context,
+            context_length    = kwargs.get('context_length'),
+            preserve_batches  = not denormalize or prediction_length > self.max_target_length,
         )
         point_forecast = (
             [estimator(x) for x in quantiles] if isinstance(quantiles, list) else estimator(quantiles)
@@ -974,7 +965,6 @@ class TSICL:
         covariates: torch.Tensor | None,
         prediction_length: int,
         denormalize: bool,
-        allow_auto_complete: bool = False,
         context_length: int | None = None,
     ) -> torch.Tensor:
         """Forecasting rollout wrapper.
@@ -1025,14 +1015,13 @@ class TSICL:
                     )
 
                 yhat_ii = self._run_forward(
-                    series_c            = series_c,
-                    covariates          = covariates_ii,
-                    prediction_length   = pred_len,
-                    setting             = 'forecasting',
-                    denormalize         = True,
-                    save_scaler         = (ii == 0),
-                    allow_auto_complete = allow_auto_complete and (ii == 0),
-                    context_length      = context_length,
+                    series_c          = series_c,
+                    covariates        = covariates_ii,
+                    prediction_length = pred_len,
+                    setting           = 'forecasting',
+                    denormalize       = True,
+                    save_scaler       = (ii == 0),
+                    context_length    = context_length,
                 )
 
                 yhat.append(yhat_ii)
@@ -1066,14 +1055,13 @@ class TSICL:
         else:
 
             yhat = self._run_forward(
-                series_c            = series_c,
-                covariates          = covariates,
-                prediction_length   = prediction_length,
-                setting             = 'forecasting',
-                denormalize         = denormalize,
-                save_scaler         = not denormalize,
-                allow_auto_complete = allow_auto_complete,
-                context_length      = context_length,
+                series_c          = series_c,
+                covariates        = covariates,
+                prediction_length = prediction_length,
+                setting           = 'forecasting',
+                denormalize       = denormalize,
+                save_scaler       = not denormalize,
+                context_length    = context_length,
             )
             
         return yhat
@@ -1084,7 +1072,6 @@ class TSICL:
         covariates: torch.Tensor | None,
         denormalize: bool,
         prediction_length: int = 0,
-        allow_auto_complete: bool = False,
         replace_by_gt: bool = False
     ) -> torch.Tensor:
         """Imputation wrapper.
@@ -1109,15 +1096,49 @@ class TSICL:
             )
 
         return self._run_forward(
-            series_c            = series_c,
-            covariates          = covariates,
-            prediction_length   = prediction_length,
-            setting             = 'imputation',
-            denormalize         = denormalize,
-            save_scaler         = not denormalize,
-            allow_auto_complete = allow_auto_complete,
-            replace_by_gt       = replace_by_gt,
+            series_c          = series_c,
+            covariates        = covariates,
+            prediction_length = prediction_length,
+            setting           = 'imputation',
+            denormalize       = denormalize,
+            save_scaler       = not denormalize,
+            replace_by_gt     = replace_by_gt,
         )
+
+    def _rollout_if(
+        self,
+        series_c: torch.Tensor,
+        covariates: torch.Tensor | None,
+        prediction_length: int,
+        denormalize: bool,
+        replace_by_gt: bool = True,
+    ) -> torch.Tensor:
+        """Independent imputation + forecasting wrapper with zero feedback between tasks.
+
+        Runs imputation on the raw historical series (and historical covariate slice)
+        and forecasting independently on the same raw series (and full covariates),
+        returning concatenated quantiles `[history, horizon]` of shape `(bs, T + H, Q)`.
+        """
+        ctx_len = series_c.shape[1]
+        if covariates is not None:
+            self._validate_forecast_covariate_length(covariates.shape[-2], ctx_len, prediction_length)
+            covar_past = covariates[..., :ctx_len, :]
+        else:
+            covar_past = None
+
+        yhat_i = self._rollout_i(
+            series_c      = series_c,
+            covariates    = covar_past,
+            denormalize   = denormalize,
+            replace_by_gt = replace_by_gt,
+        )
+        yhat_f = self._rollout_f(
+            series_c          = series_c,
+            covariates        = covariates,
+            prediction_length = prediction_length,
+            denormalize       = denormalize,
+        )
+        return torch.cat([yhat_i, yhat_f], dim=1)
             
     def _run_forward(
         self,
@@ -1128,7 +1149,6 @@ class TSICL:
         denormalize: bool,
         save_scaler: bool,
         return_latent_only: bool = False,
-        allow_auto_complete: bool = False,
         context_length: int | None = None,
         replace_by_gt: bool = False,
     ) -> torch.Tensor:
@@ -1138,19 +1158,17 @@ class TSICL:
 
         if setting == 'forecasting':
             processed_inputs = self._get_context_target_coords_f(
-                grid                = grid,
-                series_c            = series_c,
-                horizon_len         = prediction_length,
-                covariates          = covariates,
-                allow_auto_complete = allow_auto_complete,
-                context_length      = context_length,
+                grid           = grid,
+                series_c       = series_c,
+                horizon_len    = prediction_length,
+                covariates     = covariates,
+                context_length = context_length,
             )
         else:
             processed_inputs = self._get_context_target_coords_i(
-                grid                = grid,
-                series_c            = series_c,
-                covariates          = covariates,
-                allow_auto_complete = allow_auto_complete,
+                grid       = grid,
+                series_c   = series_c,
+                covariates = covariates,
             )
         
         return self._predict_batch(

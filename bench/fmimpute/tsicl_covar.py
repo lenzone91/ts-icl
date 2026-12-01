@@ -90,12 +90,11 @@ def run_tsicl_experiment(
             x_covar[:,(step-1)::step] = batch_covar[:,(step-1)::step].clone()
 
         _, batch_q = model.impute(
-            inputs              = batch_x,
-            covars              = x_covar if use_sparse_covariates else batch_covar if use_covariates else None,
-            batch_size          = len(batch_x),
-            denormalize         = False,
-            allow_auto_complete = use_sparse_covariates,
-            squeeze_output      = False
+            inputs         = batch_x,
+            covars         = x_covar if use_sparse_covariates else batch_covar if use_covariates else None,
+            batch_size     = len(batch_x),
+            denormalize    = False,
+            squeeze_output = False
         )
         assert isinstance(batch_q, torch.Tensor) # b c t q
         assert batch_q.ndim == 4
