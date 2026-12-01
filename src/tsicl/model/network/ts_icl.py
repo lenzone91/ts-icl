@@ -108,9 +108,6 @@ class TSICLNetwork(nn.Module):
             if series_covar is not None:
                 series_covar = torch.asinh(series_covar)
 
-        # Fuse decoder_cross_attn.to_out + to_tf_icl into a single GEMM when decoder dropout is inactive.
-        fuse_proj = (not return_latent_only) and self.encoder.can_fuse_out_proj
-
         out = self.encoder(
             series=series,
             coords=coords,
@@ -119,17 +116,13 @@ class TSICLNetwork(nn.Module):
             mask=mask,
             target_coords=target_coords,
             return_latent_only=return_latent_only,
-            out_proj=self.to_tf_icl if fuse_proj else None,
             covariate_observed=covariate_observed,
             covariates_complete=covariates_complete,
         )
         if return_latent_only:
             return out  # (B, num_latents, hidden_dim)
 
-        if fuse_proj:
-            localized_latents = out  # already (B, T_ctx + T_q, d_model)
-        else:
-            localized_latents = self.to_tf_icl(rearrange(out, "b t s d -> b t (s d)"))
+        localized_latents = self.to_tf_icl(rearrange(out, "b t s d -> b t (s d)"))
 
         if covariate_observed is not None:
             assert series_covar is not None

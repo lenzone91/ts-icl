@@ -139,6 +139,8 @@ def test_training_preserves_small_cross_attention_gradients(model):
 
 @pytest.mark.parametrize("masked", [False, True])
 def test_irregular_rank2_value_cross_attention_matches_dense_fwd_and_bwd(model, masked):
+    from tsicl.model.encoder.blocks.rank2_xattn import val_xattn_rank2_irregular
+
     enc = model.forecaster.encoder.train()
     cross_attn = enc.cross_attend_blocks[0]
     n, t = 4, 32
@@ -156,7 +158,7 @@ def test_irregular_rank2_value_cross_attention_matches_dense_fwd_and_bwd(model, 
     out_dense = cross_attn(x, k=k, v=enc.lift_values(y), mask=mask) + x
     grads_dense = torch.autograd.grad(out_dense.square().mean(), params)
 
-    out_rank2 = enc._val_xattn_rank2_irregular(x, k, y, mask)
+    out_rank2 = val_xattn_rank2_irregular(enc.lift_values, cross_attn, x, k, y, mask, enc.training)
     grads_rank2 = torch.autograd.grad(out_rank2.square().mean(), params)
 
     torch.testing.assert_close(out_rank2, out_dense, atol=1e-5, rtol=1e-5)

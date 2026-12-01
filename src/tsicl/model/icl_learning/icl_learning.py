@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Callable
+from typing import Callable, cast
 
 import torch
 import torch.nn.functional as F
@@ -374,7 +374,8 @@ class ICLearningCrossAttn(nn.Module):
         use_bf16 = is_cuda and self._bf16_supported
         out_dtype = y_train.dtype
 
-        cross_attn = self.cross_attn[0]
+        cross_attn = cast(PreNormCross[CrossAttention], self.cross_attn[0])
+        assert cross_attn.norm_k is not None and cross_attn.norm_v is not None
         attn = cross_attn.fn
         h = attn.heads
         d_head = attn.to_q.out_features // h

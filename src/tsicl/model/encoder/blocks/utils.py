@@ -1,12 +1,17 @@
+from typing import Generic, TypeVar
+
 import torch
 import torch.nn as nn
 
-class PreNorm(nn.Module):
+T = TypeVar("T", bound=nn.Module)
+
+
+class PreNorm(nn.Module, Generic[T]):
 
     def __init__(
         self,
         dim: int,
-        fn: nn.Module,
+        fn: T,
         context_dim: int | None = None
     ) -> None:
         """
@@ -14,16 +19,16 @@ class PreNorm(nn.Module):
 
         Args:
             dim (int): last dimension of the input (queries)
-            fn (nn.Module): the module before which LayerNorm is applied,
+            fn (T): the module before which LayerNorm is applied,
                 typically `Attention`, `MultiScaleAttention` or `FeedForward`
             context_dim (int): last dimension of the context inputs, if provided
         """
 
         super().__init__()
 
-        self.fn = fn
+        self.fn: T = fn
         self.norm = nn.LayerNorm(dim, eps=1e-3)
-        self.norm_context = nn.LayerNorm(context_dim) if context_dim is not None else None # type: ignore
+        self.norm_context: nn.LayerNorm | None = nn.LayerNorm(context_dim) if context_dim is not None else None
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
 
@@ -43,12 +48,12 @@ class PreNorm(nn.Module):
         return self.fn(x, **kwargs)
 
 
-class PreNormCross(nn.Module):
+class PreNormCross(nn.Module, Generic[T]):
 
     def __init__(
         self,
         dim: int,
-        fn: nn.Module,
+        fn: T,
         k_dim: int | None = None,
         v_dim: int | None = None
     ):
@@ -57,7 +62,7 @@ class PreNormCross(nn.Module):
 
         Args:
             dim (int): last dimension of the input (queries)
-            fn (nn.Module): the module before which LayerNorm is applied,
+            fn (T): the module before which LayerNorm is applied,
                 typically `CrossAttention`
             k_dim (int): last dimension of the keys, if provided
             v_dim (int): last dimension of the values, if provided
@@ -65,10 +70,10 @@ class PreNormCross(nn.Module):
 
         super().__init__()
 
-        self.fn = fn
+        self.fn: T = fn
         self.norm = nn.LayerNorm(dim, eps=1e-3)
-        self.norm_k = nn.LayerNorm(k_dim) if k_dim is not None else None # type: ignore
-        self.norm_v = nn.LayerNorm(v_dim) if v_dim is not None else None # type: ignore
+        self.norm_k: nn.LayerNorm | None = nn.LayerNorm(k_dim) if k_dim is not None else None
+        self.norm_v: nn.LayerNorm | None = nn.LayerNorm(v_dim) if v_dim is not None else None
         assert not ( (k_dim is not None) ^ (v_dim is not None) ) # not xor
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -77,7 +82,7 @@ class PreNormCross(nn.Module):
         x = self.norm(x)
 
         # normalize keys and values:
-        if self.norm_v is not None:
+        if self.norm_k is not None and self.norm_v is not None:
             k = kwargs["k"]
             v = kwargs["v"]
             normed_k = self.norm_k(k)
