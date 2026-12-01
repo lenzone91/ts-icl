@@ -310,13 +310,13 @@ def run_tsicl_experiment(
         print(f"Infos: {target_columns=}, {past_dynamic_columns=}, {known_dynamic_columns=}")
 
         if past_only:
-            past_dynamic_columns = [col for col in known_dynamic_columns if col in past_dynamic_columns]
+            past_dynamic_columns = list(dict.fromkeys([*past_dynamic_columns, *known_dynamic_columns]))
             known_dynamic_columns = []
 
             inputs = [
                 {
-                    "target"          : x["target"],
-                    "past_covariates" : x["past_covariates"]
+                    "target" : x["target"],
+                    **({"past_covariates": x["past_covariates"]} if "past_covariates" in x else {}),
                 } for x in inputs
             ]
         
@@ -523,6 +523,7 @@ def main(cfg : DictConfig):
                 max_context_length    = getattr(cfg, "context_length", 2048),
                 use_covariates        = use_covariates,
                 use_static_covariates = use_static_covariates,
+                past_only             = bool(getattr(cfg, "past_only", False)),
                 quantile_levels       = list(
                     getattr(cfg, "quantiles", [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9])
                 ),

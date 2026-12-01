@@ -222,17 +222,29 @@ class TSICL:
     # ---------------
 
     def _impute_covariates(self, covariates: torch.Tensor) -> torch.Tensor:
-        """Impute missing values across all covariate channels `(bs, C, T, 1)` in one batched pass."""
+        """Impute missing values across covariate channels `(bs, C, T, 1)` in one batched pass.
+
+        Skips already-complete channels and leaves all-NaN channels untouched as `NaN`.
+        """
+        has_nan = covariates.isnan().any(dim=-2).squeeze(-1)     # (bs, C)
+        has_obs = (~covariates.isnan()).any(dim=-2).squeeze(-1)  # (bs, C)
+        to_impute = has_nan & has_obs
+        if not to_impute.any():
+            return covariates
+
+        flat_inputs = covariates.squeeze(-1)[to_impute]          # (N_valid, T)
         imputed, _ = self.impute(
-            inputs          = rearrange(covariates, 'b c t 1 -> b t c'),
-            batch_size      = covariates.shape[0] * covariates.shape[1],
+            inputs          = flat_inputs,
+            batch_size      = len(flat_inputs),
             denormalize     = True,
             point_estimator = 'median',
             replace_by_gt   = True,
             squeeze_output  = False,
-        )  # (b, C, t, 1)
+        )  # (N_valid, 1, T, 1)
         assert isinstance(imputed, torch.Tensor)
-        return imputed.to(covariates.device)
+        out = covariates.clone()
+        out[to_impute] = imputed.squeeze(1).to(covariates.device)
+        return out
 
     def _get_context_target_coords_f(
         self,
@@ -241,7 +253,6 @@ class TSICL:
         horizon_len: int,
         covariates: torch.Tensor | None = None,
         allow_auto_complete: bool = False,
-        allow_covar_forecast: bool = False,
         context_length: int | None = None,
     ) -> Dict[str, torch.Tensor]:
         """Extract context and target tensors of the forecasting task.
@@ -259,13 +270,12 @@ class TSICL:
 
         covariates : torch.Tensor, optional
             Tensor of covariates of shape `(bs, C, T_cov, 1)`
-            where T_cov=T (past-only) or T_cov=T+H (fully observed).
+            where T_cov=T (past-only) or T_cov=T+H (known-future or mixed).
 
         allow_auto_complete : bool
-            If True, will impute missing values in lookback and covariates before forecasting.
-
-        allow_covar_forecast : bool
-            If True, will forecast past-only covariates and use it as extended context.
+            If True, impute missing values in the lookback window and observed covariate
+            segments before forecasting (never extrapolates unknown future segments of
+            past-only covariates).
         
         Returns
         -------
@@ -275,23 +285,17 @@ class TSICL:
             `covar_t` (target covariates, if any).
         """
         
-        if allow_auto_complete:
-
-            if series_c.isnan().any():
-                imputed_lookback, _ = self.impute(
-                    inputs              = series_c,
-                    batch_size          = len(series_c),
-                    denormalize         = True,
-                    point_estimator     = 'median',
-                    replace_by_gt       = True,
-                    squeeze_output      = False
-                ) # (b t 1)
-                assert isinstance(imputed_lookback, torch.Tensor)
-                series_c = imputed_lookback.to(series_c.device).squeeze(1)
-                # imputed_lookback has shape (b c t 1) with c=1
-                # (c is already in batch dim at this stage)
-            if covariates is not None and covariates.isnan().any():
-                covariates = self._impute_covariates(covariates)
+        if allow_auto_complete and series_c.isnan().any():
+            imputed_lookback, _ = self.impute(
+                inputs          = series_c,
+                batch_size      = len(series_c),
+                denormalize     = True,
+                point_estimator = 'median',
+                replace_by_gt   = True,
+                squeeze_output  = False,
+            )  # (b, 1, t, 1)
+            assert isinstance(imputed_lookback, torch.Tensor)
+            series_c = imputed_lookback.to(series_c.device).squeeze(1)
 
         effective_context_len = (
             self.max_context_length
@@ -311,19 +315,26 @@ class TSICL:
             covar_c = covariates[..., ctx_len - lookback_len : ctx_len, :]
             covar_t = covariates[..., ctx_len:, :] if covariates.shape[-2] > ctx_len else None
 
-            # optionally, forecast past-only covariates and use as GT:
-            if covar_t is None and allow_covar_forecast:
-                covar_t, _ = self.forecast(
-                    inputs            = rearrange(covar_c, 'b c t 1 -> b t c'),
-                    prediction_length = horizon_len,
-                    batch_size        = len(covar_c),
-                    context_length    = effective_context_len,
-                    denormalize       = True,
-                    point_estimator   = 'median',
-                    squeeze_output    = False
-                )
-                assert isinstance(covar_t, torch.Tensor)
-                covar_t = covar_t.to(series_c.device)
+            if allow_auto_complete:
+                if covar_t is None:
+                    covar_c = self._impute_covariates(covar_c)
+                else:
+                    # Only auto-complete the full [past, future] span on channels with known future values;
+                    # past-only channels (all-NaN horizon) only impute their historical lookback.
+                    has_future = (~covar_t.isnan()).any(dim=-2).squeeze(-1)  # (bs, C)
+                    if has_future.any() and (lookback_len + horizon_len) <= self.max_context_length:
+                        full = torch.cat([covar_c, covar_t], dim=-2)
+                        known_full = full[has_future].unsqueeze(1)  # (N_known, 1, L+H, 1)
+                        imputed_known = self._impute_covariates(known_full).squeeze(1)
+                        covar_c = covar_c.clone()
+                        covar_t = covar_t.clone()
+                        covar_c[has_future] = imputed_known[:, :lookback_len]
+                        covar_t[has_future] = imputed_known[:, lookback_len:]
+                    if (~has_future).any():
+                        past_only_hist = covar_c[~has_future].unsqueeze(1)
+                        imputed_past = self._impute_covariates(past_only_hist).squeeze(1)
+                        covar_c = covar_c.clone()
+                        covar_c[~has_future] = imputed_past
         else:
             covar_c, covar_t = None, None
 
@@ -497,7 +508,6 @@ class TSICL:
         denormalize: bool = True,
         point_estimator: Literal['mean', 'median'] = 'mean',
         allow_auto_complete: bool = False,
-        allow_covar_forecast: bool = False,
         squeeze_output: bool = True
     ) -> Tuple[torch.Tensor | List[torch.Tensor], torch.Tensor | List[torch.Tensor]]:
         """
@@ -533,13 +543,17 @@ class TSICL:
                 The keys of the dict must be names of the
                 covariates and values must be 1-d `torch.Tensor` or `np.ndarray` with length equal to the `prediction_length`.
                 All keys in `future_covariates` must be a subset of the keys in `past_covariates`.
+                Historical channels absent from `future_covariates` are retained as past-only covariates
+                with `NaN` over the future horizon.
 
         covars (optional)
             The optional covariates available to help forecasting `inputs`.
             Each covariate has length `covar_length` where either
             `covar_length = context_length` (past-only) or
-            `covar_length = context_length + prediction_length` (fuly-observed).
+            `covar_length = context_length + prediction_length` (known-future or mixed).
             Each covariate may contain `NaN` values observed at arbitrary timesteps.
+            Past-only covariates are used directly with their historical timestamps
+            and normalized using their historical values.
 
             If `inputs` is a list of dicts, with keys `past_covariates` or `future_covariates`,
              `covars` will be overwritten by `inputs`.
@@ -577,10 +591,6 @@ class TSICL:
         allow_auto_complete : bool
             Allow imputation of both the lookback window and/or the missing covariates, if any,
             and use the reconstructed values as extended context for the target time series.
-
-        allow_covar_forecast : bool
-            Allow forecasting of past-only covariates and use forecasted values as
-            extended context for the target time series.
         
         squeeze_output : bool
             If `True` squeeze all unit dims in the outputs.
@@ -603,18 +613,17 @@ class TSICL:
             self._validate_positive_int(context_length, 'context_length')
         
         return self._predict_main(
-            pred_fn              = self._rollout_f,
-            inputs               = inputs,
-            covars               = covars,
-            prediction_length    = prediction_length,
-            batch_size           = batch_size,
-            quantile_levels      = quantile_levels,
-            denormalize          = denormalize,
-            point_estimator      = point_estimator,
-            squeeze_output       = squeeze_output,
-            allow_auto_complete  = allow_auto_complete,
-            allow_covar_forecast = allow_covar_forecast,
-            context_length       = context_length,
+            pred_fn             = self._rollout_f,
+            inputs              = inputs,
+            covars              = covars,
+            prediction_length   = prediction_length,
+            batch_size          = batch_size,
+            quantile_levels     = quantile_levels,
+            denormalize         = denormalize,
+            point_estimator     = point_estimator,
+            squeeze_output      = squeeze_output,
+            allow_auto_complete = allow_auto_complete,
+            context_length      = context_length,
         )
     
     @torch.no_grad()
@@ -966,14 +975,14 @@ class TSICL:
         prediction_length: int,
         denormalize: bool,
         allow_auto_complete: bool = False,
-        allow_covar_forecast: bool = False,
         context_length: int | None = None,
     ) -> torch.Tensor:
         """Forecasting rollout wrapper.
 
         Runs a single forward pass when `prediction_length <= max_target_length`, or
         autoregressively rolls out chunks of `max_target_length` using predicted means
-        to extend the context (and slicing/padding covariates accordingly).
+        to extend the context (and advancing known-future covariates or NaN-padding
+        past-only covariates across chunks).
 
         Returns
         -------
@@ -990,64 +999,66 @@ class TSICL:
             yhat = []
 
             covar_on_future = False
-            covariates_ii = None
+            covar_past = None
+            covar_horizon = None
             if covariates is not None:
-
-                covar_len = covariates.shape[-2]
-                self._validate_forecast_covariate_length(covar_len, series_c.shape[-2], prediction_length)
-
-                # determine whether the covariates are past-only or fully-observed:
-                covar_on_future = covar_len > series_c.shape[-2]
-                
-                covar_past    = covariates[...,:series_c.shape[-2],:]
-                covar_horizon = covariates[...,series_c.shape[-2]:,:] if covar_on_future else \
-                    torch.full((*covariates.shape[:-2], prediction_length, 1), torch.nan, device=covariates.device, dtype=covariates.dtype)
+                ctx_len = series_c.shape[-2]
+                self._validate_forecast_covariate_length(covariates.shape[-2], ctx_len, prediction_length)
+                covar_on_future = covariates.shape[-2] > ctx_len
+                covar_past = covariates[..., :ctx_len, :]
+                covar_horizon = covariates[..., ctx_len:, :] if covar_on_future else None
 
             for ii in range(n_rollouts):
 
-                # get prediction length and horizon offset for this rollout step.
                 # pred_len is max_target_length for every step except the last, which
                 # takes the remaining horizon; start is the fixed-stride offset into
                 # the (unchanging) covar_horizon window.
                 start = ii * self.max_target_length
                 pred_len = (prediction_length - start) if ii == (n_rollouts - 1) else self.max_target_length
 
-                # update covariates:
-                if covariates is not None:
-                    covariates_ii = torch.cat([
-                        covar_past,
-                        covar_horizon[...,start:start+pred_len,:]
-                    ], dim=-2) if covar_on_future else covar_past
+                covariates_ii = None
+                if covar_past is not None:
+                    covariates_ii = (
+                        torch.cat([covar_past, covar_horizon[..., start : start + pred_len, :]], dim=-2)
+                        if covar_horizon is not None
+                        else covar_past
+                    )
 
                 yhat_ii = self._run_forward(
-                    series_c             = series_c,
-                    covariates           = covariates_ii,
-                    prediction_length    = pred_len,
-                    setting              = 'forecasting',
-                    denormalize          = True,
-                    save_scaler          = (ii==0),
-                    allow_auto_complete  = allow_auto_complete,
-                    allow_covar_forecast = allow_covar_forecast,
-                    context_length       = context_length,
+                    series_c            = series_c,
+                    covariates          = covariates_ii,
+                    prediction_length   = pred_len,
+                    setting             = 'forecasting',
+                    denormalize         = True,
+                    save_scaler         = (ii == 0),
+                    allow_auto_complete = allow_auto_complete and (ii == 0),
+                    context_length      = context_length,
                 )
 
                 yhat.append(yhat_ii)
 
-                # update context:
-                series_c = torch.cat([
-                    series_c,                          # (bs, t_in, 1)
-                    yhat_ii.mean(dim=-1, keepdim=True) # (bs, t_mis, 1)
-                ], dim = 1)
+                if ii < n_rollouts - 1:
+                    # update context:
+                    series_c = torch.cat([
+                        series_c,                          # (bs, t_in, 1)
+                        yhat_ii.mean(dim=-1, keepdim=True) # (bs, pred_len, 1)
+                    ], dim=1)
 
-                # update covariates:
-                if covariates_ii is not None:
-                    covar_past = torch.cat([
-                        covar_past,
-                        covar_horizon[...,start:start+pred_len,:]
-                    ], dim = -2)
+                    # update covariates:
+                    if covar_past is not None:
+                        next_cov = (
+                            covar_horizon[..., start : start + pred_len, :]
+                            if covar_horizon is not None
+                            else torch.full(
+                                (*covar_past.shape[:-2], pred_len, 1),
+                                torch.nan,
+                                device=covar_past.device,
+                                dtype=covar_past.dtype,
+                            )
+                        )
+                        covar_past = torch.cat([covar_past, next_cov], dim=-2)
 
-            
-            # stack forecasts: 
+            # stack forecasts:
             yhat = torch.cat(yhat, dim=1) # (bs, t, q)
             if not denormalize:
                 yhat = self.scaler.transform(yhat)
@@ -1055,15 +1066,14 @@ class TSICL:
         else:
 
             yhat = self._run_forward(
-                series_c             = series_c,
-                covariates           = covariates,
-                prediction_length    = prediction_length,
-                setting              = 'forecasting',
-                denormalize          = denormalize,
-                save_scaler          = not denormalize,
-                allow_auto_complete  = allow_auto_complete,
-                allow_covar_forecast = allow_covar_forecast,
-                context_length       = context_length,
+                series_c            = series_c,
+                covariates          = covariates,
+                prediction_length   = prediction_length,
+                setting             = 'forecasting',
+                denormalize         = denormalize,
+                save_scaler         = not denormalize,
+                allow_auto_complete = allow_auto_complete,
+                context_length      = context_length,
             )
             
         return yhat
@@ -1119,7 +1129,6 @@ class TSICL:
         save_scaler: bool,
         return_latent_only: bool = False,
         allow_auto_complete: bool = False,
-        allow_covar_forecast: bool = False,
         context_length: int | None = None,
         replace_by_gt: bool = False,
     ) -> torch.Tensor:
@@ -1129,13 +1138,12 @@ class TSICL:
 
         if setting == 'forecasting':
             processed_inputs = self._get_context_target_coords_f(
-                grid                 = grid,
-                series_c             = series_c,
-                horizon_len          = prediction_length,
-                covariates           = covariates,
-                allow_auto_complete  = allow_auto_complete,
-                allow_covar_forecast = allow_covar_forecast,
-                context_length       = context_length,
+                grid                = grid,
+                series_c            = series_c,
+                horizon_len         = prediction_length,
+                covariates          = covariates,
+                allow_auto_complete = allow_auto_complete,
+                context_length      = context_length,
             )
         else:
             processed_inputs = self._get_context_target_coords_i(
@@ -1179,8 +1187,6 @@ class TSICL:
             model.to(series_c.device)
             self._model_devices[setting] = series_c.device
 
-        series_covar = None
-
         # z-normalize context series on observed points only (CustomStandardScaler uses nanmean):
         scaler = CustomStandardScaler(dim=1, epsilon=1e-5)
         scaler.fit(series_c)
@@ -1189,17 +1195,24 @@ class TSICL:
         missing = torch.isnan(series_c[..., 0])
         context_mask = ~missing if missing.any() else None
 
-        # z-normalize covariate series (fit on target window, transform full sequence in one call):
-        if (covar_c is not None) and (covar_t is not None):
-            scaler_cov = CustomStandardScaler(dim=-2, epsilon=1e-7)
-            scaler_cov.fit(covar_t)
-            series_covar = scaler_cov.transform(torch.cat([covar_c, covar_t], dim=-2))
-
         # build query coords (preserve stride(0) == 0 when all batch items share the same grid):
         if coords_c.shape[0] > 1 and coords_c.stride(0) == 0 and coords_t.stride(0) == 0:
             query_coords = torch.cat([coords_c[:1], coords_t[:1]], dim=1).expand(coords_c.shape[0], -1, -1)
         else:
             query_coords = torch.cat([coords_c, coords_t], dim=1) # [N, T_in+T, 1]
+
+        # z-normalize covariate series using historical context `covar_c` (supports past-only, known-future, and mixed):
+        series_covar = None
+        coords_covar = None
+        if covar_c is not None:
+            scaler_cov = CustomStandardScaler(dim=-2, epsilon=1e-7)
+            scaler_cov.fit(covar_c)
+            if covar_t is not None:
+                series_covar = scaler_cov.transform(torch.cat([covar_c, covar_t], dim=-2))
+                coords_covar = query_coords
+            else:
+                series_covar = scaler_cov.transform(covar_c)
+                coords_covar = coords_c
 
         # get predictions:
         out = model(
@@ -1207,7 +1220,7 @@ class TSICL:
             coords               = coords_c,
             target_coords        = query_coords,
             series_covar         = series_covar,
-            coords_covar         = query_coords,
+            coords_covar         = coords_covar,
             mask                 = context_mask,
             undo_asinh_transform = True,
             return_latent_only   = return_latent_only,

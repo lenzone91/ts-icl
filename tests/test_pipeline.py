@@ -192,57 +192,48 @@ def test_impute_raise_error(
 
 # check .forecast
 @pytest.mark.parametrize(
-    "pred_len, use_covariate, num_variates, auto_complete, squeeze_out, past_only, covar_forecast",
+    "pred_len, use_covariate, num_variates, auto_complete, squeeze_out, past_only",
     [
         # univariate
-        (5, False, 1, False, False, True, False),
+        (5, False, 1, False, False, True),
 
         # multivariate
-        (5, False, 2, False, False, True, False),
+        (5, False, 2, False, False, True),
 
         # univariate + squeeze
-        (5, False, 1, False, True, True, False),
+        (5, False, 1, False, True, True),
 
         # multivariate + squeeze
-        (5, False, 2, False, True, True, False),
+        (5, False, 2, False, True, True),
 
         # univariate + autocomplete
-        (5, False, 1, True, False, True, False),
+        (5, False, 1, True, False, True),
 
         # multivariate + autocomplete
-        (5, False, 2, True, False, True, False),
+        (5, False, 2, True, False, True),
 
 
         # with past-only covar
-        (5, True, 1, False, False, True, False),
+        (5, True, 1, False, False, True),
 
         # past-only covar + multivariate
-        (5, True, 2, False, False, True, False),
+        (5, True, 2, False, False, True),
 
         # past-only covar + autocomplete
-        (5, True, 1, True, False, True, False),
+        (5, True, 1, True, False, True),
 
         # past-only covar + multivariate + autocomplete
-        (5, True, 2, True, False, True, False),
+        (5, True, 2, True, False, True),
 
         # past-only covar + multivariate + squeeze
-        (5, True, 2, False, True, True, False),
-
-        # past-only covar + autocomplete + covar forecast
-        (5, True, 1, True, False, True, True),
-        
-        # past-only covar + multivariate + autocomplete + covar forecast
-        (5, True, 2, True, False, True, True),
+        (5, True, 2, False, True, True),
 
 
         # known covar + multivariate + autocomplete
-        (5, True, 2, True, False, False, False),
+        (5, True, 2, True, False, False),
 
-        # known covar + multivariate + autocomplete + covar forecast
-        (5, True, 2, True, False, False, True),
-
-        # known covar + multivariate + autocomplete + covar forecast + squeeze
-        (5, True, 2, True, True, False, True),
+        # known covar + multivariate + autocomplete + squeeze
+        (5, True, 2, True, True, False),
 
     ]
 )
@@ -253,7 +244,6 @@ def test_forecast_irregular(
     auto_complete,
     squeeze_out,
     past_only,
-    covar_forecast
 ):
     # instantiate pipeline
     model = load_model()
@@ -271,14 +261,13 @@ def test_forecast_irregular(
     q_levels = DEFAULT_Q_LEVELS
 
     mean, quantiles = model.forecast(
-        inputs               = inputs,
-        covars               = covars,
-        prediction_length    = pred_len,
-        batch_size           = BATCH_SIZE,
-        quantile_levels      = q_levels,
-        allow_auto_complete  = auto_complete,
-        allow_covar_forecast = covar_forecast,
-        squeeze_output       = squeeze_out
+        inputs              = inputs,
+        covars              = covars,
+        prediction_length   = pred_len,
+        batch_size          = BATCH_SIZE,
+        quantile_levels     = q_levels,
+        allow_auto_complete = auto_complete,
+        squeeze_output      = squeeze_out
     )
 
     # check output types

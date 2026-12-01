@@ -30,8 +30,7 @@ def test_ragged_recursive_covariate_inference_keeps_sample_independent(model, co
     covars[2][1] = torch.nan
     options = dict(
         prediction_length=horizon,
-        allow_auto_complete=covars_on_horizon,
-        allow_covar_forecast=not covars_on_horizon,
+        allow_auto_complete=True,
         squeeze_output=False,
     )
 
@@ -277,3 +276,68 @@ def test_masked_training_backward_zero_grad_on_masked_positions(model, use_covar
     finally:
         net.zero_grad(set_to_none=True)
         net.eval()
+
+
+def test_past_only_and_mixed_covariates_are_used_directly(model):
+    torch.manual_seed(13)
+    t_ctx, horizon = 16, 4
+    y = torch.randn(2, t_ctx)
+    c_past = torch.randn(2, t_ctx, 2)
+    c_past[0, :, 1] = torch.nan  # all-NaN covariate channel should not crash
+
+    _, q_univar = model.forecast(y, prediction_length=horizon, squeeze_output=False)
+    _, q_past = model.forecast(y, covars=c_past, prediction_length=horizon, squeeze_output=False)
+    assert torch.isfinite(q_past).all()
+    assert not torch.allclose(q_past, q_univar)
+
+    # Mixed dict: covar_1 is past-only (padded with NaN on future), covar_2 is known-future
+    mixed_dicts = [
+        {
+            "target": y[i],
+            "past_covariates": {"covar_1": c_past[i, :, 0], "covar_2": torch.randn(t_ctx)},
+            "future_covariates": {"covar_2": torch.randn(horizon)},
+        }
+        for i in range(2)
+    ]
+    _, q_mixed = model.forecast(mixed_dicts, prediction_length=horizon, allow_auto_complete=True, squeeze_output=False)
+    assert torch.isfinite(q_mixed).all()
+
+
+@pytest.mark.parametrize("covar_mode", ["none", "past_only", "known_future", "mixed"])
+@pytest.mark.parametrize("denormalize", [True, False])
+def test_long_rollout_handles_all_covariate_modes(model, covar_mode, denormalize):
+    torch.manual_seed(19)
+    orig_max_tgt = model.max_target_length
+    model.max_target_length = 4
+    model._grid_len_forecasting = model.max_context_length + model.max_target_length
+    try:
+        t_ctx, horizon = 12, 10  # 3 rollout chunks: 4 + 4 + 2
+        y = torch.randn(2, t_ctx)
+        y[1, [2, 6]] = torch.nan
+
+        if covar_mode == "none":
+            covars = None
+        elif covar_mode == "past_only":
+            covars = torch.randn(2, t_ctx, 2)
+            covars[0, [1, 5], 0] = torch.nan
+        elif covar_mode == "known_future":
+            covars = torch.randn(2, t_ctx + horizon, 2)
+            covars[0, [1, 14], 0] = torch.nan
+        else:
+            covars = torch.randn(2, t_ctx + horizon, 2)
+            covars[:, t_ctx:, 0] = torch.nan  # channel 0 past-only, channel 1 known-future
+
+        mean, quantiles = model.forecast(
+            y,
+            covars=covars,
+            prediction_length=horizon,
+            denormalize=denormalize,
+            allow_auto_complete=True,
+            squeeze_output=False,
+        )
+        assert mean.shape == (2, 1, horizon, 1)
+        assert quantiles.shape == (2, 1, horizon, 9)
+        assert torch.isfinite(mean).all() and torch.isfinite(quantiles).all()
+    finally:
+        model.max_target_length = orig_max_tgt
+        model._grid_len_forecasting = model.max_context_length + model.max_target_length

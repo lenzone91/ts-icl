@@ -106,7 +106,7 @@ def _extract_dict_covariates(
         return None, selected_keys or []
 
     keys = list(selected_keys) if selected_keys else first_keys
-    if not all(all(k in d[key] for k in keys) for d in list_inputs):
+    if not all(all(k in d[key] for k in keys) and len(d[key]) == len(keys) for d in list_inputs):
         raise ValueError("Expected all samples in `covars` dicts to have identical covariate keys.")
 
     samples = []
@@ -135,12 +135,18 @@ def _parse_dict_covariates(
 ) -> torch.Tensor | list[torch.Tensor] | None:
     """Parse and concatenate `'past_covariates'` and optional `'future_covariates'` from dict inputs.
 
-    Validates key consistency across samples, checks past/future lengths independently before
-    concatenation when expected lengths are provided, and handles mixed Tensor/list shapes
-    (e.g. irregular history lengths paired with a uniform forecast horizon).
+    Preserves all historical covariate channels in the key order of `past_covariates`.
+    When `future_covariates` provides only a subset of those channels (mixed past-only +
+    known-future), missing future channels are padded with `NaN`s over the horizon.
+    Validates past/future lengths independently before concatenation and handles mixed
+    Tensor/list shapes (e.g. irregular history lengths paired with a uniform horizon).
     """
     if "past_covariates" not in covars[0]:
         warn("no past covariates provided, skip all covariates for forecast")
+        return None
+
+    past_covars, past_keys = _extract_dict_covariates(covars, key="past_covariates")
+    if past_covars is None:
         return None
 
     has_future = any("future_covariates" in d for d in covars)
@@ -151,13 +157,34 @@ def _parse_dict_covariates(
         )
 
     future_covars = None
-    future_keys: list[str] | None = None
     if has_future:
-        future_covars, future_keys = _extract_dict_covariates(covars, key="future_covariates")
-
-    past_covars, _ = _extract_dict_covariates(covars, key="past_covariates", selected_keys=future_keys)
-    if past_covars is None:
-        return None
+        if not all(isinstance(d["future_covariates"], dict) for d in covars):
+            raise ValueError("Expected 'future_covariates' values to be dicts for all samples.")
+        if any(len(d["future_covariates"]) > 0 for d in covars):
+            if not all(len(d["future_covariates"]) > 0 for d in covars):
+                raise ValueError("Expected all samples in `covars` dicts to have identical covariate keys.")
+            past_key_set = set(past_keys)
+            aligned_covars = []
+            for sample in covars:
+                future = sample["future_covariates"]
+                if not set(future).issubset(past_key_set):
+                    raise ValueError(
+                        "Future covariate names must be a subset of historical covariate names."
+                    )
+                first_future = _to_float_tensor(next(iter(future.values())), name="future_covariates")
+                if first_future.numel() == 0 or not (
+                    first_future.ndim == 1 or (first_future.ndim == 2 and 1 in first_future.shape)
+                ):
+                    raise ValueError("Expected covariates in a dict to be non-empty 1D Tensors.")
+                horizon = first_future.numel()
+                aligned_future = {
+                    name: future[name] if name in future else torch.full((horizon,), torch.nan)
+                    for name in past_keys
+                }
+                aligned_covars.append({**sample, "future_covariates": aligned_future})
+            future_covars, _ = _extract_dict_covariates(
+                aligned_covars, key="future_covariates", selected_keys=past_keys
+            )
 
     if expected_past_lengths is not None:
         past_lens = (
@@ -192,18 +219,8 @@ def _parse_dict_covariates(
         return past_covars
 
     if isinstance(past_covars, torch.Tensor) and isinstance(future_covars, torch.Tensor):
-        if past_covars.shape[1] != future_covars.shape[1]:
-            raise ValueError(
-                f"Past and future covariates do not match, shapes {past_covars.shape} vs {future_covars.shape}. "
-                "Current version assumes the same set of covariates are observed in past-only and future."
-            )
         return torch.cat([past_covars, future_covars], dim=-2)  # (B, C, T_past + T_fut, 1)
 
-    if any(x_c.shape[0] != x_t.shape[0] for x_c, x_t in zip(past_covars, future_covars)):
-        raise ValueError(
-            "Past and future covariates have different numbers of channels. "
-            "Current version assumes the same set of covariates are observed in past-only and future."
-        )
     return [torch.cat([x_c, x_t], dim=-2) for x_c, x_t in zip(past_covars, future_covars)]
 
 
