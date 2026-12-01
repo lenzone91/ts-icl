@@ -154,22 +154,41 @@ class PerceiverEncoder(nn.Module):
         self._process_latents_fn = self._process_latents
 
     def _process_latents(self, x: torch.Tensor, b: int, c: int) -> torch.Tensor:
-        """Process latent tokens: bottleneck, pre-mix SA, channel cross-attention, post-mix SA."""
+        """Process latent tokens: bottleneck, pre-mix SA, channel cross-attention, post-mix SA.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Encoded latent tokens for target + covariates of shape `(B * C, M, hidden_dim)`.
+        b : int
+            Batch size.
+        c : int
+            Total channel count (`1 + num_covariates`).
+
+        Returns
+        -------
+        torch.Tensor
+            Target latent tokens enriched with covariate information, shape `(B, M, hidden_dim)`.
+        """
+        # Bottleneck compression (hidden_dim -> latent_dim -> hidden_dim):
         x = self.lift_z(self.mean_fc(x))
 
+        # 3a. Pre-mix self-attention: refine the M latents of each channel independently.
         for block in self.layers_before_mixing:
             attn, ff = cast(nn.ModuleList, block)
             x = attn(x) + x
             x = ff(x) + x
 
+        # 4. Channel mixing: for each latent slot m, target queries all channels [target, cov_1, ..., cov_{C-1}].
         x = x.view(b, c, self.num_latents, -1).transpose(1, 2).reshape(b * self.num_latents, c, -1)
-        x_target = x[:, :1, :]
+        x_target = x[:, :1, :]  # (B * M, 1, D)
         for block in self.cross_attend_channels:
             attn, ff = cast(nn.ModuleList, block)
             x_target = attn(x_target, k=x, v=x) + x_target
             x_target = ff(x_target) + x_target
-        x = x_target.view(b, self.num_latents, -1)
+        x = x_target.view(b, self.num_latents, -1)  # (B, M, D)
 
+        # 3b. Post-mix self-attention: refine the fused target latents across the M slots.
         for block in self.layers_after_mixing:
             attn, ff = cast(nn.ModuleList, block)
             x = attn(x) + x
@@ -216,6 +235,89 @@ class PerceiverEncoder(nn.Module):
 
         assert series.shape[1] == series_covar.shape[2] == coords.shape[1] == coords_covar.shape[2]
         return series, coords, series_covar, coords_covar, mask
+
+    def _prepare_channels(
+        self,
+        series: torch.Tensor,
+        coords: torch.Tensor,
+        series_covar: torch.Tensor | None,
+        coords_covar: torch.Tensor | None,
+        mask: torch.Tensor | None,
+        covariate_observed: torch.Tensor | None,
+        covariates_complete: bool | None,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        int,
+        bool,
+    ]:
+        """Stack target and optional covariates into `(B * C, T, 1)` and detect shared-grid fast-path eligibility.
+
+        Returns `(series_all, coords_all, unique_coords, mask, mask_shared, c, can_share_geo)`.
+        """
+        if series_covar is None:
+            if covariate_observed is not None or covariates_complete is not None:
+                raise ValueError("Covariate availability requires series_covar")
+            b, t = series.shape[0], series.shape[1]
+            shared_coords = (b > 1) and (coords.stride(0) == 0)
+            unique_coords = coords[:1] if shared_coords else None
+            if mask is not None:
+                mask = mask.bool().reshape(b, t)
+            can_share_geo = shared_coords and (mask is None)
+            return series, coords, unique_coords, mask, None, 1, can_share_geo
+
+        assert coords_covar is not None
+        b, c_cov = series.shape[0], series_covar.shape[1]
+        c = 1 + c_cov
+        shared_coords = (
+            ((b == 1) or (coords.stride(0) == 0))
+            and ((b == 1) or (coords_covar.stride(0) == 0))
+            and ((coords_covar.ndim == 3) or (c_cov == 1) or (coords_covar.stride(1) == 0))
+        )
+        if coords_covar.ndim == 3:
+            coords_covar = coords_covar.unsqueeze(1).expand(-1, c_cov, -1, -1)
+
+        if covariate_observed is not None:
+            if (
+                covariate_observed.shape != series_covar.shape[:-1]
+                or covariate_observed.dtype != torch.bool
+                or covariate_observed.device != series_covar.device
+            ):
+                raise ValueError("covariate_observed must be a boolean (B, C, T) tensor on the covariate device")
+            if covariates_complete:
+                raise ValueError("Pass either covariate_observed or covariates_complete=True")
+            series_covar = series_covar.masked_fill(~covariate_observed.unsqueeze(-1), 0.0)
+            covariates_complete = False
+        elif covariates_complete is not True:
+            covariate_observed = ~series_covar[..., 0].isnan()
+            if covariates_complete is None:
+                covariates_complete = bool(covariate_observed.all())
+
+        all_covar_observed = covariates_complete is True
+        can_share_geo = shared_coords and (mask is None) and all_covar_observed
+
+        series, coords, series_covar, coords_covar, mask_3d = self._pad(
+            series=series,
+            coords=coords,
+            series_covar=series_covar,
+            coords_covar=coords_covar,
+            mask=mask,
+            covariate_observed=covariate_observed,
+            covariates_complete=all_covar_observed,
+        )
+        unique_coords = torch.cat([coords[:1], coords_covar[:1, 0]], dim=0) if shared_coords else None
+        series_all = rearrange(torch.cat([series.unsqueeze(1), series_covar], dim=1), "b c t 1 -> (b c) t 1")
+        coords_all = rearrange(torch.cat([coords.unsqueeze(1), coords_covar], dim=1), "b c t 1 -> (b c) t 1")
+        mask_flat = rearrange(mask_3d, "b c t -> (b c) t") if mask_3d is not None else None
+        mask_shared = (
+            torch.stack([mask_3d[0, 0], mask_3d[0, 1]], dim=0)
+            if (can_share_geo and mask_3d is not None)
+            else None
+        )
+        return series_all, coords_all, unique_coords, mask_flat, mask_shared, c, can_share_geo
 
     def forward(
         self,
@@ -266,93 +368,42 @@ class PerceiverEncoder(nn.Module):
         """
         # Temporal attention gradients are sensitive to BF16 rounding of the encoded grid.
         use_bf16 = series.device.type == "cuda" and self._bf16_supported and not self.training
-        uniform_covar_mask = False
+        b = series.shape[0]
 
-        if series_covar is None:
-            if covariate_observed is not None or covariates_complete is not None:
-                raise ValueError("Covariate availability requires series_covar")
-            b, t = series.shape[0], series.shape[1]
-            c = 1
-            shared_coords = (b > 1) and (coords.stride(0) == 0)
-            series_all, coords_all = series, coords
-            if mask is not None:
-                mask = mask.bool().reshape(b, t)
-            mask_3d = None
-        else:
-            assert coords_covar is not None
-            b, c_cov = series.shape[0], series_covar.shape[1]
-            c = 1 + c_cov
-            shared_coords = (
-                ((b == 1) or (coords.stride(0) == 0))
-                and ((b == 1) or (coords_covar.stride(0) == 0))
-                and ((coords_covar.ndim == 3) or (c_cov == 1) or (coords_covar.stride(1) == 0))
-            )
-            if coords_covar.ndim == 3:
-                coords_covar = coords_covar.unsqueeze(1).expand(-1, c_cov, -1, -1)
-
-            if covariate_observed is not None:
-                if (
-                    covariate_observed.shape != series_covar.shape[:-1]
-                    or covariate_observed.dtype != torch.bool
-                    or covariate_observed.device != series_covar.device
-                ):
-                    raise ValueError("covariate_observed must be a boolean (B, C, T) tensor on the covariate device")
-                if covariates_complete:
-                    raise ValueError("Pass either covariate_observed or covariates_complete=True")
-                series_covar = series_covar.masked_fill(~covariate_observed.unsqueeze(-1), 0.0)
-                covariates_complete = False
-            elif covariates_complete is not True:
-                covariate_observed = ~series_covar[..., 0].isnan()
-                if covariates_complete is None:
-                    covariates_complete = bool(covariate_observed.all())
-
-            all_covar_observed = covariates_complete is True
-            uniform_covar_mask = mask is None and all_covar_observed
-
-            series, coords, series_covar, coords_covar, mask = self._pad(
-                series=series,
-                coords=coords,
-                series_covar=series_covar,
-                coords_covar=coords_covar,
-                mask=mask,
-                covariate_observed=covariate_observed,
-                covariates_complete=all_covar_observed,
-            )
-            t = series.shape[1]
-            series_all = rearrange(torch.cat([series.unsqueeze(1), series_covar], dim=1), "b c t 1 -> (b c) t 1")
-            coords_all = rearrange(torch.cat([coords.unsqueeze(1), coords_covar], dim=1), "b c t 1 -> (b c) t 1")
-            mask_3d = mask
-            mask = rearrange(mask_3d, "b c t -> (b c) t") if mask_3d is not None else None
+        # Stack [target, covariates] into (B * C, T, 1) and check if all batch items share the same grid:
+        series_all, coords_all, unique_coords, mask, mask_shared, c, can_share_geo = self._prepare_channels(
+            series, coords, series_covar, coords_covar, mask, covariate_observed, covariates_complete
+        )
+        t = series_all.shape[1]
 
         cross_attn_geo = cast(PreNormCross[CrossAttention], self.cross_attend_geo[0])
         cross_ff_geo = self.cross_attend_geo[1]
         cross_attn = cast(PreNormCross[CrossAttention], self.cross_attend_blocks[0])
         cross_ff = self.cross_attend_blocks[1]
 
+        # Fast-path flags: share geometry on identical grids and use rank-2 value contraction when deterministic.
         geo_stochastic = self.training and cross_attn_geo.fn.dropout > 0.0
         val_stochastic = self.training and cross_attn.fn.dropout > 0.0
         can_rank2_val = not val_stochastic and (cross_attn.fn.to_q.out_features // cross_attn.fn.heads) >= 2
-        use_shared_univar = (series_covar is None) and shared_coords and (mask is None) and not geo_stochastic
-        use_shared_covar = (series_covar is not None) and shared_coords and uniform_covar_mask and not geo_stochastic
-        use_rank2_val = (use_shared_univar or use_shared_covar) and can_rank2_val
+        use_shared = can_share_geo and not geo_stochastic
+        use_rank2_shared = use_shared and can_rank2_val
 
-        # Encode timestamps in FP32 for exact Fourier precision (deduplicated on shared grids):
+        # Encode timestamps in FP32 for exact Fourier precision (1-2 unique grids on shared path, else B*C):
         k_unique: torch.Tensor | None = None
         k: torch.Tensor | None = None
-        if series_covar is None and shared_coords:
-            k_unique = self.pos_encoding(coords[:1])
-            if not use_rank2_val:
-                k = k_unique.expand(b, -1, -1)
-        elif series_covar is not None and shared_coords:
-            k_unique = self.pos_encoding(torch.cat([coords[:1], coords_covar[:1, 0]], dim=0))  # (2, t, D_k)
-            if not use_rank2_val:
-                k_tgt = k_unique[:1].unsqueeze(1).expand(b, 1, -1, -1)
-                k_cov = k_unique[1:].unsqueeze(1).expand(b, c - 1, -1, -1)
-                k = torch.cat([k_tgt, k_cov], dim=1).reshape(b * c, t, -1)
+        if unique_coords is not None:
+            k_unique = self.pos_encoding(unique_coords)  # (1, T, D_k) univar or (2, T, D_k) [target, covar]
+            if not use_rank2_shared:
+                if k_unique.shape[0] == 1:
+                    k = k_unique.expand(b, -1, -1)
+                else:
+                    k_tgt = k_unique[:1].unsqueeze(1).expand(b, 1, -1, -1)
+                    k_cov = k_unique[1:].unsqueeze(1).expand(b, c - 1, -1, -1)
+                    k = torch.cat([k_tgt, k_cov], dim=1).reshape(b * c, t, -1)
         else:
-            k = self.pos_encoding(coords_all)
+            k = self.pos_encoding(coords_all)  # (B * C, T, D_k)
 
-        # Compute multi-scale decoder queries in FP32 (deduplicated when stride(0) == 0):
+        # Compute multi-scale decoder queries in FP32 (deduplicated when stride(0) == 0 -> shape (B, T_out, S, D_q)):
         queries: torch.Tensor | None = None
         if not return_latent_only:
             tgt_coords = coords if target_coords is None else target_coords
@@ -362,33 +413,27 @@ class PerceiverEncoder(nn.Module):
                 queries = self.pos_query(tgt_coords)
 
         with torch.autocast(device_type=series.device.type, dtype=torch.bfloat16, enabled=use_bf16):
-            # 1/5 Geometry encoder + 2/5 Value encoder:
-            if use_shared_univar:
+            # 1/5 Geometry encoder (latents attend to timestamp grid) + 2/5 Value encoder (latents read values):
+            if use_shared:
                 assert k_unique is not None
-                x1 = self.latents.unsqueeze(0)
-                x1 = cross_attn_geo(x1, k=k_unique, v=k_unique, mask=None) + x1
-                x1 = cross_ff_geo(x1) + x1
-                if use_rank2_val:
-                    x = val_xattn_rank2_shared(self.lift_values, cross_attn, x1, k_unique, series_all, None, b, 1)
+                u = k_unique.shape[0]
+                x_u = self.latents.unsqueeze(0).expand(u, -1, -1)  # (u, M, D)
+                x_u = cross_attn_geo(x_u, k=k_unique, v=k_unique, mask=mask_shared) + x_u
+                x_u = cross_ff_geo(x_u) + x_u
+                if use_rank2_shared:
+                    x = val_xattn_rank2_shared(self.lift_values, cross_attn, x_u, k_unique, series_all, mask_shared, b, c)
                 else:
-                    x = x1.expand(b, -1, -1)
-                    x = cross_attn(x, k=k, v=self.lift_values(series_all), mask=None) + x
-            elif use_shared_covar:
-                assert k_unique is not None
-                x2 = self.latents.unsqueeze(0).expand(2, -1, -1)
-                mask2 = torch.stack([mask_3d[0, 0], mask_3d[0, 1]], dim=0) if mask_3d is not None else None
-                x2 = cross_attn_geo(x2, k=k_unique, v=k_unique, mask=mask2) + x2
-                x2 = cross_ff_geo(x2) + x2
-                if use_rank2_val:
-                    x = val_xattn_rank2_shared(self.lift_values, cross_attn, x2, k_unique, series_all, mask2, b, c)
-                else:
-                    x_tgt = x2[:1].unsqueeze(1).expand(b, 1, -1, -1)
-                    x_cov = x2[1:].unsqueeze(1).expand(b, c - 1, -1, -1)
-                    x = torch.cat([x_tgt, x_cov], dim=1).reshape(b * c, self.num_latents, -1)
+                    if u == 1:
+                        x = x_u.expand(b, -1, -1)
+                    else:
+                        x_tgt = x_u[:1].unsqueeze(1).expand(b, 1, -1, -1)
+                        x_cov = x_u[1:].unsqueeze(1).expand(b, c - 1, -1, -1)
+                        x = torch.cat([x_tgt, x_cov], dim=1).reshape(b * c, self.num_latents, -1)
                     x = cross_attn(x, k=k, v=self.lift_values(series_all), mask=mask) + x
             else:
+                # General path for irregular per-sample grids or per-sample NaN/observation masks:
                 assert k is not None
-                x = repeat(self.latents, "n d -> b n d", b=b * c)
+                x = repeat(self.latents, "n d -> b n d", b=b * c)  # (B * C, M, D)
                 x = cross_attn_geo(x, k=k, v=k, mask=mask) + x
                 x = cross_ff_geo(x) + x
                 if can_rank2_val:
@@ -396,14 +441,14 @@ class PerceiverEncoder(nn.Module):
                 else:
                     x = cross_attn(x, k=k, v=self.lift_values(series_all), mask=mask) + x
 
-            x = cross_ff(x) + x
+            x = cross_ff(x) + x  # (B * C, M, D)
 
-            # 3/5 Process latents + 4/5 Channel mixing:
+            # 3/5 Latent self-attention + 4/5 Channel mixing -> fused target latents (B, M, D):
             x = self._process_latents_fn(x, b, c)
             if return_latent_only:
                 return x.to(series.dtype)
 
-            # 5/5 Multi-scale decoder cross-attention:
+            # 5/5 Multi-scale decoder: query target timestamps against target latents -> (B, T_out, S, mlp_feature_dim):
             assert queries is not None
             latents = self.decoder_cross_attn(queries, context=x)
 
