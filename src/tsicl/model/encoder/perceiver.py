@@ -87,8 +87,9 @@ class PerceiverEncoder(nn.Module):
         )
         key_dim = self.pos_encoding.out_dim
 
-        # initialize latent tokens:
-        self.latents = nn.Parameter(torch.randn(num_latents, hidden_dim))
+        # initialize latent tokens (truncated normal with small std so initial noise doesn't dominate residual):
+        self.latents = nn.Parameter(torch.empty(num_latents, hidden_dim))
+        nn.init.trunc_normal_(self.latents, std=0.02)
 
         # a. project scalar values to hidden_dim:
         self.lift_values = nn.Linear(1, hidden_dim)
