@@ -430,12 +430,17 @@ def test_impute_and_forecast_supports_mixed_dicts_long_rollout_and_enforces_cont
             obs = ~y[i].isnan()
             torch.testing.assert_close(pt[i, 0, :t_ctx, 0][obs], y[i][obs])
 
-        # Option A: T > max_context_length must raise NotImplementedError (both tensor and ragged list)
+        # Long context (T > max_context_length) now works via sliding-window imputation rollout
         model.max_context_length = 8
-        with pytest.raises(NotImplementedError):
-            model.impute_and_forecast(torch.randn(1, 10), prediction_length=2)
-        with pytest.raises(NotImplementedError):
-            model.impute_and_forecast([torch.randn(6), torch.randn(10)], prediction_length=2)
+        pt_long, q_long = model.impute_and_forecast(
+            torch.randn(1, 10), prediction_length=2, squeeze_output=False
+        )
+        assert pt_long.shape == (1, 1, 12, 1) and q_long.shape == (1, 1, 12, 9)
+        pt_rag, q_rag = model.impute_and_forecast(
+            [torch.randn(6), torch.randn(10)], prediction_length=2, squeeze_output=False
+        )
+        assert isinstance(pt_rag, list) and [x.shape for x in pt_rag] == [(1, 8, 1), (1, 12, 1)]
+        assert isinstance(q_rag, list) and [x.shape for x in q_rag] == [(1, 8, 9), (1, 12, 9)]
 
         with pytest.raises(ValueError):
             model.impute_and_forecast(torch.randn(1, 6), prediction_length=0)
@@ -603,6 +608,78 @@ def test_long_rollout_feeds_back_median_not_mean(model, monkeypatch):
         torch.testing.assert_close(seen_contexts[1][:, 6:], torch.full((2, 4, 1), 2.0))
     finally:
         model.max_target_length = orig_max_tgt
+
+
+@pytest.mark.parametrize("denormalize", [True, False])
+@pytest.mark.parametrize("replace_by_gt", [True, False])
+def test_impute_sliding_window_rollout_handles_long_series_and_covars(model, denormalize, replace_by_gt):
+    torch.manual_seed(43)
+    orig_max_ctx = model.max_context_length
+    model.max_context_length = 8
+    try:
+        for seq_len in (10, 14, 15, 22):
+            y = torch.randn(2, seq_len)
+            y[0, [1, 5, seq_len - 2]] = torch.nan
+            y[1, [3, seq_len // 2]] = torch.nan
+            cov = torch.randn(2, seq_len, 2)
+            cov[0, 2, 0] = torch.nan
+
+            pt, q = model.impute(
+                y,
+                covars=cov,
+                denormalize=denormalize,
+                replace_by_gt=replace_by_gt,
+                squeeze_output=False,
+            )
+            assert pt.shape == (2, 1, seq_len, 1)
+            assert q.shape == (2, 1, seq_len, 9)
+            assert torch.isfinite(pt).all() and torch.isfinite(q).all()
+            assert (q[..., 1:] >= q[..., :-1]).all()
+
+            if replace_by_gt:
+                obs = ~y.isnan()
+                truth = y.unsqueeze(-1)
+                if not denormalize:
+                    assert isinstance(model.scaler, CustomStandardScaler)
+                    truth = model.scaler.transform(truth)
+                torch.testing.assert_close(q[:, 0][obs], truth.expand_as(q[:, 0])[obs])
+    finally:
+        model.max_context_length = orig_max_ctx
+
+
+def test_impute_sliding_window_keeps_center_and_rejects_large_nan_blocks(model, monkeypatch):
+    orig_max_ctx = model.max_context_length
+    model.max_context_length = 8  # overlap=2, stride=6
+    try:
+        # 1. Large contiguous NaN block covering an entire overlap [6:8] must raise ValueError
+        y_overlap_nan = torch.randn(2, 14)
+        y_overlap_nan[1, 6:8] = torch.nan
+        with pytest.raises(ValueError, match="overlap"):
+            model.impute(y_overlap_nan, squeeze_output=False)
+
+        # 2. Large contiguous NaN block covering an entire window [0:8] must raise ValueError
+        y_win_nan = torch.randn(1, 14)
+        y_win_nan[0, 0:8] = torch.nan
+        with pytest.raises(ValueError, match="no observed values"):
+            model.impute(y_win_nan, squeeze_output=False)
+
+        # 3. Verify exact keep-center stitching: W=8, stride=6, T=15 -> starts=[0, 6, 7], kept=[0:7], [7:10], [10:15]
+        n_q = model.imputer.tf_icl.nb_quantiles
+        window_idx = 0
+
+        def fake_run_forward(series_c, covariates, setting, **kwargs):
+            nonlocal window_idx
+            val = float(window_idx)
+            window_idx += 1
+            return torch.full((series_c.shape[0], series_c.shape[1], n_q), val, dtype=series_c.dtype)
+
+        monkeypatch.setattr(model, "_run_forward", fake_run_forward)
+        pt, _ = model.impute(torch.ones(1, 15), denormalize=True, replace_by_gt=False, squeeze_output=False)
+        expected = torch.tensor([0.0] * 7 + [1.0] * 3 + [2.0] * 5).view(1, 1, 15, 1)
+        torch.testing.assert_close(pt, expected)
+    finally:
+        model.max_context_length = orig_max_ctx
+
 
 
 
