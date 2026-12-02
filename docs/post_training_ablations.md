@@ -14,7 +14,9 @@ Notes techniques issues de la revue complète de la codebase (`sandbox/model-ref
 - ~~**Médiane plutôt que moyenne dans le rollout long (`_rollout_f`)**~~ : **fait** dans `TSICL._rollout_f` (réinjection de `q_0.5` via `_median_quantile_index` au lieu de `.mean(dim=-1)`).
 - ~~**Rollout d'imputation par fenêtres glissantes (`_rollout_i`)**~~ : **fait** avec chevauchement 25 % (*keep-center*) pour `impute()` et `impute_and_forecast()`.
   - *TODO* : gérer les gros blocs contigus de `NaN` qui couvrent tout un overlap / une fenêtre (actuellement une `ValueError` explicite est levée) ou qui traversent la frontière centrale (ex. placement adaptatif des frontières / cross-fade / multi-échelle).
-- **Ensembling *test-time* (TTA) optionnel** : moyenner les quantiles sur plusieurs `context_length` (ex. `512 / 2048 / 4096`) ou par symétrie de signe (`-y` → `-quantiles[::-1]`) quand le budget latence le permet.
+- **Ensembling *test-time* (TTA) optionnel** :
+  - ~~Multi-`context_length`~~ : **fait** via `context_length=[512, 2048, 4096]` dans `TSICL.forecast` (déduplication par série, moyenne en espace dénormalisé, gestion des fenêtres courtes tout-`NaN`).
+  - Symétrie de signe (`-y` → `-quantiles[::-1]`) : à ablater sur FEV-Bench (attention aux séries strictement positives asymétriques).
 - **Micro-nettoyages** :
   - ~~`save_scaler=(ii == 0 and not denormalize)` dans `_rollout_f`~~ : **fait**.
 

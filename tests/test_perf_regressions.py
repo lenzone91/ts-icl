@@ -681,5 +681,72 @@ def test_impute_sliding_window_keeps_center_and_rejects_large_nan_blocks(model, 
         model.max_context_length = orig_max_ctx
 
 
+@pytest.mark.parametrize("denormalize", [True, False])
+def test_forecast_multi_context_length_ensemble_averages_denormalized_quantiles(model, denormalize):
+    torch.manual_seed(47)
+    y = torch.randn(2, 20)
+    cov = torch.randn(2, 24, 2)
+
+    _, q_8 = model.forecast(y, covars=cov, prediction_length=4, context_length=8, denormalize=True, squeeze_output=False)
+    _, q_16 = model.forecast(y, covars=cov, prediction_length=4, context_length=16, denormalize=True, squeeze_output=False)
+    _, q_20 = model.forecast(y, covars=cov, prediction_length=4, context_length=20, denormalize=True, squeeze_output=False)
+    expected = (q_8 + q_16 + q_20) / 3.0
+
+    # Unsorted / duplicated / capped lengths should deduplicate cleanly to [8, 16, 20]
+    pt_ens, q_ens = model.forecast(
+        y,
+        covars=cov,
+        prediction_length=4,
+        context_length=[20, 8, 16, 8, 9999],
+        denormalize=denormalize,
+        squeeze_output=False,
+    )
+    assert (q_ens[..., 1:] >= q_ens[..., :-1]).all()
+    if not denormalize:
+        assert isinstance(model.scaler, CustomStandardScaler)
+        expected = model.scaler.transform(expected[:, 0]).unsqueeze(1)
+    torch.testing.assert_close(q_ens, expected, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(pt_ens, expected.mean(dim=-1, keepdim=True), atol=1e-5, rtol=1e-5)
+
+
+def test_forecast_multi_context_skips_short_all_nan_windows_and_deduplicates(model, monkeypatch):
+    torch.manual_seed(53)
+    # Sample 0 is valid for both [6, 14]; sample 1 is all-NaN on the last 8 steps (only valid for 14).
+    y = torch.randn(2, 14)
+    y[1, -8:] = torch.nan
+
+    _, q_batched = model.forecast(y, prediction_length=4, context_length=[6, 14], squeeze_output=False)
+    _, q_s0_6 = model.forecast(y[:1], prediction_length=4, context_length=6, squeeze_output=False)
+    _, q_s0_14 = model.forecast(y[:1], prediction_length=4, context_length=14, squeeze_output=False)
+    _, q_s1_14 = model.forecast(y[1:], prediction_length=4, context_length=14, squeeze_output=False)
+
+    torch.testing.assert_close(q_batched[0], 0.5 * (q_s0_6[0] + q_s0_14[0]), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(q_batched[1], q_s1_14[0], atol=1e-5, rtol=1e-5)
+
+    # All-NaN even on the longest requested window (observations only before -14) must raise ValueError
+    y_all_nan = torch.randn(1, 20)
+    y_all_nan[0, -14:] = torch.nan
+    with pytest.raises(ValueError, match="no observed values"):
+        model.forecast(y_all_nan, prediction_length=4, context_length=[6, 14])
+
+    # Validation errors on malformed context_length
+    for bad in ([], [8, 0], [8, -2], [True], "8"):
+        with pytest.raises(ValueError):
+            model.forecast(torch.randn(1, 10), prediction_length=2, context_length=bad)
+
+    # Deduplication: when T <= min(context_lengths), _rollout_f is invoked only once
+    calls: list[int | None] = []
+    orig_rollout_f = model._rollout_f
+
+    def spy_rollout_f(series_c, covariates, prediction_length, denormalize, context_length=None):
+        calls.append(context_length)
+        return orig_rollout_f(series_c, covariates, prediction_length, denormalize, context_length)
+
+    monkeypatch.setattr(model, "_rollout_f", spy_rollout_f)
+    model.forecast(torch.randn(1, 6), prediction_length=2, context_length=[8, 16, 32], squeeze_output=False)
+    assert calls == [6]
+
+
+
 
 

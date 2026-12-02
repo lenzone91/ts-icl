@@ -124,6 +124,25 @@ class TSICL:
             return self.max_context_length
         return min(self.max_context_length, context_length)
 
+    def _resolve_context_lengths(self, context_length: int | Sequence[int] | None) -> list[int]:
+        """Normalize `context_length` into a sorted, deduplicated list of capped positive ints."""
+        if context_length is None:
+            return [self.max_context_length]
+        if isinstance(context_length, (str, bytes)):
+            raise ValueError(
+                f"Arg `context_length` must be a positive int or sequence of positive ints, received {context_length!r}."
+            )
+        if isinstance(context_length, Sequence):
+            if not context_length:
+                raise ValueError("`context_length` sequence must not be empty.")
+            capped = []
+            for c in context_length:
+                self._validate_positive_int(c, 'context_length')
+                capped.append(min(self.max_context_length, c))
+            return sorted(set(capped))
+        self._validate_positive_int(context_length, 'context_length')
+        return [min(self.max_context_length, context_length)]
+
     def _get_quantile_indices(self, quantile_levels: Sequence[float]) -> List[int]:
         """Map requested quantile levels in (0, 1) to output-head indices."""
         requested = [round(100 * float(q), 6) for q in quantile_levels]
@@ -256,7 +275,7 @@ class TSICL:
         prediction_length: int = 0,
         batch_size: int = 64,
         quantile_levels: Sequence[float] = DEFAULT_QUANTILE_LEVELS,
-        context_length: int | None = None,
+        context_length: int | Sequence[int] | None = None,
         denormalize: bool = True,
         point_estimator: Literal['mean', 'median'] = 'mean',
         squeeze_output: bool = True,
@@ -279,8 +298,10 @@ class TSICL:
             Maximum batch size for inference.
         quantile_levels : Sequence[float]
             Quantile levels to compute, a subset of `[0.01, 0.02, ..., 0.99]`.
-        context_length : int, optional
+        context_length : int or Sequence[int], optional
             Maximum lookback window length at inference (capped at `max_context_length`).
+            Passing a sequence (e.g. `[512, 2048, 4096]`) enables test-time multi-context
+            ensembling by averaging denormalized quantiles across distinct effective lengths.
         denormalize : bool
             Return values in data space (`True`) or z-normalized space (`False`).
         point_estimator : Literal['mean', 'median']
@@ -296,20 +317,25 @@ class TSICL:
             Quantile forecasts of shape `(B, V, H, Q)` (or list of `(V, H, Q)`).
         """
         self._validate_positive_int(prediction_length, 'prediction_length')
-        if context_length is not None:
-            self._validate_positive_int(context_length, 'context_length')
+        context_lengths = self._resolve_context_lengths(context_length)
+
+        if len(context_lengths) == 1:
+            ctx_len = context_lengths[0]
+            batch_fn = lambda s, c: self._rollout_f(s, c, prediction_length, denormalize, ctx_len)
+        else:
+            batch_fn = lambda s, c: self._rollout_f_ensemble(s, c, prediction_length, denormalize, context_lengths)
 
         return self._predict_main(
             inputs=inputs,
             covars=covars,
-            batch_fn=lambda s, c: self._rollout_f(s, c, prediction_length, denormalize, context_length),
+            batch_fn=batch_fn,
             prediction_length=prediction_length,
             batch_size=batch_size,
             quantile_levels=quantile_levels,
             denormalize=denormalize,
             point_estimator=point_estimator,
             squeeze_output=squeeze_output,
-            max_lookback=self._effective_context_length(context_length),
+            max_lookback=context_lengths[-1],
         )
 
     @torch.no_grad()
@@ -637,6 +663,58 @@ class TSICL:
 
         stacked = torch.cat(yhat, dim=1)
         return stacked if denormalize else self.scaler.transform(stacked)
+
+    def _rollout_f_ensemble(
+        self,
+        series_c: torch.Tensor,
+        covariates: torch.Tensor | None,
+        prediction_length: int,
+        denormalize: bool,
+        context_lengths: list[int],
+    ) -> torch.Tensor:
+        """Average denormalized forecast quantiles across distinct effective context lengths."""
+        ctx_len = series_c.shape[1]
+        eff_lengths = sorted({min(ctx_len, c) for c in context_lengths})
+        if len(eff_lengths) == 1:
+            return self._rollout_f(series_c, covariates, prediction_length, denormalize, eff_lengths[0])
+
+        max_c = eff_lengths[-1]
+        if series_c[:, -max_c:].isnan().all(dim=1).any():
+            raise ValueError(
+                f"Context window of length {max_c} contains at least one sample with no observed values (all NaNs)."
+            )
+
+        sum_q: torch.Tensor | None = None
+        counts = torch.zeros(series_c.shape[0], device=series_c.device, dtype=torch.float32)
+
+        for c in eff_lengths:
+            valid = ~series_c[:, -c:, 0].isnan().all(dim=1)
+            if not valid.any():
+                continue
+            if valid.all():
+                yhat_c = self._rollout_f(series_c, covariates, prediction_length, denormalize=True, context_length=c)
+                sum_q = yhat_c if sum_q is None else sum_q + yhat_c
+                counts += 1.0
+            else:
+                cov_valid = covariates[valid] if covariates is not None else None
+                yhat_c = self._rollout_f(
+                    series_c[valid], cov_valid, prediction_length, denormalize=True, context_length=c
+                )
+                if sum_q is None:
+                    sum_q = torch.zeros(
+                        (series_c.shape[0], *yhat_c.shape[1:]), device=yhat_c.device, dtype=yhat_c.dtype
+                    )
+                sum_q[valid] = sum_q[valid] + yhat_c
+                counts[valid] += 1.0
+
+        assert sum_q is not None
+        avg_q = sum_q / counts.to(sum_q.dtype).view(-1, 1, 1)
+        if not denormalize:
+            scaler = CustomStandardScaler(dim=1, epsilon=1e-5)
+            scaler.fit(series_c[:, -max_c:])
+            self.scaler = scaler
+            avg_q = scaler.transform(avg_q)
+        return avg_q
 
     def _rollout_i(
         self,
