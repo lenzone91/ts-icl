@@ -20,7 +20,7 @@ class PreNorm(nn.Module, Generic[T]):
         Args:
             dim (int): last dimension of the input (queries)
             fn (T): the module before which LayerNorm is applied,
-                typically `Attention`, `MultiScaleAttention` or `FeedForward`
+                typically `Attention`, `CrossAttention` or `FeedForward`
             context_dim (int): last dimension of the context inputs, if provided
         """
 

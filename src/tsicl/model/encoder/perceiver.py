@@ -9,7 +9,6 @@ from .blocks import (
     Attention,
     CrossAttention,
     FeedForward,
-    MultiScaleAttention,
     PreNorm,
     PreNormCross,
 )
@@ -135,7 +134,7 @@ class PerceiverEncoder(nn.Module):
         queries_dim = self.pos_query.out_dim_per_scale
         self.decoder_cross_attn = PreNorm(
             queries_dim,
-            MultiScaleAttention(
+            Attention(
                 query_dim=queries_dim,
                 context_dim=hidden_dim,
                 out_dim=mlp_feature_dim,
@@ -151,7 +150,6 @@ class PerceiverEncoder(nn.Module):
 
         self.out_dim = len(scales) * mlp_feature_dim
         self._bf16_supported = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
-        self._process_latents_fn = self._process_latents
 
     def _process_latents(self, x: torch.Tensor, b: int, c: int) -> torch.Tensor:
         """Process latent tokens: bottleneck, pre-mix SA, channel cross-attention, post-mix SA.
@@ -444,7 +442,7 @@ class PerceiverEncoder(nn.Module):
             x = cross_ff(x) + x  # (B * C, M, D)
 
             # 3/5 Latent self-attention + 4/5 Channel mixing -> fused target latents (B, M, D):
-            x = self._process_latents_fn(x, b, c)
+            x = self._process_latents(x, b, c)
             if return_latent_only:
                 return x.to(series.dtype)
 
