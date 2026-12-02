@@ -442,3 +442,109 @@ def test_impute_and_forecast_supports_mixed_dicts_long_rollout_and_enforces_cont
     finally:
         model.max_target_length = orig_max_tgt
         model.max_context_length = orig_max_ctx
+
+
+@pytest.mark.parametrize("covar_mode", ["none", "past_only", "known_future"])
+def test_icl_rank2_embed_matches_dense_cross_attention_fwd_and_bwd(model, covar_mode):
+    from tsicl.model.icl_learning.rank2_embed import (
+        prepare_rank2_weights,
+        rank2_embed_core,
+    )
+
+    torch.manual_seed(37)
+    icl = model.forecaster.tf_icl.train()
+    cross_attn, cross_ff = icl.cross_attn[0], icl.cross_attn[1]
+    bs, t_ctx, t_tgt, d_model = 2, 10, 4, icl.d_model
+
+    R = torch.randn(bs, t_ctx + t_tgt, d_model, requires_grad=True)
+    y_train = torch.randn(bs, t_ctx, 1)
+    y_cov = None
+    if covar_mode == "past_only":
+        y_cov = torch.randn(bs, 3, t_ctx, 1)
+        y_cov[0, 1, [2, 7], 0] = torch.nan
+        y_cov[1, :, 4, 0] = torch.nan  # all covariates missing at one context step
+    elif covar_mode == "known_future":
+        y_cov = torch.randn(bs, 3, t_ctx + t_tgt, 1)
+        y_cov[0, 0, [1, 11], 0] = torch.nan
+        y_cov[1, :, 12, 0] = torch.nan  # all covariates missing at one target step
+
+    # Dense reference using CrossAttention directly
+    q_tr = icl.target_token.unsqueeze(0).expand(bs * t_ctx, -1, -1)
+    q_te = icl.target_token.unsqueeze(0).expand(bs * t_tgt, -1, -1)
+    sep_tr = icl.sep_token.unsqueeze(0).expand(bs * t_ctx, -1, -1)
+    sep_te = icl.sep_token.unsqueeze(0).expand(bs * t_tgt, -1, -1)
+    y_tok = icl.y_encoder(y_train).reshape(bs * t_ctx, 1, d_model)
+
+    if y_cov is None:
+        kv_tr = torch.cat([y_tok, sep_tr], dim=1)
+        mask_tr = None
+        kv_te = sep_te
+        mask_te = None
+    else:
+        obs = ~torch.isnan(y_cov[..., 0])
+        z_tok = icl.cov_encoder(torch.nan_to_num(y_cov, nan=0.0))
+        z_tr = z_tok[:, :, :t_ctx, :].permute(0, 2, 1, 3).reshape(bs * t_ctx, -1, d_model)
+        kv_tr = torch.cat([y_tok, z_tr, sep_tr], dim=1)
+        mask_tr = torch.cat(
+            [
+                torch.ones(bs * t_ctx, 1, dtype=torch.bool),
+                obs[:, :, :t_ctx].permute(0, 2, 1).reshape(bs * t_ctx, -1),
+                torch.ones(bs * t_ctx, 2, dtype=torch.bool),
+            ],
+            dim=1,
+        )
+        if covar_mode == "known_future":
+            z_te = z_tok[:, :, t_ctx:, :].permute(0, 2, 1, 3).reshape(bs * t_tgt, -1, d_model)
+            kv_te = torch.cat([z_te, sep_te], dim=1)
+            mask_te = torch.cat(
+                [
+                    obs[:, :, t_ctx:].permute(0, 2, 1).reshape(bs * t_tgt, -1),
+                    torch.ones(bs * t_tgt, 2, dtype=torch.bool),
+                ],
+                dim=1,
+            )
+        else:
+            kv_te = sep_te
+            mask_te = None
+
+    x_tr_dense = cross_attn(q_tr, k=kv_tr, v=kv_tr, mask=mask_tr) + q_tr
+    x_tr_dense = (x_tr_dense + cross_ff(x_tr_dense)).view(bs, t_ctx, d_model)
+    x_te_dense = cross_attn(q_te, k=kv_te, v=kv_te, mask=mask_te) + q_te
+    x_te_dense = (x_te_dense + cross_ff(x_te_dense)).view(bs, t_tgt, d_model)
+    out_dense = R + torch.cat([x_tr_dense, x_te_dense], dim=1)
+
+    params = [
+        R,
+        icl.target_token,
+        icl.sep_token,
+        *icl.y_encoder.parameters(),
+        *cross_attn.parameters(),
+        *cross_ff.parameters(),
+    ]
+    if y_cov is not None:
+        params.extend(icl.cov_encoder.parameters())
+
+    grads_dense = torch.autograd.grad(out_dense.square().mean(), params)
+
+    # Rank-2 implementation
+    has_cov = y_cov is not None
+    has_fut_cov = covar_mode == "known_future"
+    weights = prepare_rank2_weights(
+        cross_attn, icl.target_token, icl.sep_token, icl.y_encoder, icl.cov_encoder,
+        has_cov, has_fut_cov, R.dtype,
+    )
+    z_tr_raw = z_te_raw = None
+    if y_cov is not None:
+        z_raw = y_cov[..., 0].float()
+        z_tr_raw = z_raw[:, :, :t_ctx].permute(0, 2, 1).reshape(bs * t_ctx, -1)
+        if has_fut_cov:
+            z_te_raw = z_raw[:, :, t_ctx:].permute(0, 2, 1).reshape(bs * t_tgt, -1)
+    out_rank2 = rank2_embed_core(
+        cross_ff, R, y_train.squeeze(-1).float(), z_tr_raw, z_te_raw, *weights, cross_attn.norm_k.eps
+    )
+    grads_rank2 = torch.autograd.grad(out_rank2.square().mean(), params)
+
+    torch.testing.assert_close(out_rank2, out_dense, atol=1e-5, rtol=1e-5)
+    for g_r2, g_ref in zip(grads_rank2, grads_dense):
+        torch.testing.assert_close(g_r2, g_ref, atol=1e-5, rtol=1e-4)
+
