@@ -548,3 +548,33 @@ def test_icl_rank2_embed_matches_dense_cross_attention_fwd_and_bwd(model, covar_
     for g_r2, g_ref in zip(grads_rank2, grads_dense):
         torch.testing.assert_close(g_r2, g_ref, atol=1e-5, rtol=1e-4)
 
+
+def test_eval_quantiles_are_strictly_non_crossing(model):
+    torch.manual_seed(41)
+    y = torch.randn(3, 16)
+    y[0, [2, 9]] = torch.nan
+    cov = torch.randn(3, 20, 2)
+
+    # Even on a randomly initialized model, eval outputs must always be monotonic across quantiles.
+    _, q_f = model.forecast(y, covars=cov, prediction_length=4, squeeze_output=False)
+    _, q_i = model.impute(y, covars=cov[:, :16], squeeze_output=False)
+    _, q_if = model.impute_and_forecast(y, covars=cov, prediction_length=4, squeeze_output=False)
+    for q in (q_f, q_i, q_if):
+        assert (q[..., 1:] >= q[..., :-1]).all()
+
+    # Full raw head output in eval() is monotonic, while train() preserves raw per-head outputs.
+    net = model.forecaster
+    coords = torch.linspace(0.0, 1.0, 20).view(1, -1, 1).expand(2, -1, -1)
+    series = torch.randn(2, 16, 1)
+    with torch.no_grad():
+        net.eval()
+        out_eval = net(series, coords[:, :16], coords, undo_asinh_transform=False)
+        assert (out_eval[..., 1:] >= out_eval[..., :-1]).all()
+
+        net.train()
+        out_train = net(series, coords[:, :16], coords, undo_asinh_transform=False)
+        torch.testing.assert_close(torch.sort(out_train, dim=-1).values, out_eval)
+        assert (out_train[..., 1:] < out_train[..., :-1]).any()
+    net.eval()
+
+

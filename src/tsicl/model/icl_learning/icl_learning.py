@@ -220,5 +220,10 @@ class ICLearningCrossAttn(nn.Module):
         with torch.autocast(device_type=R.device.type, dtype=torch.bfloat16, enabled=use_bf16):
             src = self.tf_icl(R_in, train_size=train_size, target_only=target_only, context_mask=context_mask)
 
-        # Stage 3: Final LayerNorm and quantile MLP head in input precision:
-        return self.decoder(self.ln(src.to(out_dtype)))
+        # Stage 3: Final LayerNorm and quantile MLP head in input precision.
+        # Enforce non-crossing quantiles at inference via rearrangement (Chernozhukov et al., 2010);
+        # keep raw head outputs during training so each head optimizes its own pinball quantile level.
+        out = self.decoder(self.ln(src.to(out_dtype)))
+        if not self.training:
+            out = torch.sort(out, dim=-1).values
+        return out
