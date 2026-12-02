@@ -15,7 +15,7 @@ Notes techniques issues de la revue complète de la codebase (`sandbox/model-ref
 - **Rollout d'imputation par fenêtres glissantes (`_rollout_i`)** : lever la limite `T <= max_context_length` par fenêtres avec chevauchement (ex. 25 % d'overlap en gardant le centre de chaque fenêtre), pour `impute()` et `impute_and_forecast()`.
 - **Ensembling *test-time* (TTA) optionnel** : moyenner les quantiles sur plusieurs `context_length` (ex. `512 / 2048 / 4096`) ou par symétrie de signe (`-y` → `-quantiles[::-1]`) quand le budget latence le permet.
 - **Micro-nettoyages** :
-  - `save_scaler=(ii == 0 and not denormalize)` dans `_rollout_f` (évite de retenir le scaler en VRAM quand `denormalize=True`).
+  - ~~`save_scaler=(ii == 0 and not denormalize)` dans `_rollout_f`~~ : **fait**.
 
 ---
 

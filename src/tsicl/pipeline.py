@@ -624,7 +624,7 @@ class TSICL:
                 prediction_length=pred_len,
                 context_length=context_length,
                 denormalize=True,
-                save_scaler=(ii == 0),
+                save_scaler=(ii == 0 and not denormalize),
             )
             yhat.append(yhat_ii)
 
