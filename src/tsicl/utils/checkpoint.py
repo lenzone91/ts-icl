@@ -5,6 +5,7 @@ from huggingface_hub import hf_hub_download
 from huggingface_hub.errors import LocalEntryNotFoundError
 
 # Keys from older checkpoints removed during model simplification.
+_LEGACY_TOP_LEVEL_KEYS: tuple[str, ...] = ("apply_asinh_transform",)
 _LEGACY_CONFIG_KEYS: dict[str, tuple[str, ...]] = {
     "encoder": (
         "input_dim",
@@ -89,6 +90,8 @@ def resolve_checkpoint_path(
 
 def _strip_legacy_config_keys(config: dict) -> dict:
     """Remove deprecated Hydra config keys in-place so legacy checkpoints instantiate cleanly."""
+    for key in _LEGACY_TOP_LEVEL_KEYS:
+        config.pop(key, None)
     for section, keys in _LEGACY_CONFIG_KEYS.items():
         if section in config:
             for key in keys:

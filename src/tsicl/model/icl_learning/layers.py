@@ -113,7 +113,7 @@ class MultiheadAttention(nn.Module):
         return self.out_proj(attn)
 
 class MultiheadAttentionBlock(nn.Module):
-    """Attention block supporting rotary positional encoding.
+    """Pre-LN Transformer block with split ICL attention (context self-attn, target cross-attn).
 
     Parameters
     ----------

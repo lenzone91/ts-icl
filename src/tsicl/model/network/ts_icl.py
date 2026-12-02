@@ -19,9 +19,6 @@ class TSICLNetwork(nn.Module):
     head : ICLearningCrossAttn
         In-context learning Transformer head predicting target quantiles from localized
         encoder representations and observed values.
-    apply_asinh_transform : bool, default=False
-        If `True`, applies `torch.asinh` to normalized inputs before encoding and
-        `torch.sinh` to predicted quantiles when `undo_asinh_transform=True`.
     max_context_len : int, optional
         Maximum historical context length stored in checkpoint Hydra configs.
     max_target_len : int, optional
@@ -32,7 +29,6 @@ class TSICLNetwork(nn.Module):
         self,
         encoder: PerceiverEncoder,
         head: ICLearningCrossAttn,
-        apply_asinh_transform: bool = False,
         max_context_len: int | None = None,
         max_target_len: int | None = None,
     ):
@@ -44,7 +40,6 @@ class TSICLNetwork(nn.Module):
         self.encoder = encoder
         self.tf_icl = head
         self.to_tf_icl = nn.Linear(self.encoder.out_dim, self.tf_icl.d_model)
-        self.apply_asinh_transform = apply_asinh_transform
         self.max_context_len = max_context_len
         self.max_target_len = max_target_len
 
@@ -82,8 +77,8 @@ class TSICLNetwork(nn.Module):
             Boolean observation mask of shape `(B, T_ctx)` where `True` marks observed
             context points and `False` masks out missing/padded positions end-to-end.
         undo_asinh_transform : bool, default=True
-            If `True` (and `apply_asinh_transform=True`), applies `torch.sinh` to the
-            predicted quantiles. Set `False` to compute training loss in `asinh` space.
+            If `True`, applies `torch.sinh` to the predicted quantiles to invert the
+            input `asinh` compression. Set `False` to compute training loss in `asinh` space.
         return_latent_only : bool, default=False
             If `True`, stops after the Perceiver latent processor and returns `(B, L, D_lat)`.
         covariate_observed : torch.Tensor, optional
@@ -103,10 +98,10 @@ class TSICLNetwork(nn.Module):
             mask = mask.bool().reshape(series.shape[0], series.shape[1])
             series = torch.where(mask.unsqueeze(-1), series, torch.zeros_like(series))
 
-        if self.apply_asinh_transform:
-            series = torch.asinh(series)
-            if series_covar is not None:
-                series_covar = torch.asinh(series_covar)
+        # Compress heavy tails with asinh before encoding (inverted by sinh on output):
+        series = torch.asinh(series)
+        if series_covar is not None:
+            series_covar = torch.asinh(series_covar)
 
         out = self.encoder(
             series=series,
@@ -136,7 +131,7 @@ class TSICLNetwork(nn.Module):
             context_mask=mask,
         )  # (B, T_q, nb_quantiles)
 
-        if undo_asinh_transform and self.apply_asinh_transform:
+        if undo_asinh_transform:
             out = torch.sinh(out)
 
         return out
