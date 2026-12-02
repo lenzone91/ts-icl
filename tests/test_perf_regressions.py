@@ -578,3 +578,31 @@ def test_eval_quantiles_are_strictly_non_crossing(model):
     net.eval()
 
 
+def test_long_rollout_feeds_back_median_not_mean(model, monkeypatch):
+    orig_max_tgt = model.max_target_length
+    model.max_target_length = 4
+    seen_contexts: list[torch.Tensor] = []
+    n_q = model.forecaster.tf_icl.nb_quantiles
+    median_idx = model._median_quantile_index
+    assert median_idx is not None
+
+    def fake_run_forward(series_c, covariates, setting, prediction_length=0, **kwargs):
+        seen_contexts.append(series_c.clone())
+        # Heavily right-skewed quantiles: median == 2.0, upper tail == 1000.0 (mean >> 2.0).
+        out = torch.full((series_c.shape[0], prediction_length, n_q), 2.0, dtype=series_c.dtype)
+        out[..., median_idx + 1 :] = 1000.0
+        return out
+
+    monkeypatch.setattr(model, "_run_forward", fake_run_forward)
+    try:
+        y = torch.ones(2, 6)
+        model.forecast(y, prediction_length=6, squeeze_output=False)
+        assert len(seen_contexts) == 2
+        assert seen_contexts[1].shape == (2, 10, 1)
+        torch.testing.assert_close(seen_contexts[1][:, :6], y.unsqueeze(-1))
+        torch.testing.assert_close(seen_contexts[1][:, 6:], torch.full((2, 4, 1), 2.0))
+    finally:
+        model.max_target_length = orig_max_tgt
+
+
+

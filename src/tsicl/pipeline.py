@@ -106,6 +106,7 @@ class TSICL:
         tf_icl = self.forecaster.tf_icl
         grid_q = np.linspace(tf_icl.start_quantile * 100, tf_icl.end_quantile * 100, tf_icl.nb_quantiles)
         self._quantile_index_map: dict[float, int] = {round(float(q), 6): i for i, q in enumerate(grid_q)}
+        self._median_quantile_index: int | None = self._quantile_index_map.get(50.0)
 
         if self.compile:
             # Compile the forecaster hot paths only (skip imputer, which is rarely invoked on short slices)
@@ -149,9 +150,8 @@ class TSICL:
                 f"Point estimator should be `'mean'` or `'median'`, received `{point_estimator}` instead"
             )
         if point_estimator == 'median':
-            median_head_idx = self._quantile_index_map.get(50.0)
-            if median_head_idx in quantile_indices:
-                median_idx = quantile_indices.index(median_head_idx)
+            if self._median_quantile_index in quantile_indices:
+                median_idx = quantile_indices.index(self._median_quantile_index)
                 return lambda x: x[..., median_idx : median_idx + 1]
             warn(
                 f"Point estimator is `median` but `0.5` not in `quantile_levels`={quantile_levels}, "
@@ -629,7 +629,11 @@ class TSICL:
             yhat.append(yhat_ii)
 
             if ii < n_rollouts - 1:
-                series_c = torch.cat([series_c, yhat_ii.mean(dim=-1, keepdim=True)], dim=1)
+                if self._median_quantile_index is not None:
+                    next_ctx = yhat_ii[..., self._median_quantile_index : self._median_quantile_index + 1]
+                else:
+                    next_ctx = yhat_ii.median(dim=-1, keepdim=True).values
+                series_c = torch.cat([series_c, next_ctx], dim=1)
 
         stacked = torch.cat(yhat, dim=1)
         return stacked if denormalize else self.scaler.transform(stacked)

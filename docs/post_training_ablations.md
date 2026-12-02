@@ -11,7 +11,7 @@ Notes techniques issues de la revue complète de la codebase (`sandbox/model-ref
 ## 1. Applicables **tout de suite** (zéro entraînement, 100 % compatible `tsicl-v1.ckpt`)
 
 - ~~**Monotonie garantie des quantiles (`torch.sort`)**~~ : **fait** dans `ICLearningCrossAttn.forward` (passage obligatoire en mode `eval()`, conservant les sorties brutes en `train()`).
-- **Médiane plutôt que moyenne dans le rollout long (`_rollout_f`)** : aujourd'hui `pipeline.py` réinjecte `yhat_ii.mean(dim=-1)` entre deux chunks. Après `sinh`, les quantiles extrêmes peuvent tirer la moyenne et faire dériver le rollout ; réinjecter la **médiane (`q_0.5`)** stabilise les séries asymétriques.
+- ~~**Médiane plutôt que moyenne dans le rollout long (`_rollout_f`)**~~ : **fait** dans `TSICL._rollout_f` (réinjection de `q_0.5` via `_median_quantile_index` au lieu de `.mean(dim=-1)`).
 - **Rollout d'imputation par fenêtres glissantes (`_rollout_i`)** : lever la limite `T <= max_context_length` par fenêtres avec chevauchement (ex. 25 % d'overlap en gardant le centre de chaque fenêtre), pour `impute()` et `impute_and_forecast()`.
 - **Ensembling *test-time* (TTA) optionnel** : moyenner les quantiles sur plusieurs `context_length` (ex. `512 / 2048 / 4096`) ou par symétrie de signe (`-y` → `-quantiles[::-1]`) quand le budget latence le permet.
 - **Micro-nettoyages** :
