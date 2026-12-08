@@ -801,7 +801,44 @@ def test_v2_token_budget_oom_halving_and_v1_checkpoint_rejection(model, tmp_path
         load_checkpoint(model_path=v1_ckpt, allow_auto_download=False)
 
 
+def test_v2_ragged_high_variate_splits_at_variate_level(model, monkeypatch):
+    """Ragged multivariate buckets must batch at variate granularity so token_budget splits single high-variate items."""
+    torch.manual_seed(11)
+    # 2 ragged series with 8 target variates each (single item per bucket) + 2 past-only covariates:
+    items = [
+        {
+            "target": torch.randn(14, 8),
+            "past_covariates": {"c0": torch.randn(14), "c1": torch.randn(14)},
+        },
+        {
+            "target": torch.randn(20, 8),
+            "past_covariates": {"c0": torch.randn(20), "c1": torch.randn(20)},
+        },
+    ]
 
+    # Reference without token budget:
+    model.token_budget = None
+    ref_p, ref_q = model.forecast(items, prediction_length=4, batch_size=64, tta="none", squeeze_output=False)
 
+    # Tight budget: each variate row has (1 + 2) * (20 + 4) = 72 tokens; budget=200 allows at most 2 variates per call.
+    seen_bs: list[int] = []
+    orig_rollout_f = model._rollout_f
 
+    def spy_rollout_f(series_c, covariates, prediction_length, denormalize, context_length=None, **kwargs):
+        seen_bs.append(series_c.shape[0])
+        return orig_rollout_f(series_c, covariates, prediction_length, denormalize, context_length, **kwargs)
+
+    monkeypatch.setattr(model, "_rollout_f", spy_rollout_f)
+    model.token_budget = 200
+    model._budgets.clear()
+    try:
+        got_p, got_q = model.forecast(items, prediction_length=4, batch_size=64, tta="none", squeeze_output=False)
+    finally:
+        model.token_budget = None
+        model._budgets.clear()
+
+    assert seen_bs and max(seen_bs) <= 3
+    for rp, gp, rq, gq in zip(ref_p, got_p, ref_q, got_q):
+        torch.testing.assert_close(gp, rp, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(gq, rq, atol=1e-5, rtol=1e-5)
 

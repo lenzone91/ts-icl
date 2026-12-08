@@ -645,36 +645,40 @@ class TSICL:
             key = (
                 series_i.shape[1],
                 series_i.device,
+                cov_i.shape[1] if cov_i is not None else 0,
                 covar_t,
                 cov_i.device if cov_i is not None else None,
             )
             buckets[key].append((idx, series_i, cov_i))
 
-        num_var = inputs[0].shape[0]
-        default_items = max(1, batch_size // num_var)
         for items in buckets.values():
-            sample_s, sample_c = items[0][1], items[0][2]
-            n_rows = 1 + (sample_c.shape[1] if sample_c is not None else 0)
-            seq_len = min(sample_s.shape[1], self.max_context_length) + prediction_length
-            tokens_per_item = num_var * n_rows * seq_len * token_mult
-            items_per_batch = self._units_per_batch(tokens_per_item, default_items)
+            all_series = (
+                items[0][1] if len(items) == 1 else torch.cat([series for _, series, _ in items], dim=0)
+            )
+            has_cov = items[0][2] is not None
+            all_covars = (
+                (items[0][2] if len(items) == 1 else torch.cat([covar for _, _, covar in items], dim=0))
+                if has_cov
+                else None
+            )
+            n_rows = 1 + (all_covars.shape[1] if all_covars is not None else 0)
+            seq_len = min(all_series.shape[1], self.max_context_length) + prediction_length
+            tokens_per_row = n_rows * seq_len * token_mult
+            rows_per_batch = self._units_per_batch(tokens_per_row, batch_size)
 
-            def _run_chunk(a: int, b: int) -> torch.Tensor:
-                chunk = items[a:b]
-                if len(chunk) == 1:
-                    _, series, covar = chunk[0]
-                    return run_batch_fn(
-                        series.to(self.device), covar.to(self.device) if covar is not None else None
-                    ).unsqueeze(0)
-                batch = torch.cat([series for _, series, _ in chunk]).to(self.device)
-                covariates = [covar for _, _, covar in chunk if covar is not None]
-                covar_batch = torch.cat(covariates).to(self.device) if covariates else None
-                return run_batch_fn(batch, covar_batch).unflatten(0, (len(chunk), num_var))
-
-            parts = self._run_slices_with_oom_retry(len(items), items_per_batch, tokens_per_item, _run_chunk)
+            parts = self._run_slices_with_oom_retry(
+                len(all_series),
+                rows_per_batch,
+                tokens_per_row,
+                lambda a, b, s=all_series, c=all_covars: run_batch_fn(
+                    s[a:b].to(self.device),
+                    c[a:b].to(self.device) if c is not None else None,
+                ),
+            )
             out_bucket = torch.cat(parts, dim=0)
-            for item, pred in zip(items, out_bucket.unbind(0)):
-                results[item[0]] = pred
+            sizes = [series.shape[0] for _, series, _ in items]
+            for (item_idx, _, _), pred in zip(items, out_bucket.split(sizes, dim=0)):
+                results[item_idx] = pred
 
         return [results[idx] for idx in range(len(inputs))]
 
