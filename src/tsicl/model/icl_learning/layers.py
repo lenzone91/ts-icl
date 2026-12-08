@@ -43,13 +43,18 @@ def _rotate_half(x: Tensor) -> Tensor:
     return torch.stack((-x2, x1), dim=-1).flatten(-2)
 
 
-@torch.autocast("cuda", enabled=False)
 def apply_rotary_cos_sin(t: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
-    """Apply precomputed `(cos, sin)` rotary factors to `t` `(B, H, L, D)` in FP32."""
+    """Apply precomputed `(cos, sin)` rotary factors to `t` `(B, H, L, D)` in `cos.dtype`.
+
+    Angles and `cos`/`sin` are always precomputed in FP32 by `RotaryEmbedding.compute_cos_sin`.
+    Passing BF16 `(cos, sin)` during CUDA eval rotates `t` directly in BF16 without FP32 copies,
+    while passing FP32 `(cos, sin)` (training / CPU) rotates in FP32 and casts back to `t.dtype`.
+    """
+    if t.dtype == cos.dtype:
+        return (t * cos) + (_rotate_half(t) * sin)
     orig_dtype = t.dtype
-    t_fp32 = t.float()
-    out = (t_fp32 * cos) + (_rotate_half(t_fp32) * sin)
-    return out.to(orig_dtype)
+    t_rot = t.to(cos.dtype)
+    return ((t_rot * cos) + (_rotate_half(t_rot) * sin)).to(orig_dtype)
 
 
 class RotaryEmbedding(nn.Module):

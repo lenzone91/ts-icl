@@ -842,3 +842,29 @@ def test_v2_ragged_high_variate_splits_at_variate_level(model, monkeypatch):
         torch.testing.assert_close(gp, rp, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(gq, rq, atol=1e-5, rtol=1e-5)
 
+
+def test_v2_rope_broadcast_and_dtype_modes():
+    from tsicl.model.icl_learning.layers import RotaryEmbedding, apply_rotary_cos_sin
+
+    rope = RotaryEmbedding(dim=32, theta=10_000.0)
+    # Shared grid (stride(0) == 0) returns broadcast shape (1, 1, T, D)
+    base_pos = torch.linspace(0.0, 8192.0, 40).view(1, 40)
+    shared_pos = base_pos.expand(4, -1)
+    cos_s, sin_s = rope.compute_cos_sin(shared_pos)
+    assert cos_s.shape == (1, 1, 40, 32) and sin_s.shape == (1, 1, 40, 32)
+    assert cos_s.dtype == torch.float32
+
+    # Per-sample irregular grid returns (B, 1, T, D)
+    per_sample_pos = base_pos.repeat(4, 1) + torch.arange(4).view(4, 1) * 0.5
+    cos_p, sin_p = rope.compute_cos_sin(per_sample_pos)
+    assert cos_p.shape == (4, 1, 40, 32) and sin_p.shape == (4, 1, 40, 32)
+
+    # BF16 fast rotation matches FP32 rotation to BF16 precision
+    torch.manual_seed(0)
+    t_f32 = torch.randn(4, 2, 40, 32)
+    out_f32 = apply_rotary_cos_sin(t_f32, cos_s, sin_s)
+    out_bf16 = apply_rotary_cos_sin(t_f32.to(torch.bfloat16), cos_s.to(torch.bfloat16), sin_s.to(torch.bfloat16))
+    assert out_bf16.dtype == torch.bfloat16
+    torch.testing.assert_close(out_bf16.float(), out_f32, atol=2e-2, rtol=2e-2)
+
+

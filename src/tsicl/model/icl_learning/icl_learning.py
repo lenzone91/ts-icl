@@ -331,13 +331,17 @@ class ICLearningCrossAttn(nn.Module):
         # Stage 1: Exact rank-2 unified scalar value + role embedding -> (B, K, T, D):
         X = self._embed_unified_rows(R, y_train, y_cov, context_mask, use_fp16=use_fp16)
 
-        # Precompute RoPE (cos, sin) once in FP32 for all 12 blocks (keeping (1, 1, T, D) broadcast when shared):
+        # Precompute RoPE (cos, sin) once in FP32 for exact long-horizon phase, then cast once to BF16
+        # during CUDA eval so the 24 rotations across 12 blocks avoid FP32 copies (FP32 kept in training).
         rope_cos_sin_tgt: RopeCosSin | None = None
         rope_cos_sin_all: RopeCosSin | None = None
         if self.tf_icl.rope is not None:
             if pos is None:
                 raise ValueError("ICLearningCrossAttn with use_rope=True requires continuous `pos`.")
-            cos_b, sin_b = self.tf_icl.rope.compute_cos_sin(pos)  # (1 or B, 1, T, head_dim)
+            cos_b, sin_b = self.tf_icl.rope.compute_cos_sin(pos)  # (1 or B, 1, T, head_dim), FP32
+            if use_bf16 and not self.training:
+                cos_b = cos_b.to(torch.bfloat16)
+                sin_b = sin_b.to(torch.bfloat16)
             rope_cos_sin_tgt = (cos_b, sin_b)
             if k_rows == 1 or cos_b.shape[0] == 1:
                 rope_cos_sin_all = rope_cos_sin_tgt
