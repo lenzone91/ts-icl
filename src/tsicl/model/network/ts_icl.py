@@ -9,20 +9,24 @@ from ..icl_learning import ICLearningCrossAttn
 
 
 class TSICLNetwork(nn.Module):
-    """TS-ICL Network: Perceiver encoder followed by a Transformer ICL quantile decoder.
+    """TS-ICL V2 Network: channel-independent Perceiver encoder + 2D factorized ICL quantile decoder.
 
     Parameters
     ----------
     encoder : PerceiverEncoder
-        Encodes observed `(series, coords)` (and optional covariates) into localized
+        Encodes each observed channel `(series, coords)` independently into localized
         representations at `target_coords`.
     head : ICLearningCrossAttn
-        In-context learning Transformer head predicting target quantiles from localized
-        encoder representations and observed values.
+        2D factorized in-context learning Transformer head predicting target quantiles from
+        per-channel encoder representations, observed values, and continuous RoPE positions.
     max_context_len : int, optional
         Maximum historical context length stored in checkpoint Hydra configs.
     max_target_len : int, optional
         Maximum single-pass forecast horizon stored in checkpoint Hydra configs.
+    detrend_threshold : float, optional
+        Conditional linear detrending threshold stored in V2 checkpoints (`0.5` in `tsicl-v2.ckpt`).
+    constant_std_to_one : bool, default=False
+        Whether constant series use `std = 1.0` instead of `epsilon` during z-normalization.
     """
 
     def __init__(
@@ -31,6 +35,8 @@ class TSICLNetwork(nn.Module):
         head: ICLearningCrossAttn,
         max_context_len: int | None = None,
         max_target_len: int | None = None,
+        detrend_threshold: float | None = None,
+        constant_std_to_one: bool = False,
     ):
         super().__init__()
 
@@ -42,6 +48,8 @@ class TSICLNetwork(nn.Module):
         self.to_tf_icl = nn.Linear(self.encoder.out_dim, self.tf_icl.d_model)
         self.max_context_len = max_context_len
         self.max_target_len = max_target_len
+        self.detrend_threshold = detrend_threshold
+        self.constant_std_to_one = constant_std_to_one
 
     def forward(
         self,
@@ -53,11 +61,12 @@ class TSICLNetwork(nn.Module):
         mask: Optional[torch.Tensor] = None,
         undo_asinh_transform: bool = True,
         return_latent_only: bool = False,
+        grid_len: int | None = None,
         *,
         covariate_observed: torch.Tensor | None = None,
         covariates_complete: bool | None = None,
     ) -> torch.Tensor:
-        """Predict target quantiles or return Perceiver encoder latents.
+        """Predict target quantiles or return per-channel Perceiver encoder latents.
 
         Parameters
         ----------
@@ -80,19 +89,20 @@ class TSICLNetwork(nn.Module):
             If `True`, applies `torch.sinh` to the predicted quantiles to invert the
             input `asinh` compression. Set `False` to compute training loss in `asinh` space.
         return_latent_only : bool, default=False
-            If `True`, stops after the Perceiver latent processor and returns `(B, L, D_lat)`.
+            If `True`, stops after the Perceiver latent processor and returns `(B, C, L, D_lat)`.
+        grid_len : int, optional
+            Total time-grid length used to scale normalized `target_coords` into continuous
+            RoPE positions `pos = target_coords * grid_len`. Required when `tf_icl.use_rope=True`.
         covariate_observed : torch.Tensor, optional
             Precomputed boolean availability mask `(B, C, T_cov)` for `series_covar`.
-            Avoids host-side NaN scans when provided.
         covariates_complete : bool, optional
-            Set `True` when `series_covar` is known to have no missing values, avoiding
-            completeness checks on the host.
+            Set `True` when `series_covar` is known to have no missing values.
 
         Returns
         -------
         torch.Tensor
             Predicted quantiles of shape `(B, T_q, nb_quantiles)`, or encoder latents
-            of shape `(B, num_latents, hidden_dim)` when `return_latent_only=True`.
+            of shape `(B, C, num_latents, hidden_dim)` when `return_latent_only=True`.
         """
         if mask is not None:
             mask = mask.bool().reshape(series.shape[0], series.shape[1])
@@ -115,13 +125,25 @@ class TSICLNetwork(nn.Module):
             covariates_complete=covariates_complete,
         )
         if return_latent_only:
-            return out  # (B, num_latents, hidden_dim)
+            return out  # (B, C, num_latents, hidden_dim)
 
-        localized_latents = self.to_tf_icl(rearrange(out, "b t s d -> b t (s d)"))
+        localized_latents = self.to_tf_icl(rearrange(out, "... s d -> ... (s d)"))
+        if localized_latents.ndim == 4 and localized_latents.shape[1] == 1:
+            localized_latents = localized_latents[:, 0]
 
         if covariate_observed is not None:
             assert series_covar is not None
             series_covar = series_covar.masked_fill(~covariate_observed.unsqueeze(-1), torch.nan)
+
+        pos: torch.Tensor | None = None
+        if self.tf_icl.use_rope:
+            if not isinstance(grid_len, int):
+                raise ValueError("RoPE positional encoding requires providing `grid_len` as an int.")
+            # Preserve batch-broadcast stride(0) == 0 so RoPE cos/sin are computed once per batch:
+            if target_coords.shape[0] > 1 and target_coords.stride(0) == 0:
+                pos = (target_coords[:1] * float(grid_len)).expand_as(target_coords)
+            else:
+                pos = target_coords * float(grid_len)
 
         # Keep the ICL residual in the input precision (FP32 for standard inputs).
         out = self.tf_icl(
@@ -129,6 +151,7 @@ class TSICLNetwork(nn.Module):
             y_train=series,
             y_cov=series_covar,
             context_mask=mask,
+            pos=pos,
         )  # (B, T_q, nb_quantiles)
 
         if undo_asinh_transform:

@@ -4,7 +4,7 @@ import torch
 from huggingface_hub import hf_hub_download
 from huggingface_hub.errors import LocalEntryNotFoundError
 
-# Keys from older checkpoints removed during model simplification.
+# Constant / unused Hydra keys in V2 checkpoints stripped before instantiation.
 _LEGACY_TOP_LEVEL_KEYS: tuple[str, ...] = ("apply_asinh_transform",)
 _LEGACY_CONFIG_KEYS: dict[str, tuple[str, ...]] = {
     "encoder": (
@@ -16,17 +16,21 @@ _LEGACY_CONFIG_KEYS: dict[str, tuple[str, ...]] = {
         "decoder_ff",
         "encode_geo",
         "bottleneck_index",
+        "use_geglu",
+        "channel_mixing",
     ),
     "head": (
         "quantile_median",
         "norm_first",
+        "cov_mode",
+        "value_mode",
     ),
 }
 
 
 def resolve_checkpoint_path(
     model_path: str | Path | None = None,
-    checkpoint_version: str = "tsicl-v1.ckpt",
+    checkpoint_version: str = "tsicl-v2.ckpt",
     allow_auto_download: bool = True,
     hf_repo_id: str = "taharnbl/TS-ICL",
 ) -> Path:
@@ -88,8 +92,26 @@ def resolve_checkpoint_path(
     return path
 
 
+def _validate_v2_config(config: dict) -> None:
+    """Reject incompatible legacy V1 checkpoint configs with an explicit error message."""
+    encoder_cfg = config.get("encoder", {})
+    head_cfg = config.get("head", {})
+    if encoder_cfg.get("channel_mixing", True) is not False or head_cfg.get("cov_mode") != "rows":
+        raise ValueError(
+            "Incompatible checkpoint architecture: this branch targets TS-ICL V2 checkpoints "
+            "(channel_mixing=False, cov_mode='rows', value_mode='unified', e.g. 'tsicl-v2.ckpt'). "
+            "Legacy V1 checkpoints (e.g. 'tsicl-v1.ckpt') are not supported."
+        )
+    if head_cfg.get("value_mode") not in (None, "unified"):
+        raise ValueError(
+            f"Unsupported head value_mode={head_cfg.get('value_mode')!r}; expected 'unified'."
+        )
+    if encoder_cfg.get("use_geglu", False):
+        raise ValueError("Unsupported encoder option use_geglu=True.")
+
+
 def _strip_legacy_config_keys(config: dict) -> dict:
-    """Remove deprecated Hydra config keys in-place so legacy checkpoints instantiate cleanly."""
+    """Remove unused/constant Hydra config keys in-place so V2 checkpoints instantiate cleanly."""
     for key in _LEGACY_TOP_LEVEL_KEYS:
         config.pop(key, None)
     for section, keys in _LEGACY_CONFIG_KEYS.items():
@@ -101,14 +123,11 @@ def _strip_legacy_config_keys(config: dict) -> dict:
 
 def load_checkpoint(
     model_path: str | Path | None = None,
-    checkpoint_version: str = "tsicl-v1.ckpt",
+    checkpoint_version: str = "tsicl-v2.ckpt",
     allow_auto_download: bool = True,
     hf_repo_id: str = "taharnbl/TS-ICL",
 ) -> dict:
-    """Resolve, load on CPU (`weights_only=True`), and sanitize a TS-ICL checkpoint dict.
-
-    Validates that `'config'` is present and strips legacy Hydra keys before returning.
-    """
+    """Resolve, load on CPU (`weights_only=True`), validate V2 schema, and sanitize a checkpoint dict."""
     resolved_path = resolve_checkpoint_path(
         model_path=model_path,
         checkpoint_version=checkpoint_version,
@@ -119,5 +138,6 @@ def load_checkpoint(
     if "config" not in checkpoint:
         raise ValueError("The checkpoint doesn't contain the model configuration.")
 
+    _validate_v2_config(checkpoint["config"])
     _strip_legacy_config_keys(checkpoint["config"])
     return checkpoint
