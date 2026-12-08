@@ -66,14 +66,14 @@ class RotaryEmbedding(nn.Module):
 
     @torch.autocast("cuda", enabled=False)
     def compute_cos_sin(self, pos: Tensor) -> RopeCosSin:
-        """Compute `(cos, sin)` of shape `(B, 1, T, dim)` in FP32 from continuous `pos` `(B, T)` or `(B, T, 1)`."""
+        """Compute `(cos, sin)` of shape `(1 or B, 1, T, dim)` in FP32 from continuous `pos` `(B, T)` or `(B, T, 1)`."""
         if pos.ndim == 3:
             pos = pos.squeeze(-1)
         # Deduplicate when all batch rows share the same position grid (`stride(0) == 0`):
         if pos.shape[0] > 1 and pos.stride(0) == 0:
             angles = pos[:1].to(self.freqs.dtype).unsqueeze(-1) * self.freqs
             freqs = angles.repeat_interleave(2, dim=-1).unsqueeze(1)  # (1, 1, T, dim)
-            return freqs.cos().expand(pos.shape[0], -1, -1, -1), freqs.sin().expand(pos.shape[0], -1, -1, -1)
+            return freqs.cos(), freqs.sin()
 
         angles = pos.to(self.freqs.dtype).unsqueeze(-1) * self.freqs
         freqs = angles.repeat_interleave(2, dim=-1).unsqueeze(1)  # (B, 1, T, dim)

@@ -52,11 +52,11 @@ class VariableAttention(nn.Module):
                 b_q = b_kv = None
             q = F.linear(x[:, :1], w_q, b_q).view(n, 1, self.nhead, self.head_dim).transpose(1, 2)
             k, v = F.linear(x, w_kv, b_kv).view(n, k_len, 2, self.nhead, self.head_dim).permute(2, 0, 3, 1, 4)
-            out = _sdpa_chunked(q, k.contiguous(), v.contiguous())
+            out = _sdpa_chunked(q, k, v)
             return self.out_proj(out.transpose(1, 2).reshape(n, 1, d))
 
         q, k, v = self.in_proj(x).view(n, k_len, 3, self.nhead, self.head_dim).permute(2, 0, 3, 1, 4)
-        out = _sdpa_chunked(q.contiguous(), k.contiguous(), v.contiguous())
+        out = _sdpa_chunked(q, k, v)
         return self.out_proj(out.transpose(1, 2).reshape(n, k_len, d))
 
 
@@ -331,15 +331,15 @@ class ICLearningCrossAttn(nn.Module):
         # Stage 1: Exact rank-2 unified scalar value + role embedding -> (B, K, T, D):
         X = self._embed_unified_rows(R, y_train, y_cov, context_mask, use_fp16=use_fp16)
 
-        # Precompute RoPE (cos, sin) once in FP32 for all 12 blocks (and broadcast across K rows):
+        # Precompute RoPE (cos, sin) once in FP32 for all 12 blocks (keeping (1, 1, T, D) broadcast when shared):
         rope_cos_sin_tgt: RopeCosSin | None = None
         rope_cos_sin_all: RopeCosSin | None = None
         if self.tf_icl.rope is not None:
             if pos is None:
                 raise ValueError("ICLearningCrossAttn with use_rope=True requires continuous `pos`.")
-            cos_b, sin_b = self.tf_icl.rope.compute_cos_sin(pos)  # (B, 1, T, head_dim)
+            cos_b, sin_b = self.tf_icl.rope.compute_cos_sin(pos)  # (1 or B, 1, T, head_dim)
             rope_cos_sin_tgt = (cos_b, sin_b)
-            if k_rows == 1:
+            if k_rows == 1 or cos_b.shape[0] == 1:
                 rope_cos_sin_all = rope_cos_sin_tgt
             else:
                 rope_cos_sin_all = (
