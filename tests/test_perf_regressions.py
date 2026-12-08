@@ -88,8 +88,9 @@ def test_compiled_forecaster_has_the_same_state_dict_keys(model):
 @pytest.mark.parametrize("covariates_on_horizon", [True, False])
 def test_network_accepts_precomputed_covariate_availability(model, covariates_on_horizon):
     context, horizon = 12, 4
+    grid_len = context + horizon
     y = torch.randn(2, context, 1)
-    coords = torch.linspace(0, 1, context + horizon).view(1, -1, 1).expand(2, -1, -1)
+    coords = torch.linspace(0, 1, grid_len).view(1, -1, 1).expand(2, -1, -1)
     n_cov = context + horizon if covariates_on_horizon else context
     z = torch.randn(2, 2, n_cov, 1)
     args = (y, coords[:, :context], coords)
@@ -97,27 +98,33 @@ def test_network_accepts_precomputed_covariate_availability(model, covariates_on
     net = model.forecaster
 
     with torch.no_grad():
-        automatic = net(*args, z, covar_coords)
-        complete = net(*args, z, covar_coords, covariates_complete=True)
+        automatic = net(*args, z, covar_coords, grid_len=grid_len)
+        complete = net(*args, z, covar_coords, grid_len=grid_len, covariates_complete=True)
         torch.testing.assert_close(automatic, complete)
 
         observed = torch.ones_like(z[..., 0], dtype=torch.bool)
         observed[0, 0, ::2] = False
         observed[1, 1, :] = False
-        with_nan = net(*args, z.masked_fill(~observed.unsqueeze(-1), torch.nan), covar_coords)
-        with_mask = net(*args, z, covar_coords, covariate_observed=observed)
+        with_nan = net(*args, z.masked_fill(~observed.unsqueeze(-1), torch.nan), covar_coords, grid_len=grid_len)
+        with_mask = net(*args, z, covar_coords, grid_len=grid_len, covariate_observed=observed)
         torch.testing.assert_close(with_nan, with_mask)
 
 
-def test_univariate_training_keeps_channel_mixer_gradients(model):
+def test_training_keeps_v2_encoder_and_var_attn_gradients(model):
     net = model.forecaster.train()
-    y = torch.randn(2, 12, 1)
-    coords = torch.linspace(0, 1, 16).view(1, -1, 1).expand(2, -1, -1)
-    net(y, coords[:, :12], coords, undo_asinh_transform=False).mean().backward()
+    try:
+        y = torch.randn(2, 12, 1)
+        z = torch.randn(2, 2, 16, 1)
+        coords = torch.linspace(0, 1, 16).view(1, -1, 1).expand(2, -1, -1)
+        net(y, coords[:, :12], coords, z, coords, undo_asinh_transform=False, grid_len=16).mean().backward()
 
-    mixer_attention = net.encoder.cross_attend_channels[0][0]
-    for param in mixer_attention.parameters():
-        assert param.grad is not None
+        assert net.encoder.freq_tokens.grad is not None
+        assert net.tf_icl.role_emb.grad is not None
+        for param in net.tf_icl.var_attn[0].parameters():
+            assert param.grad is not None
+    finally:
+        net.zero_grad(set_to_none=True)
+        net.eval()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -130,7 +137,7 @@ def test_training_preserves_small_cross_attention_gradients(model):
     param = net.tf_icl.cross_attn[0].fn.to_out.weight
 
     def gradient(scale):
-        pred = net(y, coords[:, :context], coords, z, coords, undo_asinh_transform=False)
+        pred = net(y, coords[:, :context], coords, z, coords, undo_asinh_transform=False, grid_len=context + horizon)
         return torch.autograd.grad(pred.mean() * scale, param)[0] / scale
 
     # A power of two leaves the gradient unchanged after unscaling in FP32/BF16.
@@ -166,28 +173,35 @@ def test_irregular_rank2_value_cross_attention_matches_dense_fwd_and_bwd(model, 
         torch.testing.assert_close(g_r2, g_ref, atol=1e-5, rtol=1e-4)
 
 
-def test_point_estimator_supports_numpy_quantile_levels_and_median_fallback(model):
+def test_point_estimator_is_decoupled_from_requested_quantiles(model):
     q_levels = np.linspace(0.1, 0.9, 9)
     q_indices = model._get_quantile_indices(q_levels)
-    estimator = model._get_point_estimator("median", q_indices, q_levels)
-    sample = torch.arange(9, dtype=torch.float32).view(1, 1, 9)
-    assert estimator(sample).item() == pytest.approx(4.0)
+    assert len(q_indices) == 9
 
-    q_no_median = [0.1, 0.9]
-    q_indices_no_median = model._get_quantile_indices(q_no_median)
-    with pytest.warns(UserWarning, match="switch to `mean` estimator"):
-        fallback = model._get_point_estimator("median", q_indices_no_median, q_no_median)
-    assert fallback(torch.tensor([[[2.0, 8.0]]])).item() == pytest.approx(5.0)
+    full_q = torch.arange(1, 100, dtype=torch.float32).view(1, 1, 99)
+    med_est = model._get_point_estimator("median")
+    mean_est = model._get_point_estimator("mean")
+    assert med_est(full_q).item() == pytest.approx(50.0)
+    assert mean_est(full_q).item() == pytest.approx(50.0)
+
+    # End-to-end: requesting non-symmetric quantiles [0.8, 0.9] must not bias the point forecast.
+    torch.manual_seed(5)
+    y = torch.randn(2, 16)
+    pt_default, _ = model.forecast(y, prediction_length=4, quantile_levels=q_levels, squeeze_output=False)
+    pt_tail, q_tail = model.forecast(y, prediction_length=4, quantile_levels=[0.8, 0.9], squeeze_output=False)
+    assert q_tail.shape[-1] == 2
+    torch.testing.assert_close(pt_tail, pt_default)
 
     with pytest.raises(ValueError, match="Point estimator should be"):
-        model._get_point_estimator("mode", q_indices, q_levels)
+        model._get_point_estimator("mode")
 
 
 def test_context_mask_matches_physical_deletion(model):
     net = model.forecaster
     torch.manual_seed(0)
     t_ctx, t_tgt = 16, 4
-    coords = torch.linspace(0.0, 1.0, t_ctx + t_tgt).view(1, -1, 1)
+    grid_len = t_ctx + t_tgt
+    coords = torch.linspace(0.0, 1.0, grid_len).view(1, -1, 1)
     coords_c, coords_t = coords[:, :t_ctx], coords[:, t_ctx:]
     series = torch.randn(1, t_ctx, 1)
     mask = torch.ones(1, t_ctx, dtype=torch.bool)
@@ -201,6 +215,7 @@ def test_context_mask_matches_physical_deletion(model):
             target_coords=torch.cat([coords_c, coords_t], dim=1),
             mask=mask,
             undo_asinh_transform=True,
+            grid_len=grid_len,
         )
         obs = mask[0]
         out_compact = net(
@@ -209,6 +224,7 @@ def test_context_mask_matches_physical_deletion(model):
             target_coords=torch.cat([coords_c[:, obs], coords_t], dim=1),
             mask=None,
             undo_asinh_transform=True,
+            grid_len=grid_len,
         )
 
     torch.testing.assert_close(out_masked, out_compact, atol=1e-5, rtol=1e-4)
@@ -264,6 +280,7 @@ def test_masked_training_backward_zero_grad_on_masked_positions(model, use_covar
             coords_covar=coords if use_covar else None,
             mask=mask,
             undo_asinh_transform=False,
+            grid_len=t_ctx + t_tgt,
         )
         out.mean().backward()
 
@@ -449,138 +466,75 @@ def test_impute_and_forecast_supports_mixed_dicts_long_rollout_and_enforces_cont
         model.max_context_length = orig_max_ctx
 
 
-@pytest.mark.parametrize("covar_mode", ["none", "past_only", "known_future"])
-def test_icl_rank2_embed_matches_dense_cross_attention_fwd_and_bwd(model, covar_mode):
+def test_icl_rank2_unified_embed_matches_dense_cross_attention_fwd_and_bwd(model):
     from tsicl.model.icl_learning.rank2_embed import (
-        prepare_rank2_weights,
-        rank2_embed_core,
+        prepare_rank2_unified_weights,
+        rank2_fuse_scalars,
+        rank2_unknown_target,
     )
 
     torch.manual_seed(37)
     icl = model.forecaster.tf_icl.train()
-    cross_attn, cross_ff = icl.cross_attn[0], icl.cross_attn[1]
-    bs, t_ctx, t_tgt, d_model = 2, 10, 4, icl.d_model
+    try:
+        cross_attn, cross_ff = icl.cross_attn[0], icl.cross_attn[1]
+        m_obs_len = 24
+        v_obs = torch.randn(m_obs_len, requires_grad=True)
 
-    R = torch.randn(bs, t_ctx + t_tgt, d_model, requires_grad=True)
-    y_train = torch.randn(bs, t_ctx, 1)
-    y_cov = None
-    if covar_mode == "past_only":
-        y_cov = torch.randn(bs, 3, t_ctx, 1)
-        y_cov[0, 1, [2, 7], 0] = torch.nan
-        y_cov[1, :, 4, 0] = torch.nan  # all covariates missing at one context step
-    elif covar_mode == "known_future":
-        y_cov = torch.randn(bs, 3, t_ctx + t_tgt, 1)
-        y_cov[0, 0, [1, 11], 0] = torch.nan
-        y_cov[1, :, 12, 0] = torch.nan  # all covariates missing at one target step
+        # Dense reference for observed scalars `_fuse_values(v)` and unknown target `_unknown_target()`:
+        q_obs = icl.target_token.unsqueeze(0).expand(m_obs_len, -1, -1)
+        sep_obs = icl.sep_token.unsqueeze(0).expand(m_obs_len, -1, -1)
+        y_tok = icl.y_encoder(v_obs.unsqueeze(-1)).unsqueeze(1)
+        kv_obs = torch.cat([y_tok, sep_obs], dim=1)
+        x_obs_dense = cross_attn(q_obs, k=kv_obs, v=kv_obs) + q_obs
+        out_obs_dense = (x_obs_dense + cross_ff(x_obs_dense))[:, 0]
 
-    # Dense reference using CrossAttention directly
-    q_tr = icl.target_token.unsqueeze(0).expand(bs * t_ctx, -1, -1)
-    q_te = icl.target_token.unsqueeze(0).expand(bs * t_tgt, -1, -1)
-    sep_tr = icl.sep_token.unsqueeze(0).expand(bs * t_ctx, -1, -1)
-    sep_te = icl.sep_token.unsqueeze(0).expand(bs * t_tgt, -1, -1)
-    y_tok = icl.y_encoder(y_train).reshape(bs * t_ctx, 1, d_model)
+        q_unk = icl.target_token.unsqueeze(0)
+        kv_unk = icl.sep_token.unsqueeze(0)
+        x_unk_dense = cross_attn(q_unk, k=kv_unk, v=kv_unk) + q_unk
+        out_unk_dense = (x_unk_dense + cross_ff(x_unk_dense))[0, 0]
 
-    if y_cov is None:
-        kv_tr = torch.cat([y_tok, sep_tr], dim=1)
-        mask_tr = None
-        kv_te = sep_te
-        mask_te = None
-    else:
-        obs = ~torch.isnan(y_cov[..., 0])
-        z_tok = icl.cov_encoder(torch.nan_to_num(y_cov, nan=0.0))
-        z_tr = z_tok[:, :, :t_ctx, :].permute(0, 2, 1, 3).reshape(bs * t_ctx, -1, d_model)
-        kv_tr = torch.cat([y_tok, z_tr, sep_tr], dim=1)
-        mask_tr = torch.cat(
-            [
-                torch.ones(bs * t_ctx, 1, dtype=torch.bool),
-                obs[:, :, :t_ctx].permute(0, 2, 1).reshape(bs * t_ctx, -1),
-                torch.ones(bs * t_ctx, 2, dtype=torch.bool),
-            ],
-            dim=1,
+        params = [
+            v_obs,
+            icl.target_token,
+            icl.sep_token,
+            *icl.y_encoder.parameters(),
+            *cross_attn.parameters(),
+            *cross_ff.parameters(),
+        ]
+        grads_dense = torch.autograd.grad((out_obs_dense.square().mean() + out_unk_dense.square().mean()), params)
+
+        # Exact rank-2 unified contraction:
+        y_quad, y_ck, s_sep, m_obs, m_sep, base_bias = prepare_rank2_unified_weights(
+            cross_attn, icl.target_token, icl.sep_token, icl.y_encoder, v_obs.dtype
         )
-        if covar_mode == "known_future":
-            z_te = z_tok[:, :, t_ctx:, :].permute(0, 2, 1, 3).reshape(bs * t_tgt, -1, d_model)
-            kv_te = torch.cat([z_te, sep_te], dim=1)
-            mask_te = torch.cat(
-                [
-                    obs[:, :, t_ctx:].permute(0, 2, 1).reshape(bs * t_tgt, -1),
-                    torch.ones(bs * t_tgt, 2, dtype=torch.bool),
-                ],
-                dim=1,
-            )
-        else:
-            kv_te = sep_te
-            mask_te = None
+        out_obs_r2 = rank2_fuse_scalars(cross_ff, v_obs, y_quad, y_ck, s_sep, m_obs, base_bias, cross_attn.norm_k.eps)
+        out_unk_r2 = rank2_unknown_target(cross_ff, s_sep, m_sep, base_bias)
+        grads_r2 = torch.autograd.grad((out_obs_r2.square().mean() + out_unk_r2.square().mean()), params)
 
-    x_tr_dense = cross_attn(q_tr, k=kv_tr, v=kv_tr, mask=mask_tr) + q_tr
-    x_tr_dense = (x_tr_dense + cross_ff(x_tr_dense)).view(bs, t_ctx, d_model)
-    x_te_dense = cross_attn(q_te, k=kv_te, v=kv_te, mask=mask_te) + q_te
-    x_te_dense = (x_te_dense + cross_ff(x_te_dense)).view(bs, t_tgt, d_model)
-    out_dense = R + torch.cat([x_tr_dense, x_te_dense], dim=1)
-
-    params = [
-        R,
-        icl.target_token,
-        icl.sep_token,
-        *icl.y_encoder.parameters(),
-        *cross_attn.parameters(),
-        *cross_ff.parameters(),
-    ]
-    if y_cov is not None:
-        params.extend(icl.cov_encoder.parameters())
-
-    grads_dense = torch.autograd.grad(out_dense.square().mean(), params)
-
-    # Rank-2 implementation
-    has_cov = y_cov is not None
-    has_fut_cov = covar_mode == "known_future"
-    weights = prepare_rank2_weights(
-        cross_attn, icl.target_token, icl.sep_token, icl.y_encoder, icl.cov_encoder,
-        has_cov, has_fut_cov, R.dtype,
-    )
-    z_tr_raw = z_te_raw = None
-    if y_cov is not None:
-        z_raw = y_cov[..., 0].float()
-        z_tr_raw = z_raw[:, :, :t_ctx].permute(0, 2, 1).reshape(bs * t_ctx, -1)
-        if has_fut_cov:
-            z_te_raw = z_raw[:, :, t_ctx:].permute(0, 2, 1).reshape(bs * t_tgt, -1)
-    out_rank2 = rank2_embed_core(
-        cross_ff, R, y_train.squeeze(-1).float(), z_tr_raw, z_te_raw, *weights, cross_attn.norm_k.eps
-    )
-    grads_rank2 = torch.autograd.grad(out_rank2.square().mean(), params)
-
-    torch.testing.assert_close(out_rank2, out_dense, atol=1e-5, rtol=1e-5)
-    for g_r2, g_ref in zip(grads_rank2, grads_dense):
-        torch.testing.assert_close(g_r2, g_ref, atol=1e-5, rtol=1e-4)
+        torch.testing.assert_close(out_obs_r2, out_obs_dense, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(out_unk_r2, out_unk_dense, atol=1e-5, rtol=1e-5)
+        for g_r2, g_ref in zip(grads_r2, grads_dense):
+            torch.testing.assert_close(g_r2, g_ref, atol=1e-5, rtol=1e-4)
+    finally:
+        icl.eval()
 
 
-def test_eval_quantiles_are_strictly_non_crossing(model):
+def test_tta_sort_quantiles_enforces_monotonicity(model):
     torch.manual_seed(41)
     y = torch.randn(3, 16)
     y[0, [2, 9]] = torch.nan
     cov = torch.randn(3, 20, 2)
 
-    # Even on a randomly initialized model, eval outputs must always be monotonic across quantiles.
+    # Forecast defaults to tta="lite" (sorted); impute supports explicit tta="lite".
     _, q_f = model.forecast(y, covars=cov, prediction_length=4, squeeze_output=False)
-    _, q_i = model.impute(y, covars=cov[:, :16], squeeze_output=False)
-    _, q_if = model.impute_and_forecast(y, covars=cov, prediction_length=4, squeeze_output=False)
-    for q in (q_f, q_i, q_if):
+    _, q_i_lite = model.impute(y, covars=cov[:, :16], tta="lite", squeeze_output=False)
+    _, q_if = model.impute_and_forecast(y, covars=cov, prediction_length=4, tta="lite", squeeze_output=False)
+    for q in (q_f, q_i_lite, q_if):
         assert (q[..., 1:] >= q[..., :-1]).all()
 
-    # Full raw head output in eval() is monotonic, while train() preserves raw per-head outputs.
-    net = model.forecaster
-    coords = torch.linspace(0.0, 1.0, 20).view(1, -1, 1).expand(2, -1, -1)
-    series = torch.randn(2, 16, 1)
-    with torch.no_grad():
-        net.eval()
-        out_eval = net(series, coords[:, :16], coords, undo_asinh_transform=False)
-        assert (out_eval[..., 1:] >= out_eval[..., :-1]).all()
-
-        net.train()
-        out_train = net(series, coords[:, :16], coords, undo_asinh_transform=False)
-        torch.testing.assert_close(torch.sort(out_train, dim=-1).values, out_eval)
-        assert (out_train[..., 1:] < out_train[..., :-1]).any()
-    net.eval()
+    # Raw tta="none" preserves unsorted head outputs from an untrained random network.
+    _, q_f_raw = model.forecast(y, covars=cov, prediction_length=4, tta="none", squeeze_output=False)
+    assert (q_f_raw[..., 1:] < q_f_raw[..., :-1]).any()
 
 
 def test_long_rollout_feeds_back_median_not_mean(model, monkeypatch):
@@ -629,6 +583,7 @@ def test_impute_sliding_window_rollout_handles_long_series_and_covars(model, den
                 covars=cov,
                 denormalize=denormalize,
                 replace_by_gt=replace_by_gt,
+                tta="lite",
                 squeeze_output=False,
             )
             assert pt.shape == (2, 1, seq_len, 1)
@@ -738,13 +693,113 @@ def test_forecast_multi_context_skips_short_all_nan_windows_and_deduplicates(mod
     calls: list[int | None] = []
     orig_rollout_f = model._rollout_f
 
-    def spy_rollout_f(series_c, covariates, prediction_length, denormalize, context_length=None):
+    def spy_rollout_f(series_c, covariates, prediction_length, denormalize, context_length=None, **kwargs):
         calls.append(context_length)
-        return orig_rollout_f(series_c, covariates, prediction_length, denormalize, context_length)
+        return orig_rollout_f(series_c, covariates, prediction_length, denormalize, context_length, **kwargs)
 
     monkeypatch.setattr(model, "_rollout_f", spy_rollout_f)
     model.forecast(torch.randn(1, 6), prediction_length=2, context_length=[8, 16, 32], squeeze_output=False)
     assert calls == [6]
+
+
+def test_v2_linear_detrender_constant_std_and_znorm_nan():
+    from tsicl.utils.scaler import CONSTANT_STD_TOL, CustomStandardScaler, LinearDetrender, znorm_nan
+
+    # Strong linear trend -> detrended; constant -> never detrended; noise -> not detrended.
+    t = torch.linspace(0.0, 1.0, 32).view(1, 32, 1)
+    x_trend = 5.0 + 100.0 * t
+    x_const = torch.full((1, 32, 1), 7.0)
+    torch.manual_seed(0)
+    x_noise = torch.randn(1, 32, 1)
+    X = torch.cat([x_trend, x_const, x_noise], dim=0)
+    coords = t.expand(3, -1, -1)
+
+    det = LinearDetrender(threshold=0.5)
+    det.fit(X, coords)
+    assert det.applied.squeeze().tolist() == [True, False, False]
+    res = det.transform(X, coords)
+    assert res[0].std().item() < 1e-4
+    torch.testing.assert_close(det.inv_transform(res, coords), X, atol=1e-4, rtol=1e-4)
+
+    # Constant series with min_std -> std == 1.0 instead of epsilon.
+    scaler = CustomStandardScaler(dim=1, epsilon=1e-5, min_std=CONSTANT_STD_TOL)
+    scaler.fit(x_const)
+    assert scaler.std.item() == 1.0
+    assert (scaler.transform(x_const) == 0.0).all()
+
+    # znorm_nan ignores NaN and respects min_std on constant covariates.
+    cov = torch.cat([x_const, x_noise], dim=0).unsqueeze(1)  # (2, 1, 32, 1)
+    cov[1, 0, [3, 15], 0] = float("nan")
+    z = znorm_nan(cov, min_std=CONSTANT_STD_TOL)
+    assert (z[0] == 0.0).all()
+    assert torch.isnan(z[1, 0, [3, 15], 0]).all()
+    assert torch.isfinite(z[1, 0, ~torch.isnan(z[1, 0, :, 0]), 0]).all()
+
+
+def test_v2_variable_attention_target_only_matches_full():
+    from tsicl.model.icl_learning.icl_learning import VariableAttention
+
+    torch.manual_seed(3)
+    va = VariableAttention(d_model=64, nhead=4, bias=False).eval()
+    x = torch.randn(12, 5, 64)
+    with torch.no_grad():
+        full = va(x, target_only=False)
+        tgt = va(x, target_only=True)
+    torch.testing.assert_close(tgt, full[:, :1], atol=1e-5, rtol=1e-5)
+
+
+def test_v2_tta_presets_sign_flip_and_target_encode(model):
+    from tsicl.utils.tta import target_encode
+
+    torch.manual_seed(9)
+    # Non-negative integer series -> clip_nonneg + round_int active under tta="lite" / "all"
+    y_int = torch.randint(0, 6, (2, 16)).float()
+    _, q_lite = model.forecast(y_int, prediction_length=4, tta="lite", squeeze_output=False)
+    _, q_all = model.forecast(y_int, prediction_length=4, tta="all", squeeze_output=False)
+    for q in (q_lite, q_all):
+        assert (q >= 0).all()
+        assert torch.equal(q, q.round())
+        assert (q[..., 1:] >= q[..., :-1]).all()
+
+    # Sign-flip exactness: forecast(y, sign_flip=True) == 0.5 * (F(y) - F(-y).flip(-1))
+    y_signed = torch.randn(2, 16)
+    cov = torch.randn(2, 20, 2)
+    _, q_pos = model.forecast(y_signed, covars=cov, prediction_length=4, tta="none", sort_quantiles=True, squeeze_output=False)
+    _, q_neg = model.forecast(-y_signed, covars=-cov, prediction_length=4, tta="none", sort_quantiles=True, squeeze_output=False)
+    _, q_flip = model.forecast(y_signed, covars=cov, prediction_length=4, tta="none", sign_flip=True, sort_quantiles=True, squeeze_output=False)
+    torch.testing.assert_close(q_flip, 0.5 * (q_pos - q_neg.flip(-1)), atol=1e-5, rtol=1e-5)
+
+    # Smoothed target encoding for categorical covariates (unseen future category -> context mean)
+    past_enc, fut_enc = target_encode([10.0, 20.0, 30.0, 40.0], ["a", "a", "b", "b"], ["a", "unseen"], lam=1.0)
+    assert past_enc.shape == (4,) and fut_enc is not None and fut_enc.shape == (2,)
+    assert fut_enc[0] == pytest.approx((25.0 + 30.0) / 3.0)
+    assert fut_enc[1] == pytest.approx(25.0)
+
+
+def test_v2_token_budget_oom_halving_and_v1_checkpoint_rejection(model, tmp_path):
+    from tsicl.utils.checkpoint import load_checkpoint
+
+    calls = []
+
+    def flaky(a, b):
+        calls.append((a, b))
+        if b - a > 2:
+            raise RuntimeError("CUDA out of memory.")
+        return torch.ones(b - a, 4, 2)
+
+    model._budgets["cpu"] = 1000
+    with pytest.warns(UserWarning, match="OOM"):
+        parts = model._run_slices_with_oom_retry(5, per_batch=5, tokens_per_unit=100, fn=flaky)
+    assert torch.cat(parts, dim=0).shape == (5, 4, 2)
+    assert calls == [(0, 5), (0, 2), (2, 4), (4, 5)]
+    assert model._budgets["cpu"] == 200
+
+    # V1 checkpoint config must be rejected cleanly with ValueError.
+    v1_ckpt = tmp_path / "v1.ckpt"
+    torch.save({"config": {"encoder": {"channel_mixing": True}, "head": {}}}, v1_ckpt)
+    with pytest.raises(ValueError, match="TS-ICL V2"):
+        load_checkpoint(model_path=v1_ckpt, allow_auto_download=False)
+
 
 
 
