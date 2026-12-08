@@ -12,7 +12,7 @@ from .model.network import TSICLNetwork
 from .utils import batchify, make_grid
 from .utils.checkpoint import load_checkpoint
 from .utils.data_adapter import adapt_inputs
-from .utils.scaler import CustomStandardScaler
+from .utils.scaler import CONSTANT_STD_TOL, CustomStandardScaler, LinearDetrender, znorm_nan
 
 DEFAULT_QUANTILE_LEVELS: Tuple[float, ...] = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
 
@@ -59,9 +59,11 @@ class TSICL:
     def __init__(
         self,
         model_path: str | Path | None = None,
-        checkpoint_version: str = 'tsicl-v1.ckpt',
+        checkpoint_version: str = "tsicl-v2.ckpt",
         allow_auto_download: bool = True,
-        hf_repo_id: str = 'taharnbl/TS-ICL',
+        hf_repo_id: str = "taharnbl/TS-ICL",
+        detrend_threshold: float | None | Literal["auto"] = "auto",
+        constant_std_to_one: bool | Literal["auto"] = "auto",
         compile: bool = False,
         device: torch.device | str | None = None,
     ):
@@ -73,6 +75,17 @@ class TSICL:
         self.device = self._resolve_device(device)
 
         self._load_model()
+
+        self.detrend_threshold: float | None = (
+            getattr(self.forecaster, "detrend_threshold", None)
+            if detrend_threshold == "auto"
+            else detrend_threshold
+        )
+        self.constant_std_to_one: bool = bool(
+            getattr(self.forecaster, "constant_std_to_one", False)
+            if constant_std_to_one == "auto"
+            else constant_std_to_one
+        )
 
     # ---------------
     # CORE UTILS
@@ -106,13 +119,14 @@ class TSICL:
         tf_icl = self.forecaster.tf_icl
         grid_q = np.linspace(tf_icl.start_quantile * 100, tf_icl.end_quantile * 100, tf_icl.nb_quantiles)
         self._quantile_index_map: dict[float, int] = {round(float(q), 6): i for i, q in enumerate(grid_q)}
-        self._median_quantile_index: int | None = self._quantile_index_map.get(50.0)
+        grid_unit = grid_q / 100.0
+        self._median_quantile_index: int = int(np.abs(grid_unit - 0.5).argmin())
+        self._decile_indices: List[int] = sorted({int(np.abs(grid_unit - d / 10.0).argmin()) for d in range(1, 10)})
 
         if self.compile:
             # Compile the forecaster hot paths only (skip imputer, which is rarely invoked on short slices)
-            self.forecaster.tf_icl.tf_icl.compile(dynamic=True)
-            self.forecaster.tf_icl._rank2_embed_fn = torch.compile(
-                self.forecaster.tf_icl._rank2_embed_core, dynamic=True
+            self.forecaster.tf_icl._rank2_fuse_fn = torch.compile(
+                self.forecaster.tf_icl._rank2_fuse_core, dynamic=True
             )
             self.forecaster.encoder._process_latents_fn = torch.compile(
                 self.forecaster.encoder._process_latents, dynamic=True
@@ -160,23 +174,21 @@ class TSICL:
     def _get_point_estimator(
         self,
         point_estimator: Literal['mean', 'median'],
-        quantile_indices: List[int],
-        quantile_levels: Sequence[float],
     ) -> Callable[[torch.Tensor], torch.Tensor]:
-        """Return a callable mapping predicted quantiles `(..., Q)` to point estimates `(..., 1)`."""
+        """Return a callable mapping the model's full quantile grid `(..., Q_all)` to point estimates `(..., 1)`.
+
+        Decoupled from the caller's requested `quantile_levels` (issue #25): `'median'` always reads the
+        model's 0.5 quantile and `'mean'` always averages the 9 deciles `[0.1, ..., 0.9]`.
+        """
         if point_estimator not in ('mean', 'median'):
             raise ValueError(
                 f"Point estimator should be `'mean'` or `'median'`, received `{point_estimator}` instead"
             )
         if point_estimator == 'median':
-            if self._median_quantile_index in quantile_indices:
-                median_idx = quantile_indices.index(self._median_quantile_index)
-                return lambda x: x[..., median_idx : median_idx + 1]
-            warn(
-                f"Point estimator is `median` but `0.5` not in `quantile_levels`={quantile_levels}, "
-                "switch to `mean` estimator instead"
-            )
-        return lambda x: x.mean(-1, keepdim=True)
+            med = self._median_quantile_index
+            return lambda x: x[..., med : med + 1]
+        deciles = self._decile_indices
+        return lambda x: x[..., deciles].mean(-1, keepdim=True)
 
     @staticmethod
     def _resolve_device(device: torch.device | str | None) -> torch.device:
@@ -249,13 +261,17 @@ class TSICL:
         )
 
         def _extract_batch(series_c: torch.Tensor, covars_idx: torch.Tensor | None) -> torch.Tensor:
-            return self._run_forward(
+            z = self._run_forward(
                 series_c=series_c,
                 covariates=covars_idx,
                 setting=setting,
                 prediction_length=prediction_length,
                 return_latent_only=True,
-            ).cpu().detach()
+            )
+            # Encoder returns (B, C, M, D); extract the target channel tokens (index 0):
+            if z.ndim == 4:
+                z = z[:, 0]
+            return z.cpu().detach()
 
         return self._run_batched(
             inputs=inputs,
@@ -564,7 +580,7 @@ class TSICL:
     ) -> Tuple[torch.Tensor | List[torch.Tensor], torch.Tensor | List[torch.Tensor]]:
         """Shared inference driver for `forecast`, `impute`, and `impute_and_forecast`."""
         quantile_indices = self._get_quantile_indices(quantile_levels)
-        estimator = self._get_point_estimator(point_estimator, quantile_indices, quantile_levels)
+        estimator = self._get_point_estimator(point_estimator)
         self._validate_positive_int(batch_size, 'batch_size')
 
         inputs, covars, num_var = adapt_inputs(
@@ -574,9 +590,11 @@ class TSICL:
         )
 
         def _predict_one_batch(series_ctx: torch.Tensor, covar_ctx: torch.Tensor | None) -> torch.Tensor:
-            return batch_fn(series_ctx, covar_ctx)[..., quantile_indices].cpu().detach()
+            # Slice requested quantiles + decoupled point forecast on device (transfers Q + 1 cols instead of 99):
+            yhat = batch_fn(series_ctx, covar_ctx)
+            return torch.cat([yhat[..., quantile_indices], estimator(yhat)], dim=-1).cpu().detach()
 
-        quantiles = self._run_batched(
+        packed = self._run_batched(
             inputs=inputs,
             covars=covars,
             num_var=num_var,
@@ -587,13 +605,15 @@ class TSICL:
             preserve_batches=not denormalize or prediction_length > self.max_target_length,
         )
 
-        if isinstance(quantiles, list):
-            point_forecast = [estimator(x) for x in quantiles]
+        if isinstance(packed, list):
+            point_forecast = [x[..., -1:] for x in packed]
+            quantiles: torch.Tensor | List[torch.Tensor] = [x[..., :-1] for x in packed]
             if squeeze_output:
                 point_forecast = [x.squeeze() for x in point_forecast]
                 quantiles = [x.squeeze() for x in quantiles]
         else:
-            point_forecast = estimator(quantiles)
+            point_forecast = packed[..., -1:]
+            quantiles = packed[..., :-1]
             if squeeze_output:
                 point_forecast = point_forecast.squeeze()
                 quantiles = quantiles.squeeze()
@@ -710,7 +730,8 @@ class TSICL:
         assert sum_q is not None
         avg_q = sum_q / counts.to(sum_q.dtype).view(-1, 1, 1)
         if not denormalize:
-            scaler = CustomStandardScaler(dim=1, epsilon=1e-5)
+            min_std = CONSTANT_STD_TOL if self.constant_std_to_one else None
+            scaler = CustomStandardScaler(dim=1, epsilon=1e-5, min_std=min_std)
             scaler.fit(series_c[:, -max_c:])
             self.scaler = scaler
             avg_q = scaler.transform(avg_q)
@@ -777,7 +798,8 @@ class TSICL:
         if replace_by_gt:
             stacked = torch.where(missing.unsqueeze(-1), stacked, series_c.to(stacked.dtype))
         if not denormalize:
-            scaler = CustomStandardScaler(dim=1, epsilon=1e-5)
+            min_std = CONSTANT_STD_TOL if self.constant_std_to_one else None
+            scaler = CustomStandardScaler(dim=1, epsilon=1e-5, min_std=min_std)
             scaler.fit(series_c)
             self.scaler = scaler
             stacked = scaler.transform(stacked)
@@ -815,23 +837,24 @@ class TSICL:
         return_latent_only: bool = False,
         replace_by_gt: bool = False,
     ) -> torch.Tensor:
-        """Prepare task coordinates/covariates and run one TS-ICL forward pass."""
+        """Prepare task coordinates/covariates, detrend & normalize, and run one TS-ICL V2 forward pass."""
         bs, ctx_len, _ = series_c.shape
 
         if setting == 'forecasting':
-            grid = make_grid(self.max_context_length + self.max_target_length, num_samples=bs, device=series_c.device)
+            grid_len = self.max_context_length + self.max_target_length
+            grid = make_grid(grid_len, num_samples=bs, device=series_c.device)
             lookback_len = min(ctx_len, self._effective_context_length(context_length))
             start = self.max_context_length - lookback_len
             coords_c = grid[:, start : self.max_context_length]
+            coords_t = grid[:, self.max_context_length : self.max_context_length + prediction_length]
             query_coords = grid[:, start : self.max_context_length + prediction_length]
 
             if covariates is not None:
                 self._validate_forecast_covariate_length(covariates.shape[-2], ctx_len, prediction_length)
-                covar_c = covariates[..., ctx_len - lookback_len : ctx_len, :]
                 covar_all = covariates[..., ctx_len - lookback_len :, :]
                 coords_covar = query_coords if covariates.shape[-2] > ctx_len else coords_c
             else:
-                covar_c = covar_all = coords_covar = None
+                covar_all = coords_covar = None
 
             series_c = series_c[:, -lookback_len:]
             if series_c.isnan().all(dim=1).any():
@@ -843,10 +866,11 @@ class TSICL:
                 raise ValueError(
                     f"Target and covariate have different seq lengths {series_c.shape} vs {covariates.shape}"
                 )
-            grid = make_grid(self.max_context_length, num_samples=bs, device=series_c.device)
+            grid_len = self.max_context_length
+            grid = make_grid(grid_len, num_samples=bs, device=series_c.device)
             coords_c = grid[:, :ctx_len]
+            coords_t = coords_c
             query_coords = torch.cat([coords_c[:1], coords_c[:1]], dim=1).expand(bs, -1, -1)
-            covar_c = covariates
             covar_all = torch.cat([covariates, covariates], dim=-2) if covariates is not None else None
             coords_covar = query_coords if covariates is not None else None
 
@@ -855,21 +879,32 @@ class TSICL:
         if next(model.parameters()).device != series_c.device:
             model.to(series_c.device)
 
+        min_std = CONSTANT_STD_TOL if self.constant_std_to_one else None
+
+        # Optional conditional linear detrending (TimesFM-3 style), fitted on observed context:
+        detrender: LinearDetrender | None = None
+        series_c_in = series_c
+        if self.detrend_threshold is not None:
+            detrender = LinearDetrender(threshold=self.detrend_threshold)
+            detrender.fit(series_c, coords_c)
+            series_c_in = detrender.transform(series_c, coords_c)
+
         # Z-normalize context series on observed points only:
-        scaler = CustomStandardScaler(dim=1, epsilon=1e-5)
-        scaler.fit(series_c)
-        series_c_norm = scaler.transform(series_c)
+        scaler = CustomStandardScaler(dim=1, epsilon=1e-5, min_std=min_std)
+        scaler.fit(series_c_in)
+        series_c_norm = scaler.transform(series_c_in)
+
+        # Expose raw-context z-scaler when detrending is active (`self.scaler`, `denormalize=False`):
+        out_scaler = scaler
+        if detrender is not None:
+            out_scaler = CustomStandardScaler(dim=1, epsilon=1e-5, min_std=min_std)
+            out_scaler.fit(series_c)
 
         missing = torch.isnan(series_c[..., 0])
         context_mask = ~missing if missing.any() else None
 
-        # Z-normalize covariates using historical context `covar_c`:
-        series_covar = None
-        if covar_c is not None:
-            assert covar_all is not None
-            scaler_cov = CustomStandardScaler(dim=-2, epsilon=1e-7)
-            scaler_cov.fit(covar_c)
-            series_covar = scaler_cov.transform(covar_all)
+        # Z-normalize covariates across their full observed span (`[covar_c, covar_t]` for known, `covar_c` for past-only):
+        series_covar = znorm_nan(covar_all, min_std=min_std) if covar_all is not None else None
 
         out = model(
             series=series_c_norm,
@@ -880,15 +915,24 @@ class TSICL:
             mask=context_mask,
             undo_asinh_transform=True,
             return_latent_only=return_latent_only,
+            grid_len=grid_len,
         )
         if return_latent_only:
             return out
 
         if save_scaler:
-            self.scaler = scaler
-        if replace_by_gt:
-            out = torch.where(missing.unsqueeze(-1), out, series_c_norm.to(out.dtype))
-        if denormalize:
-            out = scaler.inv_transform(out)
+            self.scaler = out_scaler
+
+        if detrender is not None:
+            out = detrender.inv_transform(scaler.inv_transform(out), coords_t)
+            if replace_by_gt:
+                out = torch.where(missing.unsqueeze(-1), out, series_c.to(out.dtype))
+            if not denormalize:
+                out = out_scaler.transform(out)
+        else:
+            if replace_by_gt:
+                out = torch.where(missing.unsqueeze(-1), out, series_c_norm.to(out.dtype))
+            if denormalize:
+                out = scaler.inv_transform(out)
 
         return out
