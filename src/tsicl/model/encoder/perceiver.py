@@ -20,12 +20,12 @@ from .nerf import MultiScaleNeRFEncoding, NeRFEncoding
 
 
 class PerceiverEncoder(nn.Module):
-    """Perceiver-based time-series encoder with channel mixing and multi-scale decoding.
+    """Channel-independent Perceiver time-series encoder with multi-scale Fourier decoding (TS-ICL V2).
 
-    Compresses observed `(series, coords)` and optional covariates `(series_covar, coords_covar)`
-    into `num_latents` latent tokens via geometry + value cross-attention, processes latents with
-    weight-shared self-attention and channel cross-attention, and decodes localized features at
-    `target_coords` using multi-scale Fourier queries.
+    Compresses each channel's observed `(series, coords)` (target and optional covariates)
+    independently into `num_latents` latent tokens via geometry + value cross-attention,
+    refines latents with weight-shared self-attention, and decodes localized per-channel
+    features at `target_coords` using multi-scale Fourier queries + optional learned frequency tokens.
 
     Parameters
     ----------
@@ -36,14 +36,14 @@ class PerceiverEncoder(nn.Module):
     latent_dim : int, default=16
         Bottleneck dimension (`mean_fc` -> `lift_z`) before latent self-attention.
     depth : int, default=3
-        Number of weight-shared passes for pre-mix self-attention, channel cross-attention,
-        and post-mix self-attention.
+        Number of weight-shared passes in each latent self-attention stage (`layers_before_mixing`
+        and `layers_after_mixing`).
     latent_heads : int, default=8
         Number of attention heads in latent self-attention.
     latent_dim_head : int, default=64
         Per-head dimension in latent self-attention.
     cross_heads : int, default=8
-        Number of attention heads in geometry, value, channel, and decoder cross-attention.
+        Number of attention heads in geometry, value, and decoder cross-attention.
     cross_dim_head : int, default=64
         Per-head dimension in cross-attention blocks.
     max_pos_encoding_freq : int, default=4
@@ -54,6 +54,8 @@ class PerceiverEncoder(nn.Module):
         Log2 frequency bounds for each band of the multi-scale decoder queries.
     mlp_feature_dim : int, default=16
         Output feature dimension per scale from `decoder_cross_attn` (`out_dim = len(scales) * mlp_feature_dim`).
+    perc_freq_tokens : float, default=0.0
+        Fraction of `num_freq` appended as learnable frequency tokens per scale to decoder queries.
     """
 
     @staticmethod
@@ -102,6 +104,7 @@ class PerceiverEncoder(nn.Module):
         num_freq: int = 12,
         scales: Sequence[int] = (3, 4, 5),
         mlp_feature_dim: int = 16,
+        perc_freq_tokens: float = 0.0,
     ):
         super().__init__()
 
@@ -119,19 +122,24 @@ class PerceiverEncoder(nn.Module):
         self.cross_attend_geo = self._cross_block(hidden_dim, key_dim, key_dim, cross_heads, cross_dim_head)
         self.cross_attend_blocks = self._cross_block(hidden_dim, key_dim, hidden_dim, cross_heads, cross_dim_head)
 
-        # 3. Weight-shared latent processor (before mixing, channel mixing, after mixing):
+        # 3. Weight-shared latent processor (channel-independent self-attention):
         shared_latent_block = self._self_block(hidden_dim, latent_heads, latent_dim_head)
         self.layers_before_mixing = nn.ModuleList([shared_latent_block for _ in range(depth)])
         self.layers_after_mixing = nn.ModuleList([shared_latent_block for _ in range(depth)])
 
-        shared_channel_block = self._cross_block(
-            hidden_dim, hidden_dim, hidden_dim, cross_heads, cross_dim_head, norm_kv=False
+        # 4. Multi-scale cross-attention decoder (+ optional learnable frequency tokens):
+        self.pos_query = MultiScaleNeRFEncoding(
+            num_freqs_per_scale=num_freq,
+            scales=scales,
+            perc_freq_tokens=perc_freq_tokens,
         )
-        self.cross_attend_channels = nn.ModuleList([shared_channel_block for _ in range(depth)])
-
-        # 4. Multi-scale cross-attention decoder:
-        self.pos_query = MultiScaleNeRFEncoding(num_freqs_per_scale=num_freq, scales=scales)
         queries_dim = self.pos_query.out_dim_per_scale
+        if self.pos_query.add_freq_tokens:
+            self.freq_tokens = nn.Parameter(
+                torch.empty(len(scales) * self.pos_query.num_tokens_per_scale * 2)
+            )
+            nn.init.trunc_normal_(self.freq_tokens, std=0.02)
+
         self.decoder_cross_attn = PreNorm(
             queries_dim,
             Attention(
@@ -150,43 +158,30 @@ class PerceiverEncoder(nn.Module):
 
         self.out_dim = len(scales) * mlp_feature_dim
         self._bf16_supported = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+        self._process_latents_fn = self._process_latents
 
-    def _process_latents(self, x: torch.Tensor, b: int, c: int) -> torch.Tensor:
-        """Process latent tokens: bottleneck, pre-mix SA, channel cross-attention, post-mix SA.
+    def _process_latents(self, x: torch.Tensor) -> torch.Tensor:
+        """Process channel-independent latent tokens: bottleneck + weight-shared self-attention.
 
         Parameters
         ----------
         x : torch.Tensor
             Encoded latent tokens for target + covariates of shape `(B * C, M, hidden_dim)`.
-        b : int
-            Batch size.
-        c : int
-            Total channel count (`1 + num_covariates`).
 
         Returns
         -------
         torch.Tensor
-            Target latent tokens enriched with covariate information, shape `(B, M, hidden_dim)`.
+            Processed per-channel latent tokens of shape `(B * C, M, hidden_dim)`.
         """
         # Bottleneck compression (hidden_dim -> latent_dim -> hidden_dim):
         x = self.lift_z(self.mean_fc(x))
 
-        # 3a. Pre-mix self-attention: refine the M latents of each channel independently.
+        # Weight-shared self-attention passes across the M latent slots of each channel:
         for block in self.layers_before_mixing:
             attn, ff = cast(nn.ModuleList, block)
             x = attn(x) + x
             x = ff(x) + x
 
-        # 4. Channel mixing: for each latent slot m, target queries all channels [target, cov_1, ..., cov_{C-1}].
-        x = x.view(b, c, self.num_latents, -1).transpose(1, 2).reshape(b * self.num_latents, c, -1)
-        x_target = x[:, :1, :]  # (B * M, 1, D)
-        for block in self.cross_attend_channels:
-            attn, ff = cast(nn.ModuleList, block)
-            x_target = attn(x_target, k=x, v=x) + x_target
-            x_target = ff(x_target) + x_target
-        x = x_target.view(b, self.num_latents, -1)  # (B, M, D)
-
-        # 3b. Post-mix self-attention: refine the fused target latents across the M slots.
         for block in self.layers_after_mixing:
             attn, ff = cast(nn.ModuleList, block)
             x = attn(x) + x
@@ -361,8 +356,8 @@ class PerceiverEncoder(nn.Module):
         Returns
         -------
         torch.Tensor
-            `(B, num_latents, hidden_dim)` if `return_latent_only=True`, otherwise
-            `(B, T_out, len(scales), mlp_feature_dim)`.
+            `(B, C, num_latents, hidden_dim)` if `return_latent_only=True`, otherwise
+            `(B, C, T_out, len(scales), mlp_feature_dim)` where `C = 1 + C_cov`.
         """
         # Temporal attention gradients are sensitive to BF16 rounding of the encoded grid.
         use_bf16 = series.device.type == "cuda" and self._bf16_supported and not self.training
@@ -401,17 +396,28 @@ class PerceiverEncoder(nn.Module):
         else:
             k = self.pos_encoding(coords_all)  # (B * C, T, D_k)
 
-        # Compute multi-scale decoder queries in FP32 (deduplicated when stride(0) == 0 -> shape (B, T_out, S, D_q)):
+        # Compute multi-scale decoder queries in FP32 (+ optional learned frequency tokens).
+        # Broadcast across all B * C channels via stride(0) == 0 when target grids match so PreNorm + to_q run once.
         queries: torch.Tensor | None = None
         if not return_latent_only:
             tgt_coords = coords if target_coords is None else target_coords
-            if tgt_coords.shape[0] > 1 and tgt_coords.stride(0) == 0:
-                queries = self.pos_query(tgt_coords[:1]).expand(b, -1, -1, -1)
+            shared_tgt = (b == 1) or (tgt_coords.stride(0) == 0)
+            if shared_tgt:
+                q_single = self.pos_query(tgt_coords[:1])
+                if self.pos_query.add_freq_tokens:
+                    ft = self.freq_tokens.view(1, 1, len(self.pos_query.scales), -1).to(q_single.dtype)
+                    q_single = torch.cat((q_single, ft.expand(1, q_single.shape[1], -1, -1)), dim=-1)
+                queries = q_single.expand(b * c, -1, -1, -1)
             else:
                 queries = self.pos_query(tgt_coords)
+                if self.pos_query.add_freq_tokens:
+                    ft = self.freq_tokens.view(1, 1, len(self.pos_query.scales), -1).to(queries.dtype)
+                    queries = torch.cat((queries, ft.expand(b, queries.shape[1], -1, -1)), dim=-1)
+                if c > 1:
+                    queries = repeat(queries, "b t s q -> (b c) t s q", c=c)
 
         with torch.autocast(device_type=series.device.type, dtype=torch.bfloat16, enabled=use_bf16):
-            # 1/5 Geometry encoder (latents attend to timestamp grid) + 2/5 Value encoder (latents read values):
+            # 1/4 Geometry encoder (latents attend to timestamp grid) + 2/4 Value encoder (latents read values):
             if use_shared:
                 assert k_unique is not None
                 u = k_unique.shape[0]
@@ -441,13 +447,14 @@ class PerceiverEncoder(nn.Module):
 
             x = cross_ff(x) + x  # (B * C, M, D)
 
-            # 3/5 Latent self-attention + 4/5 Channel mixing -> fused target latents (B, M, D):
-            x = self._process_latents(x, b, c)
+            # 3/4 Channel-independent latent self-attention -> (B * C, M, D):
+            x = self._process_latents_fn(x)
             if return_latent_only:
-                return x.to(series.dtype)
+                return x.view(b, c, self.num_latents, -1).to(series.dtype)
 
-            # 5/5 Multi-scale decoder: query target timestamps against target latents -> (B, T_out, S, mlp_feature_dim):
+            # 4/4 Multi-scale decoder: query target timestamps against each channel's latents
+            # -> (B, C, T_out, S, mlp_feature_dim):
             assert queries is not None
             latents = self.decoder_cross_attn(queries, context=x)
 
-        return latents.to(series.dtype)
+        return latents.view(b, c, latents.shape[1], latents.shape[2], latents.shape[3]).to(series.dtype)

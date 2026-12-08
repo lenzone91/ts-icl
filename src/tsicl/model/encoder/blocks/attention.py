@@ -6,6 +6,31 @@ import torch.nn as nn
 from torch.nn import functional as F
 
 
+_SDPA_MAX_BATCH = 32_768
+
+
+def _sdpa_chunked(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    attn_mask: Optional[torch.Tensor] = None,
+    dropout_p: float = 0.0,
+) -> torch.Tensor:
+    """Run `F.scaled_dot_product_attention`, splitting dim 0 above CUDA's grid cap (`_SDPA_MAX_BATCH`)."""
+    batch = q.shape[0]
+    if batch <= _SDPA_MAX_BATCH:
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p)
+
+    chunks = []
+    for start in range(0, batch, _SDPA_MAX_BATCH):
+        stop = start + _SDPA_MAX_BATCH
+        k_part = k[start:stop] if k.shape[0] == batch else k
+        v_part = v[start:stop] if v.shape[0] == batch else v
+        m_part = attn_mask[start:stop] if (attn_mask is not None and attn_mask.shape[0] == batch) else attn_mask
+        chunks.append(F.scaled_dot_product_attention(q[start:stop], k_part, v_part, attn_mask=m_part, dropout_p=dropout_p))
+    return torch.cat(chunks, dim=0)
+
+
 def _sdpa(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -15,13 +40,13 @@ def _sdpa(
 ) -> torch.Tensor:
     """q: (B, H, N_q, D), k/v: (B, H, N_kv, D), mask: bool (B, N_kv) or (B, N_kv, 1) with True = keep."""
     if mask is None:
-        return F.scaled_dot_product_attention(q, k, v, dropout_p=dropout_p)
+        return _sdpa_chunked(q, k, v, dropout_p=dropout_p)
     # Reshape (B, ...) -> (B, 1, 1, N_kv) to broadcast across heads H and queries N_q:
     attn_mask = mask.bool().reshape(mask.shape[0], 1, 1, -1)
     # Guard fully-masked rows (e.g. all-NaN covariate channel) to prevent NaN from softmax(-inf):
     valid_rows = attn_mask.any(dim=-1, keepdim=True)
     safe_mask = attn_mask | ~valid_rows
-    out = F.scaled_dot_product_attention(q, k, v, attn_mask=safe_mask, dropout_p=dropout_p)
+    out = _sdpa_chunked(q, k, v, attn_mask=safe_mask, dropout_p=dropout_p)
     return out * valid_rows
 
 
@@ -51,6 +76,7 @@ class CrossAttention(nn.Module):
         heads: int = 8,
         dim_head: int = 64,
         dropout: float = 0.0,
+        out_bias: bool = True,
     ) -> None:
         """
         Parameters
@@ -67,6 +93,8 @@ class CrossAttention(nn.Module):
             Per-head dimension (`inner_dim = heads * dim_head`).
         dropout : float, default=0.0
             Attention and residual dropout probability.
+        out_bias : bool, default=True
+            Whether to include a bias term on the output projection `to_out`.
         """
         super().__init__()
 
@@ -77,7 +105,7 @@ class CrossAttention(nn.Module):
         self.to_q = nn.Linear(query_dim, inner_dim, bias=False)
         self.to_k = nn.Linear(key_dim, inner_dim, bias=False)
         self.to_v = nn.Linear(value_dim, inner_dim, bias=False)
-        self.to_out = nn.Linear(inner_dim, query_dim)
+        self.to_out = nn.Linear(inner_dim, query_dim, bias=out_bias)
 
         self.dropout = dropout
         self.resid_drop = nn.Dropout(dropout)
