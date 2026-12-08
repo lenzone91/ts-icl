@@ -868,3 +868,21 @@ def test_v2_rope_broadcast_and_dtype_modes():
     torch.testing.assert_close(out_bf16.float(), out_f32, atol=2e-2, rtol=2e-2)
 
 
+def test_v2_compile_preserves_state_dict_and_matches_eager():
+    torch.manual_seed(0)
+    eager = TSICL(model_path="tests/tsicl-dummy.ckpt", allow_auto_download=False, device="cpu", token_budget=None, compile=False)
+    state = {k: v.clone() for k, v in eager.forecaster.state_dict().items()}
+
+    compiled = TSICL(model_path="tests/tsicl-dummy.ckpt", allow_auto_download=False, device="cpu", token_budget=None, compile=True)
+    assert list(compiled.forecaster.state_dict().keys()) == list(state.keys())
+    compiled.forecaster.load_state_dict(state)
+
+    y = torch.randn(2, 16)
+    cov = torch.randn(2, 20, 2)
+    ep, eq = eager.forecast(y, covars=cov, prediction_length=4, tta="none", squeeze_output=False)
+    cp, cq = compiled.forecast(y, covars=cov, prediction_length=4, tta="none", squeeze_output=False)
+    torch.testing.assert_close(cp, ep, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(cq, eq, atol=1e-4, rtol=1e-4)
+
+
+

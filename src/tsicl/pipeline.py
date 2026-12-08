@@ -48,7 +48,7 @@ class TSICL:
         Whether to allow automatic download if the pretrained checkpoint cannot be found at the
         specified `model_path`.
 
-    checkpoint_version : str, default='tsicl-v1.ckpt'
+    checkpoint_version : str, default='tsicl-v2.ckpt'
         Specifies which version of the pre-trained model checkpoint to use when `model_path`
         is `None` or points to a non-existent file (and `allow_auto_download` is true).
         Checkpoints are downloaded from `hf_repo_id`.
@@ -57,8 +57,9 @@ class TSICL:
         Hugging Face Hub repository ID used to download pretrained checkpoints.
 
     compile : bool, default=False
-        If True, compiles the forecaster's ICL Transformer and its other hot paths
-        with dynamic shapes for repeated inference.
+        If True, compiles the forecaster's 2D ICL blocks (`VariableAttention` and
+        `MultiheadAttentionBlock`), rank-2 value fusion, and latent processor with
+        dynamic shapes (`torch.compile(..., dynamic=True)`).
 
     device : torch.device or str, optional, default=None
         Device used for inference (e.g. `'cuda'`, `'cuda:0'`, `'cpu'`).
@@ -141,7 +142,11 @@ class TSICL:
         self._decile_indices: List[int] = sorted({int(np.abs(grid_unit - d / 10.0).argmin()) for d in range(1, 10)})
 
         if self.compile:
-            # Compile the forecaster hot paths only (skip imputer, which is rarely invoked on short slices)
+            # Compile the forecaster's 2D ICL blocks in-place (preserves state_dict keys) and hot helpers:
+            for va in self.forecaster.tf_icl.var_attn:
+                va.compile(dynamic=True)
+            for block in self.forecaster.tf_icl.tf_icl.blocks:
+                block.compile(dynamic=True)
             self.forecaster.tf_icl._rank2_fuse_fn = torch.compile(
                 self.forecaster.tf_icl._rank2_fuse_core, dynamic=True
             )
