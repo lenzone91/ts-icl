@@ -34,6 +34,10 @@ dependencies = [
 # ---------------------------------------------------------------------------
 
 [project.optional-dependencies]
+classification = [
+    "aeon>=1.0",
+    "numba>=0.63.1",
+]
 bench = [
     "datasets<4.0",
     "fev>=0.7.0",
