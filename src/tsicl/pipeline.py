@@ -95,22 +95,72 @@ class TSICL:
         self._budgets: dict[str, int] = {}
 
         self._load_model()
+        self._init_runtime_attrs(
+            detrend_threshold=detrend_threshold,
+            constant_std_to_one=constant_std_to_one,
+        )
 
-        self.detrend_threshold: float | None = (
+    @classmethod
+    def from_config(
+        cls,
+        model_config: dict,
+        *,
+        forecaster_state_dict: dict | None = None,
+        imputer_state_dict: dict | None = None,
+        detrend_threshold: float | None | Literal["auto"] = "auto",
+        constant_std_to_one: bool | Literal["auto"] = "auto",
+        token_budget: int | Literal["auto"] | None = "auto",
+        compile: bool = False,
+        device: torch.device | str | None = None,
+    ) -> "TSICL":
+        """Build a ``TSICL`` pipeline directly from a Hydra ``model_config`` dict (e.g. from scratch)."""
+        obj = cls.__new__(cls)
+        obj.model_path = None
+        obj.allow_auto_download = False
+        obj.checkpoint_version = "from_config"
+        obj.hf_repo_id = ""
+        obj.compile = compile
+        obj.device = obj._resolve_device(device)
+
+        if token_budget not in (None, "auto") and (
+            isinstance(token_budget, bool) or not isinstance(token_budget, int) or token_budget <= 0
+        ):
+            raise ValueError(f"token_budget must be a positive int, 'auto', or None, received {token_budget!r}")
+        obj.token_budget = token_budget
+        obj._budgets = {}
+
+        checkpoint: dict = {"config": model_config}
+        if forecaster_state_dict is not None:
+            checkpoint["forecaster"] = forecaster_state_dict
+        if imputer_state_dict is not None:
+            checkpoint["imputer"] = imputer_state_dict
+        obj._init_from_checkpoint(checkpoint)
+        obj._init_runtime_attrs(
+            detrend_threshold=detrend_threshold,
+            constant_std_to_one=constant_std_to_one,
+        )
+        return obj
+
+    def _init_runtime_attrs(
+        self,
+        *,
+        detrend_threshold: float | None | Literal["auto"],
+        constant_std_to_one: bool | Literal["auto"],
+    ) -> None:
+        self.detrend_threshold = (
             getattr(self.forecaster, "detrend_threshold", None)
             if detrend_threshold == "auto"
             else detrend_threshold
         )
-        self.constant_std_to_one: bool = bool(
+        self.constant_std_to_one = bool(
             getattr(self.forecaster, "constant_std_to_one", False)
             if constant_std_to_one == "auto"
             else constant_std_to_one
         )
-
         # Classification / feature-extraction state (managed by `_feature_mode` and `classify`):
         self._feature_cache = None
-        self._query_last_only: bool = False
-        self._extracting_features: bool = False
+        self._query_last_only = False
+        self._extracting_features = False
 
     # ---------------
     # CORE UTILS
@@ -149,7 +199,10 @@ class TSICL:
             allow_auto_download=self.allow_auto_download,
             hf_repo_id=self.hf_repo_id,
         )
+        self._init_from_checkpoint(checkpoint)
 
+    def _init_from_checkpoint(self, checkpoint: dict) -> None:
+        """Instantiate forecaster/imputer from an in-memory checkpoint dict."""
         self.model_config = checkpoint["config"]
         self.max_context_length: int = self.model_config["max_context_len"]
         self.max_target_length: int = self.model_config["max_target_len"]
@@ -1112,6 +1165,202 @@ class TSICL:
         )
         return torch.cat([yhat_i, yhat_f], dim=1)
 
+    def _prepare_forward_inputs(
+        self,
+        series_c: torch.Tensor,
+        covariates: torch.Tensor | None,
+        setting: Literal['imputation', 'forecasting'],
+        prediction_length: int = 0,
+        context_length: int | None = None,
+        *,
+        target_fut: torch.Tensor | None = None,
+        coords_c: torch.Tensor | None = None,
+        query_coords: torch.Tensor | None = None,
+        coords_covar: torch.Tensor | None = None,
+    ) -> dict:
+        """Prepare coordinates, detrending, z-normalization, and masks shared by inference and training."""
+        bs, ctx_len, _ = series_c.shape
+
+        if setting == 'forecasting':
+            lookback_len = min(ctx_len, self._effective_context_length(context_length))
+            if coords_c is not None:
+                if query_coords is None:
+                    raise ValueError("`query_coords` must be provided whenever custom `coords_c` is passed.")
+                coords_c = coords_c[:, -lookback_len:]
+                query_coords = query_coords[:, ctx_len - lookback_len :]
+                coords_t = query_coords[:, lookback_len:]
+                grid_len = int(query_coords.shape[1])
+            else:
+                grid_len = self.max_context_length + self.max_target_length
+                grid = make_grid(grid_len, num_samples=bs, device=series_c.device)
+                start = self.max_context_length - lookback_len
+                coords_c = grid[:, start : self.max_context_length]
+                coords_t = grid[:, self.max_context_length : self.max_context_length + prediction_length]
+                query_coords = grid[:, start : self.max_context_length + prediction_length]
+
+            if covariates is not None:
+                self._validate_forecast_covariate_length(covariates.shape[-2], ctx_len, prediction_length)
+                covar_all = covariates[..., ctx_len - lookback_len :, :]
+                if coords_covar is not None:
+                    coords_covar = coords_covar[:, ctx_len - lookback_len :]
+                else:
+                    coords_covar = query_coords if covariates.shape[-2] > ctx_len else coords_c
+            else:
+                covar_all = coords_covar = None
+
+            series_c = series_c[:, -lookback_len:]
+            if series_c.isnan().all(dim=1).any():
+                raise ValueError(
+                    f"Context window of length {lookback_len} contains at least one sample with no observed values (all NaNs)."
+                )
+        else:
+            if covariates is not None and covariates.shape[-2] != ctx_len:
+                raise ValueError(
+                    f"Target and covariate have different seq lengths {series_c.shape} vs {covariates.shape}"
+                )
+            if coords_c is not None:
+                grid_len = int(coords_c.shape[1])
+                coords_t = coords_c
+                if query_coords is None:
+                    query_coords = torch.cat([coords_c, coords_c], dim=1)
+                covar_all = torch.cat([covariates, covariates], dim=-2) if covariates is not None else None
+                if covariates is not None and coords_covar is None:
+                    coords_covar = query_coords
+            else:
+                grid_len = self.max_context_length
+                grid = make_grid(grid_len, num_samples=bs, device=series_c.device)
+                coords_c = grid[:, :ctx_len]
+                if covariates is None and self._query_last_only:
+                    coords_t = coords_c[:, -1:]
+                    query_coords = torch.cat([coords_c[:1], coords_t[:1]], dim=1).expand(bs, -1, -1)
+                    covar_all = coords_covar = None
+                else:
+                    coords_t = coords_c
+                    query_coords = torch.cat([coords_c[:1], coords_c[:1]], dim=1).expand(bs, -1, -1)
+                    covar_all = torch.cat([covariates, covariates], dim=-2) if covariates is not None else None
+                    coords_covar = query_coords if covariates is not None else None
+
+        # Lazily move the active submodel to the batch device (keeps unused submodel off GPU):
+        model = self.imputer if setting == 'imputation' else self.forecaster
+        if next(model.parameters()).device != series_c.device:
+            model.to(series_c.device)
+
+        min_std = CONSTANT_STD_TOL if self.constant_std_to_one else None
+
+        # Optional conditional linear detrending (TimesFM-3 style), fitted on observed context:
+        detrender: LinearDetrender | None = None
+        series_c_in = series_c
+        target_fut_in = target_fut
+        if self.detrend_threshold is not None:
+            detrender = LinearDetrender(threshold=self.detrend_threshold)
+            detrender.fit(series_c, coords_c)
+            series_c_in = detrender.transform(series_c, coords_c)
+            if target_fut is not None:
+                target_fut_in = detrender.transform(target_fut, coords_t)
+
+        # Z-normalize context series on observed points only:
+        scaler = CustomStandardScaler(dim=1, epsilon=1e-5, min_std=min_std)
+        scaler.fit(series_c_in)
+        series_c_norm = scaler.transform(series_c_in)
+        y_target_norm = scaler.transform(target_fut_in) if target_fut_in is not None else None
+
+        # Expose raw-context z-scaler when detrending is active (`self.scaler`, `denormalize=False`):
+        out_scaler = scaler
+        if detrender is not None:
+            out_scaler = CustomStandardScaler(dim=1, epsilon=1e-5, min_std=min_std)
+            out_scaler.fit(series_c)
+
+        missing = torch.isnan(series_c[..., 0])
+        context_mask = ~missing if missing.any() else None
+
+        # Z-normalize covariates across their full observed span (`[covar_c, covar_t]` for known, `covar_c` for past-only):
+        series_covar = znorm_nan(covar_all, min_std=min_std) if covar_all is not None else None
+
+        return {
+            "model": model,
+            "series_c": series_c,
+            "series_c_norm": series_c_norm,
+            "y_target_norm": y_target_norm,
+            "coords_c": coords_c,
+            "coords_t": coords_t,
+            "query_coords": query_coords,
+            "series_covar": series_covar,
+            "coords_covar": coords_covar,
+            "context_mask": context_mask,
+            "missing": missing,
+            "grid_len": grid_len,
+            "scaler": scaler,
+            "out_scaler": out_scaler,
+            "detrender": detrender,
+        }
+
+    def forward_train(
+        self,
+        series_c: torch.Tensor,
+        target_fut: torch.Tensor,
+        covariates: torch.Tensor | None = None,
+        *,
+        coords_c: torch.Tensor | None = None,
+        query_coords: torch.Tensor | None = None,
+        coords_covar: torch.Tensor | None = None,
+        setting: Literal['imputation', 'forecasting'] = 'forecasting',
+        return_asinh: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Differentiable training forward pass sharing exact inference preprocessing.
+
+        Parameters
+        ----------
+        series_c : torch.Tensor
+            Raw context target values of shape `(B, T_ctx, 1)`. May contain `NaN`s.
+        target_fut : torch.Tensor
+            Raw ground-truth targets of shape `(B, T_q, 1)` (or `(B, T_ctx, 1)` for imputation).
+        covariates : torch.Tensor, optional
+            Raw covariates of shape `(B, C, T_cov, 1)` where `T_cov` is `T_ctx` (past-only)
+            or `T_ctx + T_q` (known-future / mixed). May contain `NaN`s.
+        coords_c, query_coords, coords_covar : torch.Tensor, optional
+            Custom continuous timestamps in `[0, 1]` (e.g. irregular grids). When omitted,
+            uses the pipeline's standard anchored `make_grid(...)`.
+        setting : {'forecasting', 'imputation'}, default='forecasting'
+            Selects `self.forecaster` or `self.imputer` and corresponding coordinate setup.
+        return_asinh : bool, default=True
+            When `True`, returns `(preds_asinh, asinh(y_target_norm))` for numerically stable
+            training in compressed `asinh` space. When `False`, returns `(sinh(preds), y_target_norm)`.
+
+        Returns
+        -------
+        tuple[torch.Tensor, torch.Tensor]
+            `(preds, y_target)` of shapes `(B, T_q, nb_quantiles)` and `(B, T_q, 1)`.
+        """
+        prediction_length = target_fut.shape[1] if setting == 'forecasting' else 0
+        with torch.no_grad():
+            prep = self._prepare_forward_inputs(
+                series_c=series_c,
+                covariates=covariates,
+                setting=setting,
+                prediction_length=prediction_length,
+                target_fut=target_fut,
+                coords_c=coords_c,
+                query_coords=query_coords,
+                coords_covar=coords_covar,
+            )
+
+        preds = prep["model"](
+            series=prep["series_c_norm"],
+            coords=prep["coords_c"],
+            target_coords=prep["query_coords"],
+            series_covar=prep["series_covar"],
+            coords_covar=prep["coords_covar"],
+            mask=prep["context_mask"],
+            undo_asinh_transform=not return_asinh,
+            grid_len=prep["grid_len"],
+            target_only=True,
+        )
+        y_target = prep["y_target_norm"]
+        assert y_target is not None
+        if return_asinh:
+            y_target = torch.asinh(y_target)
+        return preds, y_target
+
     def _run_forward(
         self,
         series_c: torch.Tensor,
@@ -1131,77 +1380,27 @@ class TSICL:
     ) -> torch.Tensor:
         """Prepare task coordinates/covariates, detrend & normalize, and run one TS-ICL V2 forward pass."""
         bs, ctx_len, _ = series_c.shape
-
-        if setting == 'forecasting':
-            grid_len = self.max_context_length + self.max_target_length
-            grid = make_grid(grid_len, num_samples=bs, device=series_c.device)
-            lookback_len = min(ctx_len, self._effective_context_length(context_length))
-            start = self.max_context_length - lookback_len
-            coords_c = grid[:, start : self.max_context_length]
-            coords_t = grid[:, self.max_context_length : self.max_context_length + prediction_length]
-            query_coords = grid[:, start : self.max_context_length + prediction_length]
-
-            if covariates is not None:
-                self._validate_forecast_covariate_length(covariates.shape[-2], ctx_len, prediction_length)
-                covar_all = covariates[..., ctx_len - lookback_len :, :]
-                coords_covar = query_coords if covariates.shape[-2] > ctx_len else coords_c
-            else:
-                covar_all = coords_covar = None
-
-            series_c = series_c[:, -lookback_len:]
-            if series_c.isnan().all(dim=1).any():
-                raise ValueError(
-                    f"Context window of length {lookback_len} contains at least one sample with no observed values (all NaNs)."
-                )
-        else:
-            if covariates is not None and covariates.shape[-2] != ctx_len:
-                raise ValueError(
-                    f"Target and covariate have different seq lengths {series_c.shape} vs {covariates.shape}"
-                )
-            grid_len = self.max_context_length
-            grid = make_grid(grid_len, num_samples=bs, device=series_c.device)
-            coords_c = grid[:, :ctx_len]
-            if covariates is None and self._query_last_only:
-                coords_t = coords_c[:, -1:]
-                query_coords = torch.cat([coords_c[:1], coords_t[:1]], dim=1).expand(bs, -1, -1)
-                covar_all = coords_covar = None
-            else:
-                coords_t = coords_c
-                query_coords = torch.cat([coords_c[:1], coords_c[:1]], dim=1).expand(bs, -1, -1)
-                covar_all = torch.cat([covariates, covariates], dim=-2) if covariates is not None else None
-                coords_covar = query_coords if covariates is not None else None
-
-        # Lazily move the active submodel to the batch device (keeps unused submodel off GPU):
-        model = self.imputer if setting == 'imputation' else self.forecaster
-        if next(model.parameters()).device != series_c.device:
-            model.to(series_c.device)
-
-        min_std = CONSTANT_STD_TOL if self.constant_std_to_one else None
-
-        # Optional conditional linear detrending (TimesFM-3 style), fitted on observed context:
-        detrender: LinearDetrender | None = None
-        series_c_in = series_c
-        if self.detrend_threshold is not None:
-            detrender = LinearDetrender(threshold=self.detrend_threshold)
-            detrender.fit(series_c, coords_c)
-            series_c_in = detrender.transform(series_c, coords_c)
-
-        # Z-normalize context series on observed points only:
-        scaler = CustomStandardScaler(dim=1, epsilon=1e-5, min_std=min_std)
-        scaler.fit(series_c_in)
-        series_c_norm = scaler.transform(series_c_in)
-
-        # Expose raw-context z-scaler when detrending is active (`self.scaler`, `denormalize=False`):
-        out_scaler = scaler
-        if detrender is not None:
-            out_scaler = CustomStandardScaler(dim=1, epsilon=1e-5, min_std=min_std)
-            out_scaler.fit(series_c)
-
-        missing = torch.isnan(series_c[..., 0])
-        context_mask = ~missing if missing.any() else None
-
-        # Z-normalize covariates across their full observed span (`[covar_c, covar_t]` for known, `covar_c` for past-only):
-        series_covar = znorm_nan(covar_all, min_std=min_std) if covar_all is not None else None
+        prep = self._prepare_forward_inputs(
+            series_c=series_c,
+            covariates=covariates,
+            setting=setting,
+            prediction_length=prediction_length,
+            context_length=context_length,
+        )
+        model = prep["model"]
+        series_c = prep["series_c"]
+        series_c_norm = prep["series_c_norm"]
+        coords_c = prep["coords_c"]
+        coords_t = prep["coords_t"]
+        query_coords = prep["query_coords"]
+        series_covar = prep["series_covar"]
+        coords_covar = prep["coords_covar"]
+        context_mask = prep["context_mask"]
+        missing = prep["missing"]
+        grid_len = prep["grid_len"]
+        scaler = prep["scaler"]
+        out_scaler = prep["out_scaler"]
+        detrender = prep["detrender"]
 
         # Sign-flip TTA: run [+x, -x] (and [+cov, -cov]) in one batch while preserving stride(0) == 0 on coords.
         # Since detrending and z-normalization are odd functions, negating normalized tensors is exact.
