@@ -74,6 +74,33 @@ class TSICL:
 
         self._load_model()
 
+    @classmethod
+    def from_config(
+        cls,
+        model_config: dict,
+        *,
+        forecaster_state_dict: dict | None = None,
+        imputer_state_dict: dict | None = None,
+        compile: bool = False,
+        device: torch.device | str | None = None,
+    ) -> "TSICL":
+        """Build a ``TSICL`` pipeline directly from a Hydra ``model_config`` dict (e.g. from scratch)."""
+        obj = cls.__new__(cls)
+        obj.model_path = None
+        obj.allow_auto_download = False
+        obj.checkpoint_version = "from_config"
+        obj.hf_repo_id = ""
+        obj.compile = compile
+        obj.device = obj._resolve_device(device)
+
+        checkpoint: dict = {"config": model_config}
+        if forecaster_state_dict is not None:
+            checkpoint["forecaster"] = forecaster_state_dict
+        if imputer_state_dict is not None:
+            checkpoint["imputer"] = imputer_state_dict
+        obj._init_from_checkpoint(checkpoint)
+        return obj
+
     # ---------------
     # CORE UTILS
     # ---------------
@@ -86,7 +113,10 @@ class TSICL:
             allow_auto_download=self.allow_auto_download,
             hf_repo_id=self.hf_repo_id,
         )
+        self._init_from_checkpoint(checkpoint)
 
+    def _init_from_checkpoint(self, checkpoint: dict) -> None:
+        """Instantiate forecaster/imputer from an in-memory checkpoint dict."""
         self.model_config = checkpoint["config"]
         self.max_context_length: int = self.model_config["max_context_len"]
         self.max_target_length: int = self.model_config["max_target_len"]
@@ -803,33 +833,43 @@ class TSICL:
         yhat_f = self._rollout_f(series_c, covariates, prediction_length, denormalize)
         return torch.cat([yhat_i, yhat_f], dim=1)
 
-    def _run_forward(
+    def _prepare_forward_inputs(
         self,
         series_c: torch.Tensor,
         covariates: torch.Tensor | None,
         setting: Literal['imputation', 'forecasting'],
         prediction_length: int = 0,
         context_length: int | None = None,
-        denormalize: bool = False,
-        save_scaler: bool = False,
-        return_latent_only: bool = False,
-        replace_by_gt: bool = False,
-    ) -> torch.Tensor:
-        """Prepare task coordinates/covariates and run one TS-ICL forward pass."""
+        *,
+        target_fut: torch.Tensor | None = None,
+        coords_c: torch.Tensor | None = None,
+        query_coords: torch.Tensor | None = None,
+        coords_covar: torch.Tensor | None = None,
+    ) -> dict:
+        """Prepare coordinates, z-normalization, and masks shared by inference and training."""
         bs, ctx_len, _ = series_c.shape
 
         if setting == 'forecasting':
-            grid = make_grid(self.max_context_length + self.max_target_length, num_samples=bs, device=series_c.device)
             lookback_len = min(ctx_len, self._effective_context_length(context_length))
-            start = self.max_context_length - lookback_len
-            coords_c = grid[:, start : self.max_context_length]
-            query_coords = grid[:, start : self.max_context_length + prediction_length]
+            if coords_c is not None:
+                if query_coords is None:
+                    raise ValueError("`query_coords` must be provided whenever custom `coords_c` is passed.")
+                coords_c = coords_c[:, -lookback_len:]
+                query_coords = query_coords[:, ctx_len - lookback_len :]
+            else:
+                grid = make_grid(self.max_context_length + self.max_target_length, num_samples=bs, device=series_c.device)
+                start = self.max_context_length - lookback_len
+                coords_c = grid[:, start : self.max_context_length]
+                query_coords = grid[:, start : self.max_context_length + prediction_length]
 
             if covariates is not None:
                 self._validate_forecast_covariate_length(covariates.shape[-2], ctx_len, prediction_length)
                 covar_c = covariates[..., ctx_len - lookback_len : ctx_len, :]
                 covar_all = covariates[..., ctx_len - lookback_len :, :]
-                coords_covar = query_coords if covariates.shape[-2] > ctx_len else coords_c
+                if coords_covar is not None:
+                    coords_covar = coords_covar[:, ctx_len - lookback_len :]
+                else:
+                    coords_covar = query_coords if covariates.shape[-2] > ctx_len else coords_c
             else:
                 covar_c = covar_all = coords_covar = None
 
@@ -843,12 +883,20 @@ class TSICL:
                 raise ValueError(
                     f"Target and covariate have different seq lengths {series_c.shape} vs {covariates.shape}"
                 )
-            grid = make_grid(self.max_context_length, num_samples=bs, device=series_c.device)
-            coords_c = grid[:, :ctx_len]
-            query_coords = torch.cat([coords_c[:1], coords_c[:1]], dim=1).expand(bs, -1, -1)
-            covar_c = covariates
-            covar_all = torch.cat([covariates, covariates], dim=-2) if covariates is not None else None
-            coords_covar = query_coords if covariates is not None else None
+            if coords_c is not None:
+                if query_coords is None:
+                    query_coords = torch.cat([coords_c, coords_c], dim=1)
+                covar_c = covariates
+                covar_all = torch.cat([covariates, covariates], dim=-2) if covariates is not None else None
+                if covariates is not None and coords_covar is None:
+                    coords_covar = query_coords
+            else:
+                grid = make_grid(self.max_context_length, num_samples=bs, device=series_c.device)
+                coords_c = grid[:, :ctx_len]
+                query_coords = torch.cat([coords_c[:1], coords_c[:1]], dim=1).expand(bs, -1, -1)
+                covar_c = covariates
+                covar_all = torch.cat([covariates, covariates], dim=-2) if covariates is not None else None
+                coords_covar = query_coords if covariates is not None else None
 
         # Lazily move the active submodel to the batch device (keeps unused submodel off GPU):
         model = self.imputer if setting == 'imputation' else self.forecaster
@@ -859,35 +907,149 @@ class TSICL:
         scaler = CustomStandardScaler(dim=1, epsilon=1e-5)
         scaler.fit(series_c)
         series_c_norm = scaler.transform(series_c)
+        y_target_norm = scaler.transform(target_fut) if target_fut is not None else None
 
         missing = torch.isnan(series_c[..., 0])
         context_mask = ~missing if missing.any() else None
 
         # Z-normalize covariates using historical context `covar_c`:
         series_covar = None
+        covariate_observed = None
+        covariates_complete = None
         if covar_c is not None:
             assert covar_all is not None
             scaler_cov = CustomStandardScaler(dim=-2, epsilon=1e-7)
             scaler_cov.fit(covar_c)
             series_covar = scaler_cov.transform(covar_all)
+            cov_missing = torch.isnan(series_covar[..., 0])
+            if cov_missing.any():
+                covariate_observed = ~cov_missing
+            else:
+                covariates_complete = True
 
-        out = model(
-            series=series_c_norm,
-            coords=coords_c,
-            target_coords=query_coords,
-            series_covar=series_covar,
-            coords_covar=coords_covar,
-            mask=context_mask,
+        return {
+            "model": model,
+            "series_c": series_c,
+            "series_c_norm": series_c_norm,
+            "y_target_norm": y_target_norm,
+            "coords_c": coords_c,
+            "query_coords": query_coords,
+            "series_covar": series_covar,
+            "coords_covar": coords_covar,
+            "context_mask": context_mask,
+            "missing": missing,
+            "scaler": scaler,
+            "covariate_observed": covariate_observed,
+            "covariates_complete": covariates_complete,
+        }
+
+    def forward_train(
+        self,
+        series_c: torch.Tensor,
+        target_fut: torch.Tensor,
+        covariates: torch.Tensor | None = None,
+        *,
+        coords_c: torch.Tensor | None = None,
+        query_coords: torch.Tensor | None = None,
+        coords_covar: torch.Tensor | None = None,
+        setting: Literal['imputation', 'forecasting'] = 'forecasting',
+        return_asinh: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Differentiable training forward pass sharing exact inference preprocessing.
+
+        Parameters
+        ----------
+        series_c : torch.Tensor
+            Raw context target values of shape `(B, T_ctx, 1)`. May contain `NaN`s.
+        target_fut : torch.Tensor
+            Raw ground-truth targets of shape `(B, T_q, 1)` (or `(B, T_ctx, 1)` for imputation).
+        covariates : torch.Tensor, optional
+            Raw covariates of shape `(B, C, T_cov, 1)` where `T_cov` is `T_ctx` (past-only)
+            or `T_ctx + T_q` (known-future / mixed). May contain `NaN`s.
+        coords_c, query_coords, coords_covar : torch.Tensor, optional
+            Custom continuous timestamps in `[0, 1]` (e.g. irregular grids). When omitted,
+            uses the pipeline's standard anchored `make_grid(...)`.
+        setting : {'forecasting', 'imputation'}, default='forecasting'
+            Selects `self.forecaster` or `self.imputer` and corresponding coordinate setup.
+        return_asinh : bool, default=True
+            When `True`, returns `(preds_asinh, asinh(y_target_norm))` for numerically stable
+            training in compressed `asinh` space. When `False`, returns `(sinh(preds), y_target_norm)`.
+
+        Returns
+        -------
+        tuple[torch.Tensor, torch.Tensor]
+            `(preds, y_target)` of shapes `(B, T_q, nb_quantiles)` and `(B, T_q, 1)`.
+        """
+        prediction_length = target_fut.shape[1] if setting == 'forecasting' else 0
+        with torch.no_grad():
+            prep = self._prepare_forward_inputs(
+                series_c=series_c,
+                covariates=covariates,
+                setting=setting,
+                prediction_length=prediction_length,
+                target_fut=target_fut,
+                coords_c=coords_c,
+                query_coords=query_coords,
+                coords_covar=coords_covar,
+            )
+
+        preds = prep["model"](
+            series=prep["series_c_norm"],
+            coords=prep["coords_c"],
+            target_coords=prep["query_coords"],
+            series_covar=prep["series_covar"],
+            coords_covar=prep["coords_covar"],
+            mask=prep["context_mask"],
+            undo_asinh_transform=not return_asinh,
+            covariate_observed=prep["covariate_observed"],
+            covariates_complete=prep["covariates_complete"],
+        )
+        y_target = prep["y_target_norm"]
+        assert y_target is not None
+        if return_asinh:
+            y_target = torch.asinh(y_target)
+        return preds, y_target
+
+    def _run_forward(
+        self,
+        series_c: torch.Tensor,
+        covariates: torch.Tensor | None,
+        setting: Literal['imputation', 'forecasting'],
+        prediction_length: int = 0,
+        context_length: int | None = None,
+        denormalize: bool = False,
+        save_scaler: bool = False,
+        return_latent_only: bool = False,
+        replace_by_gt: bool = False,
+    ) -> torch.Tensor:
+        """Prepare task coordinates/covariates and run one TS-ICL forward pass."""
+        prep = self._prepare_forward_inputs(
+            series_c=series_c,
+            covariates=covariates,
+            setting=setting,
+            prediction_length=prediction_length,
+            context_length=context_length,
+        )
+        out = prep["model"](
+            series=prep["series_c_norm"],
+            coords=prep["coords_c"],
+            target_coords=prep["query_coords"],
+            series_covar=prep["series_covar"],
+            coords_covar=prep["coords_covar"],
+            mask=prep["context_mask"],
             undo_asinh_transform=True,
             return_latent_only=return_latent_only,
+            covariate_observed=prep["covariate_observed"],
+            covariates_complete=prep["covariates_complete"],
         )
         if return_latent_only:
             return out
 
+        scaler = prep["scaler"]
         if save_scaler:
             self.scaler = scaler
         if replace_by_gt:
-            out = torch.where(missing.unsqueeze(-1), out, series_c_norm.to(out.dtype))
+            out = torch.where(prep["missing"].unsqueeze(-1), out, prep["series_c_norm"].to(out.dtype))
         if denormalize:
             out = scaler.inv_transform(out)
 
