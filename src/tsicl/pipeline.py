@@ -1,4 +1,6 @@
 from collections import defaultdict
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, List, Literal, Sequence, Tuple
 from warnings import warn
@@ -105,9 +107,39 @@ class TSICL:
             else constant_std_to_one
         )
 
+        # Classification / feature-extraction state (managed by `_feature_mode` and `classify`):
+        self._feature_cache = None
+        self._query_last_only: bool = False
+        self._extracting_features: bool = False
+
     # ---------------
     # CORE UTILS
     # ---------------
+
+    @contextmanager
+    def _feature_mode(
+        self,
+        query_last_only: bool = True,
+        device: torch.device | str | None = None,
+    ) -> Generator[None, None, None]:
+        """Configure the imputer as a feature extractor (`extract_features`, `classify`), restored on exit.
+
+        - Disables linear detrending so trend classes are preserved.
+        - With `query_last_only=True` on univariate series, queries only the last grid point (context
+          tokens never attend to queries, halving token count with identical context features).
+        - Disables `target_only` on block 12 and the output head so hooks see all `T` context tokens.
+        - Temporarily switches `self.device` when `device` is given.
+        """
+        saved = self.detrend_threshold, self._query_last_only, self._extracting_features, self.device
+        self.detrend_threshold = None
+        self._query_last_only = bool(query_last_only)
+        self._extracting_features = True
+        if device is not None:
+            self.device = self._resolve_device(device)
+        try:
+            yield
+        finally:
+            self.detrend_threshold, self._query_last_only, self._extracting_features, self.device = saved
 
     def _load_model(self) -> None:
         """Load the checkpoint, instantiate forecaster/imputer, and restore weights."""
@@ -566,6 +598,73 @@ class TSICL:
             squeeze_output=squeeze_output,
             token_mult=2 if (imp_opts[2] or fc_opts[2]) else 1,
         )
+
+    def extract_features(
+        self,
+        inputs,
+        multivariate: Literal['cov', 'ind'] = 'cov',
+        max_cov: int = 24,
+        max_len: int | None = None,
+        device: torch.device | str | None = None,
+    ):
+        """Extract multi-depth pooled feature blocks (`G`, `P`, `A`, `LAST`) from the frozen imputer."""
+        from .classification import TSICLFeatureExtractor
+
+        extractor = TSICLFeatureExtractor(
+            self,
+            device=device,
+            mode=multivariate,
+            max_cov=max_cov,
+            max_len=max_len,
+        )
+        return extractor.fit_transform(inputs)
+
+    def classify(
+        self,
+        train_inputs,
+        train_labels,
+        test_inputs,
+        variant: Literal['auto', 'combined', 'last'] | List[str] = 'auto',
+        multivariate: Literal['cov', 'ind'] = 'cov',
+        max_cov: int = 24,
+        max_len: int | None = None,
+        return_scores: bool = False,
+        return_info: bool = False,
+        device: torch.device | str | None = None,
+        random_state: int = 0,
+        cache_gb: float | None = 4.0,
+        stream_above_gb: float | None = 8.0,
+    ):
+        """Classify time series with the frozen V2 imputer and exact-LOO kernel ridge (no training)."""
+        from .classification import classify as _classify
+
+        results = _classify(
+            self,
+            train_inputs,
+            train_labels,
+            test_inputs,
+            variant=variant,
+            multivariate=multivariate,
+            max_cov=max_cov,
+            max_len=max_len,
+            device=device,
+            random_state=random_state,
+            cache_gb=cache_gb,
+            stream_above_gb=stream_above_gb,
+        )
+
+        def _pack(labels, scores, info):
+            out = (labels,) + ((scores,) if return_scores else ()) + ((info,) if return_info else ())
+            return out if len(out) > 1 else labels
+
+        if isinstance(variant, str):
+            return _pack(*results[variant])
+        return {v: _pack(*r) for v, r in results.items()}
+
+    def clear_feature_cache(self) -> None:
+        """Empty the host-memory feature cache populated by `classify`."""
+        if self._feature_cache is not None:
+            self._feature_cache.clear()
 
     # ---------------
     # FORWARD PASS
@@ -1062,10 +1161,15 @@ class TSICL:
             grid_len = self.max_context_length
             grid = make_grid(grid_len, num_samples=bs, device=series_c.device)
             coords_c = grid[:, :ctx_len]
-            coords_t = coords_c
-            query_coords = torch.cat([coords_c[:1], coords_c[:1]], dim=1).expand(bs, -1, -1)
-            covar_all = torch.cat([covariates, covariates], dim=-2) if covariates is not None else None
-            coords_covar = query_coords if covariates is not None else None
+            if covariates is None and self._query_last_only:
+                coords_t = coords_c[:, -1:]
+                query_coords = torch.cat([coords_c[:1], coords_t[:1]], dim=1).expand(bs, -1, -1)
+                covar_all = coords_covar = None
+            else:
+                coords_t = coords_c
+                query_coords = torch.cat([coords_c[:1], coords_c[:1]], dim=1).expand(bs, -1, -1)
+                covar_all = torch.cat([covariates, covariates], dim=-2) if covariates is not None else None
+                coords_covar = query_coords if covariates is not None else None
 
         # Lazily move the active submodel to the batch device (keeps unused submodel off GPU):
         model = self.imputer if setting == 'imputation' else self.forecaster
@@ -1128,9 +1232,12 @@ class TSICL:
             undo_asinh_transform=True,
             return_latent_only=return_latent_only,
             grid_len=grid_len,
+            target_only=not self._extracting_features,
         )
         if return_latent_only:
             return out
+        if self._extracting_features:
+            out = out[:, ctx_len:]
 
         if save_scaler:
             self.scaler = out_scaler

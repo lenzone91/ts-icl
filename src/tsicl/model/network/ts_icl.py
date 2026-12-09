@@ -62,6 +62,7 @@ class TSICLNetwork(nn.Module):
         undo_asinh_transform: bool = True,
         return_latent_only: bool = False,
         grid_len: int | None = None,
+        target_only: bool = True,
         *,
         covariate_observed: torch.Tensor | None = None,
         covariates_complete: bool | None = None,
@@ -152,7 +153,8 @@ class TSICLNetwork(nn.Module):
             y_cov=series_covar,
             context_mask=mask,
             pos=pos,
-        )  # (B, T_q, nb_quantiles)
+            target_only=target_only,
+        )  # (B, T_q, nb_quantiles) or (B, T_ctx + T_q, nb_quantiles) when target_only=False
 
         if undo_asinh_transform:
             out = torch.sinh(out)
