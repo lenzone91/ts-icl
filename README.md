@@ -20,6 +20,9 @@ The model returns its raw quantiles in `asinh` space and the forecast pipeline
 sorts them and restores the data scale. Optional inference augmentations can
 be applied by the caller.
 
+Inference uses `batch_size` by default. Pass an explicit `token_budget` to
+limit batch size based on the number of time points and channels.
+
 ## Run locally
 
 ```bash

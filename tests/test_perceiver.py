@@ -83,3 +83,17 @@ def test_official_ragged_formats_and_long_horizon(tmp_path, model):
         _, expected = pipe.forecast(y, covars=y, prediction_length=12, squeeze_output=False)
         torch.testing.assert_close(pred, expected[0])
         assert pred.shape == (1, 12, 9)
+
+
+def test_forecast_budget_is_optional(model):
+    history = torch.randn(3, 20)
+    batches = []
+    hook = model.register_forward_pre_hook(lambda module, args: batches.append(args[0].shape[0]))
+    try:
+        TSICL.from_model(model, device="cpu").forecast(history, prediction_length=4, batch_size=3)
+        assert batches == [3]
+        batches.clear()
+        TSICL.from_model(model, device="cpu", token_budget=48).forecast(history, prediction_length=4, batch_size=3)
+        assert batches == [2, 1]
+    finally:
+        hook.remove()

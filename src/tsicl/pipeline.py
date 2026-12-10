@@ -43,7 +43,7 @@ class TSICL:
         model_path: str | Path,
         *,
         device: torch.device | str | None = None,
-        token_budget: int | Literal["auto"] | None = "auto",
+        token_budget: int | None = None,
     ) -> None:
         checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
         arch = (checkpoint.get("extra") or {}).get("arch")
@@ -61,7 +61,7 @@ class TSICL:
         model: Perceiver,
         *,
         device: torch.device | str | None = None,
-        token_budget: int | Literal["auto"] | None = "auto",
+        token_budget: int | None = None,
     ) -> TSICL:
         """Attach the forecast pipeline to an existing model."""
         pipeline = cls.__new__(cls)
@@ -76,7 +76,7 @@ class TSICL:
         self,
         model: Perceiver,
         device: torch.device | str | None,
-        token_budget: int | Literal["auto"] | None,
+        token_budget: int | None,
     ) -> None:
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.max_context_length = model.cfg.max_context_length
@@ -84,7 +84,7 @@ class TSICL:
         self._positive_int(self.max_context_length, "max_context_length")
         self._positive_int(self.max_target_length, "max_target_length")
         self.forecaster = model.to(self.device)
-        self.token_budget = 160_000 if token_budget == "auto" else token_budget
+        self.token_budget = token_budget
         if self.token_budget is not None:
             self._positive_int(self.token_budget, "token_budget")
         grid = np.linspace(model.start_quantile, model.end_quantile, model.nb_quantiles)
