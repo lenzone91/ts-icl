@@ -940,16 +940,11 @@ class ValueSpaceFunctionalBranchV2(nn.Module):
         ctx_obs: torch.Tensor,
         cov_fut: torch.Tensor,
         fut_obs: torch.Tensor,
-        is_imputation: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         B, C, T_ctx, _ = cov_ctx.shape
         H = cov_fut.shape[2]
-        if is_imputation:
-            x_all = cov_ctx.squeeze(-1).reshape(B * C, 1, T_ctx).float()
-            o_all = ctx_obs.reshape(B * C, 1, T_ctx).float()
-        else:
-            x_all = torch.cat([cov_ctx, cov_fut], dim=2).squeeze(-1).reshape(B * C, 1, T_ctx + H).float()
-            o_all = torch.cat([ctx_obs, fut_obs], dim=2).reshape(B * C, 1, T_ctx + H).float()
+        x_all = torch.cat([cov_ctx, cov_fut], dim=2).squeeze(-1).reshape(B * C, 1, T_ctx + H).float()
+        o_all = torch.cat([ctx_obs, fut_obs], dim=2).reshape(B * C, 1, T_ctx + H).float()
         x_all = x_all * o_all
 
         def _lag(arr: torch.Tensor, mask_a: torch.Tensor, k: int) -> torch.Tensor:
@@ -974,8 +969,6 @@ class ValueSpaceFunctionalBranchV2(nn.Module):
 
         feats = torch.cat([x_all, dx1, dx6, dx_lead, ema6, ema24], dim=1).transpose(1, 2).clamp(-10.0, 10.0)
         feats_t = feats.to(cov_ctx.dtype)
-        if is_imputation:
-            return feats_t, feats_t
         return feats_t[:, :T_ctx], feats_t[:, T_ctx:]
 
     def _xattn_encode(
@@ -1048,7 +1041,6 @@ class ValueSpaceFunctionalBranchV2(nn.Module):
         cov_fut_asinh: torch.Tensor,
         tgt_mask: torch.Tensor | None = None,
         t_step_ctx: torch.Tensor | None = None,
-        is_imputation: bool = False,
     ) -> torch.Tensor:
         """Fuse temporal, sharp-kernel, residual-bound covariate functions into `q_target (B, T_q, D)`."""
         B, C, T_ctx, _ = cov_ctx_asinh.shape
@@ -1063,7 +1055,7 @@ class ValueSpaceFunctionalBranchV2(nn.Module):
         c_fut_safe = torch.where(fut_obs.unsqueeze(-1), cov_fut_asinh, torch.zeros_like(cov_fut_asinh))
 
         f_ctx, f_fut = self._extract_temporal_cov_feats(
-            c_ctx_safe, ctx_obs, c_fut_safe, fut_obs, is_imputation=is_imputation
+            c_ctx_safe, ctx_obs, c_fut_safe, fut_obs
         )
 
         c_ctx_flat = c_ctx_safe.reshape(B * C, T_ctx, 1)
@@ -1228,33 +1220,26 @@ class SpecializedLatentPerceiverV332(nn.Module):
         self,
         series: torch.Tensor,
         coords: torch.Tensor,
-        target_coords: torch.Tensor,
+        future_coords: torch.Tensor,
+        *,
+        mask: torch.Tensor,
         series_covar: torch.Tensor | None = None,
-        coords_covar: torch.Tensor | None = None,
-        mask: torch.Tensor | None = None,
-        undo_asinh_transform: bool = True,
-        return_latent_only: bool = False,
     ) -> torch.Tensor:
-        del coords_covar
-        B, T_ctx, _ = series.shape
-        T_q = target_coords.shape[1]
-        D = self.cfg.d_model
+        """Predict raw asinh quantiles for the prepared future grid (B, H, 1).
 
-        if mask is not None:
-            mask = mask.bool().reshape(B, T_ctx)
-            series = torch.where(mask.unsqueeze(-1), series, torch.zeros_like(series))
-        else:
-            missing = ~torch.isfinite(series[..., 0])
-            if missing.any():
-                mask = ~missing
-                series = torch.where(mask.unsqueeze(-1), series, torch.zeros_like(series))
+        The pipeline supplies normalized target history, a boolean observation
+        mask (B, T) and zeros at masked target positions. Aligned covariates
+        have T past-only values or T + H known or mixed values.
+        """
+        B, T_ctx, _ = series.shape
+        T_q = future_coords.shape[1]
+        D = self.cfg.d_model
 
         y_asinh = torch.asinh(series)
         tgt_val = self.val_enc(y_asinh) + self.role_emb[0]
-        if mask is not None:
-            tgt_val = tgt_val * mask.unsqueeze(-1).to(tgt_val.dtype)
+        tgt_val = tgt_val * mask.unsqueeze(-1).to(tgt_val.dtype)
 
-        t_step_ctx, t_step_fut, t_norm_ctx, t_norm_fut = compute_step_coords(coords, target_coords)
+        t_step_ctx, t_step_fut, t_norm_ctx, t_norm_fut = compute_step_coords(coords, future_coords)
         psi_ctx = _log_step_coord(t_step_ctx)
         psi_fut = _log_step_coord(t_step_fut)
         low_c = self.low_anchors.to(psi_ctx.dtype).expand(B, -1, -1)
@@ -1274,76 +1259,61 @@ class SpecializedLatentPerceiverV332(nn.Module):
         z_t_mid, raw_mid = self.mid_bank.encode(tgt_val, t_step_ctx, mask=mask, y_scalar=y_asinh)
         z_t_high, raw_high = self.high_bank.encode(tgt_val, t_step_ctx, mask=mask, y_scalar=y_asinh)
         z_tgt = torch.cat([z_t_low, z_t_mid, z_t_high], dim=1)
-        if mask is not None:
-            empty_tgt = ~mask.any(dim=1)
-            if empty_tgt.any():
-                z_tgt = torch.where(empty_tgt.view(B, 1, 1), self.missing_channel_emb.to(z_tgt.dtype), z_tgt)
-
         has_cov = series_covar is not None and series_covar.shape[1] > 0
         cov_ctx_a: torch.Tensor | None = None
         cov_fut_a: torch.Tensor | None = None
-        is_imputation = False
 
         if has_cov:
             assert series_covar is not None
             C, T_cov = series_covar.shape[1], series_covar.shape[2]
             cov_asinh = torch.asinh(series_covar)
-            has_ctx_cov = (T_cov == T_ctx) or (T_cov == T_ctx + T_q)
-            has_fut_cov = (T_cov == T_ctx + T_q) or (T_cov == T_q and T_q != T_ctx)
+            if T_cov not in (T_ctx, T_ctx + T_q):
+                raise ValueError(f"Expected {T_ctx} or {T_ctx + T_q} covariate points, got {T_cov}.")
+            cov_ctx_a = cov_asinh[:, :, :T_ctx]
+            cov_ctx_obs = torch.isfinite(cov_ctx_a[..., 0])
+            cov_ctx_safe = torch.where(cov_ctx_obs.unsqueeze(-1), cov_ctx_a, torch.zeros_like(cov_ctx_a))
 
-            if has_ctx_cov:
-                cov_ctx_a = cov_asinh[:, :, :T_ctx]
-                cov_ctx_obs = torch.isfinite(cov_ctx_a[..., 0])
-                cov_ctx_safe = torch.where(cov_ctx_obs.unsqueeze(-1), cov_ctx_a, torch.zeros_like(cov_ctx_a))
+            y_bind = self.tgt_bind_enc(y_asinh)
+            y_bind = y_bind * mask.unsqueeze(-1).to(y_bind.dtype)
+            cov_ctx_val = (
+                self.val_enc(cov_ctx_safe)
+                + y_bind.unsqueeze(1) * cov_ctx_obs.unsqueeze(-1).to(y_bind.dtype)
+                + self.role_emb[1]
+            ).reshape(B * C, T_ctx, D)
 
-                y_bind = self.tgt_bind_enc(y_asinh)
-                if mask is not None:
-                    y_bind = y_bind * mask.unsqueeze(-1).to(y_bind.dtype)
-                cov_ctx_val = (
-                    self.val_enc(cov_ctx_safe)
-                    + y_bind.unsqueeze(1) * cov_ctx_obs.unsqueeze(-1).to(y_bind.dtype)
-                    + self.role_emb[1]
-                ).reshape(B * C, T_ctx, D)
+            obs_flat = cov_ctx_obs.reshape(B * C, T_ctx)
+            t_step_c = t_step_ctx.unsqueeze(1).expand(B, C, T_ctx, 1).reshape(B * C, T_ctx, 1)
+            psi_c = psi_ctx.unsqueeze(1).expand(B, C, T_ctx, 1).reshape(B * C, T_ctx, 1)
+            low_c_cov = low_c.unsqueeze(1).expand(B, C, self.m_low, 1).reshape(B * C, self.m_low, 1)
+            low_t_cov = low_t_ctx.unsqueeze(1).expand(B, C, T_ctx, D).reshape(B * C, T_ctx, D)
 
-                obs_flat = cov_ctx_obs.reshape(B * C, T_ctx)
-                t_step_c = t_step_ctx.unsqueeze(1).expand(B, C, T_ctx, 1).reshape(B * C, T_ctx, 1)
-                psi_c = psi_ctx.unsqueeze(1).expand(B, C, T_ctx, 1).reshape(B * C, T_ctx, 1)
-                low_c_cov = low_c.unsqueeze(1).expand(B, C, self.m_low, 1).reshape(B * C, self.m_low, 1)
-                low_t_cov = low_t_ctx.unsqueeze(1).expand(B, C, T_ctx, D).reshape(B * C, T_ctx, D)
-
-                z_c_low = self.low_enc_ln(
-                    self.low_enc(
-                        (self.low_latents + self.role_emb[1].view(1, 1, -1))
-                        .expand(B * C, -1, -1)
-                        .to(cov_ctx_val.dtype),
-                        low_t_cov + cov_ctx_val,
-                        kv_mask=obs_flat,
-                        q_coords=low_c_cov,
-                        kv_coords=psi_c,
-                    )
+            z_c_low = self.low_enc_ln(
+                self.low_enc(
+                    (self.low_latents + self.role_emb[1].view(1, 1, -1))
+                    .expand(B * C, -1, -1)
+                    .to(cov_ctx_val.dtype),
+                    low_t_cov + cov_ctx_val,
+                    kv_mask=obs_flat,
+                    q_coords=low_c_cov,
+                    kv_coords=psi_c,
                 )
-                z_c_mid, _ = self.mid_bank.encode(cov_ctx_val, t_step_c, mask=obs_flat)
-                z_c_high, _ = self.high_bank.encode(cov_ctx_val, t_step_c, mask=obs_flat)
-                z_cov = torch.cat([z_c_low, z_c_mid, z_c_high], dim=1).view(B, C, self.m_tot, D)
-                ch_valid = cov_ctx_obs.any(dim=2, keepdim=True).expand(B, C, self.m_tot)
-                empty_ch = ~ch_valid
-                if empty_ch.any():
-                    z_cov = torch.where(
-                        empty_ch.unsqueeze(-1), self.missing_channel_emb.to(z_cov.dtype).unsqueeze(1), z_cov
-                    )
-                Z = torch.cat([z_tgt.unsqueeze(1), z_cov], dim=1)
-                lat_var_mask: torch.Tensor | None = torch.cat(
-                    [torch.ones((B, 1, self.m_tot), dtype=torch.bool, device=series.device), ch_valid], dim=1
+            )
+            z_c_mid, _ = self.mid_bank.encode(cov_ctx_val, t_step_c, mask=obs_flat)
+            z_c_high, _ = self.high_bank.encode(cov_ctx_val, t_step_c, mask=obs_flat)
+            z_cov = torch.cat([z_c_low, z_c_mid, z_c_high], dim=1).view(B, C, self.m_tot, D)
+            ch_valid = cov_ctx_obs.any(dim=2, keepdim=True).expand(B, C, self.m_tot)
+            empty_ch = ~ch_valid
+            if empty_ch.any():
+                z_cov = torch.where(
+                    empty_ch.unsqueeze(-1), self.missing_channel_emb.to(z_cov.dtype).unsqueeze(1), z_cov
                 )
-            else:
-                Z = z_tgt.unsqueeze(1)
-                lat_var_mask = None
+            Z = torch.cat([z_tgt.unsqueeze(1), z_cov], dim=1)
+            lat_var_mask: torch.Tensor | None = torch.cat(
+                [torch.ones((B, 1, self.m_tot), dtype=torch.bool, device=series.device), ch_valid], dim=1
+            )
 
-            if has_fut_cov:
-                cov_fut_a = cov_asinh[:, :, -T_q:]
-            elif has_ctx_cov and T_q == T_ctx and T_cov == T_ctx and torch.allclose(target_coords, coords, atol=1e-5):
-                cov_fut_a = cov_ctx_a
-                is_imputation = True
+            if T_cov == T_ctx + T_q:
+                cov_fut_a = cov_asinh[:, :, T_ctx:]
         else:
             Z = z_tgt.unsqueeze(1)
             lat_var_mask = None
@@ -1359,8 +1329,6 @@ class SpecializedLatentPerceiverV332(nn.Module):
 
         Z = self.lat_ln(Z)
         zt = Z[:, 0]
-        if return_latent_only:
-            return zt
 
         # Stage 3a: Balanced log-recency + strictly gated Gabor + Causal Phase-Folding synthesis
         low_t_fut = self.low_time_enc(psi_fut) + self.trend_proj(t_norm_fut.to(zt.dtype))
@@ -1408,98 +1376,6 @@ class SpecializedLatentPerceiverV332(nn.Module):
                 cov_fut_a,
                 tgt_mask=mask,
                 t_step_ctx=t_step_ctx,
-                is_imputation=is_imputation,
             )
 
-        out = self.head(self.out_ln(q))
-        if undo_asinh_transform:
-            out = torch.sinh(out)
-        return out
-
-
-class PerceiverTSICLAdapter(nn.Module):
-    """Adapt the TS-ICL concatenated query grid to the V3.3.2 model."""
-
-    def __init__(self, model: SpecializedLatentPerceiverV332, eval_max_tokens: int = 160_000) -> None:
-        super().__init__()
-        self.model = model
-        self.eval_max_tokens = eval_max_tokens
-
-    def _forward_chunk(
-        self,
-        series: torch.Tensor,
-        coords: torch.Tensor,
-        q_coords: torch.Tensor,
-        series_covar: torch.Tensor | None,
-        coords_covar: torch.Tensor | None,
-        mask: torch.Tensor | None,
-        return_latent_only: bool,
-    ) -> torch.Tensor:
-        use_bf16 = series.device.type == "cuda" and torch.cuda.is_bf16_supported()
-        with torch.autocast(device_type=series.device.type, dtype=torch.bfloat16, enabled=use_bf16):
-            return self.model(
-                series=series,
-                coords=coords,
-                target_coords=q_coords,
-                series_covar=series_covar,
-                coords_covar=coords_covar,
-                mask=mask,
-                undo_asinh_transform=False,
-                return_latent_only=return_latent_only,
-            )
-
-    def forward(
-        self,
-        series: torch.Tensor,
-        coords: torch.Tensor,
-        target_coords: torch.Tensor,
-        series_covar: torch.Tensor | None = None,
-        coords_covar: torch.Tensor | None = None,
-        mask: torch.Tensor | None = None,
-        undo_asinh_transform: bool = True,
-        return_latent_only: bool = False,
-        grid_len: int | None = None,
-        target_only: bool = True,
-        **_kwargs,
-    ) -> torch.Tensor:
-        del grid_len, target_only
-        B, t_ctx = series.shape[0], series.shape[1]
-        # `TSICL._run_forward` passes concatenated `[coords_c, coords_t]` in `target_coords`
-        q_coords = target_coords[:, t_ctx:] if target_coords.shape[1] > t_ctx else target_coords
-        K = 1 + (series_covar.shape[1] if series_covar is not None else 0)
-        tokens_per_sample = max(1, K * (t_ctx + q_coords.shape[1]))
-
-        if not self.training and B > 1 and B * tokens_per_sample > self.eval_max_tokens:
-            chunk_b = max(1, self.eval_max_tokens // tokens_per_sample)
-            outs = []
-            for s in range(0, B, chunk_b):
-                e = min(B, s + chunk_b)
-                outs.append(
-                    self._forward_chunk(
-                        series[s:e],
-                        coords[s:e],
-                        q_coords[s:e],
-                        series_covar[s:e] if series_covar is not None else None,
-                        coords_covar[s:e] if coords_covar is not None else None,
-                        mask[s:e] if mask is not None else None,
-                        return_latent_only=return_latent_only,
-                    )
-                )
-            out = torch.cat(outs, dim=0)
-        else:
-            out = self._forward_chunk(
-                series,
-                coords,
-                q_coords,
-                series_covar,
-                coords_covar,
-                mask,
-                return_latent_only=return_latent_only,
-            )
-
-        if return_latent_only:
-            return out
-        out = out.float()
-        if undo_asinh_transform:
-            out = torch.sinh(out.clamp(-10.0, 10.0))
-        return out
+        return self.head(self.out_ln(q))

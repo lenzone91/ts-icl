@@ -12,10 +12,14 @@ model load directly.
 - The functional branch binds covariates to the locally centered and de-seasonalized target.
 - The prediction head returns 99 quantiles from 0.01 to 0.99 for the experiment checkpoint.
 
-The public pipeline carries over forecasting, imputation, latent extraction
-and `forward_train` with shared normalization. The original experiment trained on
-forecasting with masked histories. The imputation entry point uses the same
-weights.
+The forecast pipeline accepts the same input forms as official TS-ICL:
+tensors, NumPy arrays, DataFrames, ragged batches and dictionaries with target,
+past covariates and optional known future covariates. It prepares the masks,
+scales and time coordinates, then calls the Perceiver directly.
+`forward_train` shares that preprocessing on raw batches from Incite.
+The model returns its raw quantiles in `asinh` space and the forecast pipeline
+sorts them and restores the data scale. Optional inference augmentations can
+be applied by the caller.
 
 ## Run locally
 

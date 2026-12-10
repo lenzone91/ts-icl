@@ -31,9 +31,11 @@ def test_load_incite_checkpoint_and_forecast(tmp_path, model):
     assert torch.isfinite(q).all()
 
     history[12:16] = torch.nan
-    point, _ = pipe.impute(history, replace_by_gt=True, squeeze_output=False)
-    assert torch.isfinite(point).all()
-    torch.testing.assert_close(point[0, 0, :12, 0], history[:12])
+    cov = torch.randn(108)
+    dict_input = {"target": history, "past_covariates": {"x": cov[:96]}, "future_covariates": {"x": cov[96:]}}
+    _, dict_q = pipe.forecast([dict_input], prediction_length=12, squeeze_output=False)
+    _, tensor_q = pipe.forecast(history, covars=cov.view(1, -1, 1), prediction_length=12, squeeze_output=False)
+    torch.testing.assert_close(dict_q, tensor_q)
 
 
 def test_forward_train_with_irregular_time_and_mixed_covariates(model):
@@ -53,3 +55,21 @@ def test_forward_train_with_irregular_time_and_mixed_covariates(model):
     (preds - target).abs().mean().backward()
     assert model.head[-1].weight.grad is not None
     assert torch.isfinite(model.head[-1].weight.grad).all()
+
+
+def test_official_ragged_formats_and_long_horizon(model):
+    pipe = TSICL.from_model(model, device="cpu")
+    pipe.max_target_length = 8
+    first = torch.arange(20, dtype=torch.float32).sin()
+    second = torch.arange(28, dtype=torch.float32).cos()
+
+    _, q = pipe.forecast(
+        [first.numpy(), second.numpy()],
+        covars=[first, second],
+        prediction_length=12,
+        squeeze_output=False,
+    )
+    for y, pred in zip((first, second), q, strict=True):
+        _, expected = pipe.forecast(y, covars=y, prediction_length=12, squeeze_output=False)
+        torch.testing.assert_close(pred, expected[0])
+        assert pred.shape == (1, 12, 9)
