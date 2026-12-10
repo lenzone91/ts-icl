@@ -1,6 +1,5 @@
 from collections import defaultdict
-from collections.abc import Generator
-from contextlib import contextmanager
+from dataclasses import fields
 from pathlib import Path
 from typing import Callable, List, Literal, Sequence, Tuple
 from warnings import warn
@@ -8,11 +7,13 @@ from warnings import warn
 import numpy as np
 import torch
 from einops import rearrange
-from hydra.utils import instantiate
 
-from .model.network import TSICLNetwork
+from .perceiver import (
+    PerceiverIOConfig,
+    PerceiverTSICLAdapter,
+    SpecializedLatentPerceiverV332,
+)
 from .utils import make_grid
-from .utils.checkpoint import load_checkpoint
 from .utils.data_adapter import adapt_inputs
 from .utils.inference import (
     AUTO_TOKEN_BUDGET,
@@ -21,7 +22,12 @@ from .utils.inference import (
     is_out_of_memory,
     mps_token_budget,
 )
-from .utils.scaler import CONSTANT_STD_TOL, CustomStandardScaler, LinearDetrender, znorm_nan
+from .utils.scaler import (
+    CONSTANT_STD_TOL,
+    CustomStandardScaler,
+    LinearDetrender,
+    znorm_nan,
+)
 from .utils.tta import apply_domain_postprocess, compute_domain_flags
 from .utils.tta import pipeline_options as resolve_tta
 
@@ -29,215 +35,63 @@ DEFAULT_QUANTILE_LEVELS: Tuple[float, ...] = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7,
 
 
 class TSICL:
-    """Main interface for TS-ICL (Time Series In-Context Learning) foundation model.
-
-    Supports forecasting, imputation, decoupled imputation + forecasting, and latent extraction.
-
-    Parameters
-    ----------
-    model_path : str or Path, optional, default=None
-        Path to the pre-trained model checkpoint file.
-
-        - If provided and the file exists, it's loaded directly.
-        - If provided but the file doesn't exist and `allow_auto_download` is true, the version
-          specified by `checkpoint_version` is downloaded from Hugging Face Hub (repo: 'taharnbl/TS-ICL')
-          to this path.
-        - If `None` (default), the version specified by `checkpoint_version` is downloaded from
-          Hugging Face Hub (repo: 'taharnbl/TS-ICL') and cached locally in the default
-          Hugging Face cache directory (typically `~/.cache/huggingface/hub`).
-
-    allow_auto_download : bool, default=True
-        Whether to allow automatic download if the pretrained checkpoint cannot be found at the
-        specified `model_path`.
-
-    checkpoint_version : str, default='tsicl-v2.ckpt'
-        Specifies which version of the pre-trained model checkpoint to use when `model_path`
-        is `None` or points to a non-existent file (and `allow_auto_download` is true).
-        Checkpoints are downloaded from `hf_repo_id`.
-
-    hf_repo_id : str, default='taharnbl/TS-ICL'
-        Hugging Face Hub repository ID used to download pretrained checkpoints.
-
-    compile : bool, default=False
-        If True, compiles the forecaster's 2D ICL blocks (`VariableAttention` and
-        `MultiheadAttentionBlock`), rank-2 value fusion, and latent processor with
-        dynamic shapes (`torch.compile(..., dynamic=True)`).
-
-    device : torch.device or str, optional, default=None
-        Device used for inference (e.g. `'cuda'`, `'cuda:0'`, `'cpu'`).
-        Defaults to `'cuda'` when available, otherwise falls back to `'cpu'`.
-    """
+    """Load a local Incite Perceiver V3.3.2 checkpoint for forecasting and imputation."""
 
     def __init__(
         self,
-        model_path: str | Path | None = None,
-        checkpoint_version: str = "tsicl-v2.ckpt",
-        allow_auto_download: bool = True,
-        hf_repo_id: str = "taharnbl/TS-ICL",
-        detrend_threshold: float | None | Literal["auto"] = "auto",
-        constant_std_to_one: bool | Literal["auto"] = "auto",
-        token_budget: int | Literal["auto"] | None = "auto",
-        compile: bool = False,
+        model_path: str | Path,
+        *,
         device: torch.device | str | None = None,
-    ):
-        self.model_path = model_path
-        self.allow_auto_download = allow_auto_download
-        self.checkpoint_version = checkpoint_version
-        self.hf_repo_id = hf_repo_id
-        self.compile = compile
-        self.device = self._resolve_device(device)
-
-        if token_budget not in (None, "auto") and (
-            isinstance(token_budget, bool) or not isinstance(token_budget, int) or token_budget <= 0
-        ):
-            raise ValueError(f"token_budget must be a positive int, 'auto', or None, received {token_budget!r}")
-        self.token_budget: int | Literal["auto"] | None = token_budget
-        self._budgets: dict[str, int] = {}
-
-        self._load_model()
-        self._init_runtime_attrs(
-            detrend_threshold=detrend_threshold,
-            constant_std_to_one=constant_std_to_one,
-        )
+        token_budget: int | Literal["auto"] | None = "auto",
+    ) -> None:
+        checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
+        arch = (checkpoint.get("extra") or {}).get("arch")
+        if arch is not None and arch != "v332_specialized":
+            raise ValueError(f"Expected a V3.3.2 checkpoint, got {arch!r}.")
+        config = checkpoint["cfg"]
+        cfg = PerceiverIOConfig(**{f.name: config[f.name] for f in fields(PerceiverIOConfig)})
+        model = SpecializedLatentPerceiverV332(cfg)
+        model.load_state_dict(checkpoint["ema"], strict=True)
+        self.model_path = Path(model_path)
+        self._init_model(model.eval(), device=device, token_budget=token_budget)
 
     @classmethod
-    def from_config(
+    def from_model(
         cls,
-        model_config: dict,
+        model: SpecializedLatentPerceiverV332,
         *,
-        forecaster_state_dict: dict | None = None,
-        imputer_state_dict: dict | None = None,
-        detrend_threshold: float | None | Literal["auto"] = "auto",
-        constant_std_to_one: bool | Literal["auto"] = "auto",
-        token_budget: int | Literal["auto"] | None = "auto",
-        compile: bool = False,
         device: torch.device | str | None = None,
+        token_budget: int | Literal["auto"] | None = "auto",
     ) -> "TSICL":
-        """Build a ``TSICL`` pipeline directly from a Hydra ``model_config`` dict (e.g. from scratch)."""
+        """Wrap an existing V3.3.2 model with the same preprocessing."""
         obj = cls.__new__(cls)
         obj.model_path = None
-        obj.allow_auto_download = False
-        obj.checkpoint_version = "from_config"
-        obj.hf_repo_id = ""
-        obj.compile = compile
-        obj.device = obj._resolve_device(device)
+        obj._init_model(model, device=device, token_budget=token_budget)
+        return obj
 
+    def _init_model(
+        self,
+        model: SpecializedLatentPerceiverV332,
+        *,
+        device: torch.device | str | None,
+        token_budget: int | Literal["auto"] | None,
+    ) -> None:
         if token_budget not in (None, "auto") and (
             isinstance(token_budget, bool) or not isinstance(token_budget, int) or token_budget <= 0
         ):
             raise ValueError(f"token_budget must be a positive int, 'auto', or None, received {token_budget!r}")
-        obj.token_budget = token_budget
-        obj._budgets = {}
-
-        checkpoint: dict = {"config": model_config}
-        if forecaster_state_dict is not None:
-            checkpoint["forecaster"] = forecaster_state_dict
-        if imputer_state_dict is not None:
-            checkpoint["imputer"] = imputer_state_dict
-        obj._init_from_checkpoint(checkpoint)
-        obj._init_runtime_attrs(
-            detrend_threshold=detrend_threshold,
-            constant_std_to_one=constant_std_to_one,
-        )
-        return obj
-
-    def _init_runtime_attrs(
-        self,
-        *,
-        detrend_threshold: float | None | Literal["auto"],
-        constant_std_to_one: bool | Literal["auto"],
-    ) -> None:
-        self.detrend_threshold = (
-            getattr(self.forecaster, "detrend_threshold", None)
-            if detrend_threshold == "auto"
-            else detrend_threshold
-        )
-        self.constant_std_to_one = bool(
-            getattr(self.forecaster, "constant_std_to_one", False)
-            if constant_std_to_one == "auto"
-            else constant_std_to_one
-        )
-        # Classification / feature-extraction state (managed by `_feature_mode` and `classify`):
-        self._feature_cache = None
-        self._query_last_only = False
-        self._extracting_features = False
-
-    # ---------------
-    # CORE UTILS
-    # ---------------
-
-    @contextmanager
-    def _feature_mode(
-        self,
-        query_last_only: bool = True,
-        device: torch.device | str | None = None,
-    ) -> Generator[None, None, None]:
-        """Configure the imputer as a feature extractor (`extract_features`, `classify`), restored on exit.
-
-        - Disables linear detrending so trend classes are preserved.
-        - With `query_last_only=True` on univariate series, queries only the last grid point (context
-          tokens never attend to queries, halving token count with identical context features).
-        - Disables `target_only` on block 12 and the output head so hooks see all `T` context tokens.
-        - Temporarily switches `self.device` when `device` is given.
-        """
-        saved = self.detrend_threshold, self._query_last_only, self._extracting_features, self.device
-        self.detrend_threshold = None
-        self._query_last_only = bool(query_last_only)
-        self._extracting_features = True
-        if device is not None:
-            self.device = self._resolve_device(device)
-        try:
-            yield
-        finally:
-            self.detrend_threshold, self._query_last_only, self._extracting_features, self.device = saved
-
-    def _load_model(self) -> None:
-        """Load the checkpoint, instantiate forecaster/imputer, and restore weights."""
-        checkpoint = load_checkpoint(
-            model_path=self.model_path,
-            checkpoint_version=self.checkpoint_version,
-            allow_auto_download=self.allow_auto_download,
-            hf_repo_id=self.hf_repo_id,
-        )
-        self._init_from_checkpoint(checkpoint)
-
-    def _init_from_checkpoint(self, checkpoint: dict) -> None:
-        """Instantiate forecaster/imputer from an in-memory checkpoint dict."""
-        self.model_config = checkpoint["config"]
-        self.max_context_length: int = self.model_config["max_context_len"]
-        self.max_target_length: int = self.model_config["max_target_len"]
-
-        def _build_submodel(name: str) -> TSICLNetwork:
-            net: TSICLNetwork = instantiate(self.model_config)
-            if name in checkpoint:
-                net.load_state_dict(checkpoint[name])
-            else:
-                print(f"The checkpoint doesn't contain the {name} state, init as a random model")
-            return net.eval()
-
-        self.forecaster: TSICLNetwork = _build_submodel("forecaster")
-        self.imputer: TSICLNetwork = _build_submodel("imputer")
-
-        # Precompute quantile level -> output head index lookup (shared by forecaster and imputer):
-        tf_icl = self.forecaster.tf_icl
-        grid_q = np.linspace(tf_icl.start_quantile * 100, tf_icl.end_quantile * 100, tf_icl.nb_quantiles)
-        self._quantile_index_map: dict[float, int] = {round(float(q), 6): i for i, q in enumerate(grid_q)}
-        grid_unit = grid_q / 100.0
-        self._median_quantile_index: int = int(np.abs(grid_unit - 0.5).argmin())
-        self._decile_indices: List[int] = sorted({int(np.abs(grid_unit - d / 10.0).argmin()) for d in range(1, 10)})
-
-        if self.compile:
-            # Compile the forecaster's 2D ICL blocks in-place (preserves state_dict keys) and hot helpers:
-            for va in self.forecaster.tf_icl.var_attn:
-                va.compile(dynamic=True)
-            for block in self.forecaster.tf_icl.tf_icl.blocks:
-                block.compile(dynamic=True)
-            self.forecaster.tf_icl._rank2_fuse_fn = torch.compile(
-                self.forecaster.tf_icl._rank2_fuse_core, dynamic=True
-            )
-            self.forecaster.encoder._process_latents_fn = torch.compile(
-                self.forecaster.encoder._process_latents, dynamic=True
-            )
+        self.device = self._resolve_device(device)
+        self.token_budget = token_budget
+        self._budgets: dict[str, int] = {}
+        self.max_context_length = 8192
+        self.max_target_length = 720
+        self.detrend_threshold = 0.5
+        self.constant_std_to_one = True
+        self.forecaster = self.imputer = PerceiverTSICLAdapter(model).to(self.device).train(model.training)
+        grid = np.linspace(model.start_quantile * 100, model.end_quantile * 100, model.nb_quantiles)
+        self._quantile_index_map = {round(float(q), 6): i for i, q in enumerate(grid)}
+        self._median_quantile_index = int(np.abs(grid - 50).argmin())
+        self._decile_indices = sorted({int(np.abs(grid - d).argmin()) for d in range(10, 100, 10)})
 
     def _active_budget(self) -> int | None:
         """Return the current per-batch token budget for `self.device`, or `None` when disabled."""
@@ -393,7 +247,7 @@ class TSICL:
         covars : optional
             See `TSICL.impute` or `TSICL.forecast`.
         setting : Literal['imputation', 'forecasting']
-            Whether to use the imputation or forecasting checkpoint.
+            Select the coordinate layout for imputation or forecasting.
         batch_size : int
             Maximum batch size for inference.
         prediction_length : int
@@ -510,21 +364,23 @@ class TSICL:
 
         if len(context_lengths) == 1:
             ctx_len = context_lengths[0]
-            batch_fn = lambda s, c: self._rollout_f(
-                s, c, prediction_length, denormalize, ctx_len,
-                clip_nonnegative=clip_nonneg,
-                integer_round=round_int,
-                sign_flip=do_sign_flip,
-                sort_quantiles=do_sort,
-            )
+            def batch_fn(s, c):
+                return self._rollout_f(
+                            s, c, prediction_length, denormalize, ctx_len,
+                            clip_nonnegative=clip_nonneg,
+                            integer_round=round_int,
+                            sign_flip=do_sign_flip,
+                            sort_quantiles=do_sort,
+                        )
         else:
-            batch_fn = lambda s, c: self._rollout_f_ensemble(
-                s, c, prediction_length, denormalize, context_lengths,
-                clip_nonnegative=clip_nonneg,
-                integer_round=round_int,
-                sign_flip=do_sign_flip,
-                sort_quantiles=do_sort,
-            )
+            def batch_fn(s, c):
+                return self._rollout_f_ensemble(
+                            s, c, prediction_length, denormalize, context_lengths,
+                            clip_nonnegative=clip_nonneg,
+                            integer_round=round_int,
+                            sign_flip=do_sign_flip,
+                            sort_quantiles=do_sort,
+                        )
 
         return self._predict_main(
             inputs=inputs,
@@ -651,77 +507,6 @@ class TSICL:
             squeeze_output=squeeze_output,
             token_mult=2 if (imp_opts[2] or fc_opts[2]) else 1,
         )
-
-    def extract_features(
-        self,
-        inputs,
-        multivariate: Literal['cov', 'ind'] = 'cov',
-        max_cov: int = 24,
-        max_len: int | None = None,
-        device: torch.device | str | None = None,
-    ):
-        """Extract multi-depth pooled feature blocks (`G`, `P`, `A`, `LAST`) from the frozen imputer."""
-        from .classification import TSICLFeatureExtractor
-
-        extractor = TSICLFeatureExtractor(
-            self,
-            device=device,
-            mode=multivariate,
-            max_cov=max_cov,
-            max_len=max_len,
-        )
-        return extractor.fit_transform(inputs)
-
-    def classify(
-        self,
-        train_inputs,
-        train_labels,
-        test_inputs,
-        variant: Literal['auto', 'combined', 'last'] | List[str] = 'auto',
-        multivariate: Literal['cov', 'ind'] = 'cov',
-        max_cov: int = 24,
-        max_len: int | None = None,
-        return_scores: bool = False,
-        return_info: bool = False,
-        device: torch.device | str | None = None,
-        random_state: int = 0,
-        cache_gb: float | None = 4.0,
-        stream_above_gb: float | None = 8.0,
-    ):
-        """Classify time series with the frozen V2 imputer and exact-LOO kernel ridge (no training)."""
-        from .classification import classify as _classify
-
-        results = _classify(
-            self,
-            train_inputs,
-            train_labels,
-            test_inputs,
-            variant=variant,
-            multivariate=multivariate,
-            max_cov=max_cov,
-            max_len=max_len,
-            device=device,
-            random_state=random_state,
-            cache_gb=cache_gb,
-            stream_above_gb=stream_above_gb,
-        )
-
-        def _pack(labels, scores, info):
-            out = (labels,) + ((scores,) if return_scores else ()) + ((info,) if return_info else ())
-            return out if len(out) > 1 else labels
-
-        if isinstance(variant, str):
-            return _pack(*results[variant])
-        return {v: _pack(*r) for v, r in results.items()}
-
-    def clear_feature_cache(self) -> None:
-        """Empty the host-memory feature cache populated by `classify`."""
-        if self._feature_cache is not None:
-            self._feature_cache.clear()
-
-    # ---------------
-    # FORWARD PASS
-    # ---------------
 
     def _run_batched(
         self,
@@ -1230,15 +1015,10 @@ class TSICL:
                 grid_len = self.max_context_length
                 grid = make_grid(grid_len, num_samples=bs, device=series_c.device)
                 coords_c = grid[:, :ctx_len]
-                if covariates is None and self._query_last_only:
-                    coords_t = coords_c[:, -1:]
-                    query_coords = torch.cat([coords_c[:1], coords_t[:1]], dim=1).expand(bs, -1, -1)
-                    covar_all = coords_covar = None
-                else:
-                    coords_t = coords_c
-                    query_coords = torch.cat([coords_c[:1], coords_c[:1]], dim=1).expand(bs, -1, -1)
-                    covar_all = torch.cat([covariates, covariates], dim=-2) if covariates is not None else None
-                    coords_covar = query_coords if covariates is not None else None
+                coords_t = coords_c
+                query_coords = torch.cat([coords_c[:1], coords_c[:1]], dim=1).expand(bs, -1, -1)
+                covar_all = torch.cat([covariates, covariates], dim=-2) if covariates is not None else None
+                coords_covar = query_coords if covariates is not None else None
 
         # Lazily move the active submodel to the batch device (keeps unused submodel off GPU):
         model = self.imputer if setting == 'imputation' else self.forecaster
@@ -1431,12 +1211,9 @@ class TSICL:
             undo_asinh_transform=True,
             return_latent_only=return_latent_only,
             grid_len=grid_len,
-            target_only=not self._extracting_features,
         )
         if return_latent_only:
             return out
-        if self._extracting_features:
-            out = out[:, ctx_len:]
 
         if save_scaler:
             self.scaler = out_scaler

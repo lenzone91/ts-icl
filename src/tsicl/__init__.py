@@ -1,9 +1,4 @@
-from .model.icl_learning import ICLearningCrossAttn
-from .model.network import TSICLNetwork
+from .perceiver import PerceiverIOConfig, SpecializedLatentPerceiverV332
 from .pipeline import TSICL
 
-__all__ = [
-    "TSICL",
-    "TSICLNetwork",
-    "ICLearningCrossAttn"
-]
+__all__ = ["PerceiverIOConfig", "SpecializedLatentPerceiverV332", "TSICL"]
