@@ -1,4 +1,4 @@
-from .perceiver import PerceiverIOConfig, SpecializedLatentPerceiverV332
+from .perceiver import Perceiver, PerceiverConfig
 from .pipeline import TSICL
 
-__all__ = ["PerceiverIOConfig", "SpecializedLatentPerceiverV332", "TSICL"]
+__all__ = ["PerceiverConfig", "Perceiver", "TSICL"]

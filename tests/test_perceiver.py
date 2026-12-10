@@ -3,14 +3,14 @@
 import pytest
 import torch
 
-from tsicl import TSICL, PerceiverIOConfig, SpecializedLatentPerceiverV332
+from tsicl import TSICL, Perceiver, PerceiverConfig
 
 
 @pytest.fixture
 def model():
     torch.manual_seed(42)
-    config = PerceiverIOConfig(d_model=32, nhead=4, d_ff=64, num_latents=12, num_latent_layers=1)
-    return SpecializedLatentPerceiverV332(config)
+    config = PerceiverConfig(d_model=32, nhead=4, d_ff=64, num_latents=12, num_latent_layers=1)
+    return Perceiver(config)
 
 
 def test_load_incite_checkpoint_and_forecast(tmp_path, model):

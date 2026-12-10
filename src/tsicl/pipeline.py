@@ -1,4 +1,4 @@
-"""Public forecast inputs and shared preprocessing for V3.3.2."""
+"""Public forecast inputs and shared preprocessing for the Perceiver."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from .normalization import (
     LinearDetrender,
     znorm_nan,
 )
-from .perceiver import PerceiverIOConfig, SpecializedLatentPerceiverV332
+from .perceiver import Perceiver, PerceiverConfig
 
 DEFAULT_QUANTILE_LEVELS = tuple(i / 10 for i in range(1, 10))
 
@@ -36,7 +36,7 @@ class _ForecastInputs:
 
 
 class TSICL:
-    """Forecast with a local Incite Perceiver V3.3.2 checkpoint."""
+    """Forecast with a local Incite Perceiver checkpoint."""
 
     def __init__(
         self,
@@ -47,18 +47,18 @@ class TSICL:
     ) -> None:
         checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
         arch = (checkpoint.get("extra") or {}).get("arch")
-        if arch is not None and arch != "v332_specialized":
-            raise ValueError(f"Expected a V3.3.2 checkpoint, got {arch!r}.")
+        if arch not in (None, "perceiver", "v332_specialized"):
+            raise ValueError(f"Expected a Perceiver checkpoint, got {arch!r}.")
         config = checkpoint["cfg"]
-        cfg = PerceiverIOConfig(**{f.name: config[f.name] for f in fields(PerceiverIOConfig) if f.name in config})
-        model = SpecializedLatentPerceiverV332(cfg)
+        cfg = PerceiverConfig(**{f.name: config[f.name] for f in fields(PerceiverConfig) if f.name in config})
+        model = Perceiver(cfg)
         model.load_state_dict(checkpoint["ema"], strict=True)
         self._init_model(model.eval(), device, token_budget)
 
     @classmethod
     def from_model(
         cls,
-        model: SpecializedLatentPerceiverV332,
+        model: Perceiver,
         *,
         device: torch.device | str | None = None,
         token_budget: int | Literal["auto"] | None = "auto",
@@ -69,12 +69,12 @@ class TSICL:
         return pipeline
 
     def checkpoint_payload(self, state_dict: dict[str, torch.Tensor]) -> dict:
-        """Describe weights using the same format as the Incite V3.3.2 EMA export."""
-        return {"cfg": asdict(self.forecaster.cfg), "ema": state_dict, "extra": {"arch": "v332_specialized"}}
+        """Describe weights using the same format as the Incite EMA export."""
+        return {"cfg": asdict(self.forecaster.cfg), "ema": state_dict, "extra": {"arch": "perceiver"}}
 
     def _init_model(
         self,
-        model: SpecializedLatentPerceiverV332,
+        model: Perceiver,
         device: torch.device | str | None,
         token_budget: int | Literal["auto"] | None,
     ) -> None:

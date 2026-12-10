@@ -1,4 +1,4 @@
-"""The augmented Perceiver V3.3.2 used for the Incite fine-tuning experiment."""
+"""Perceiver forecaster for continuous time series."""
 
 from __future__ import annotations
 
@@ -11,8 +11,8 @@ import torch.nn.functional as F
 
 
 @dataclass
-class PerceiverIOConfig:
-    """Shape, quantile and forecast limits of the V3.3.2 checkpoint."""
+class PerceiverConfig:
+    """Shape, quantile and forecast limits of the Perceiver checkpoint."""
 
     d_model: int = 512
     nhead: int = 8
@@ -362,16 +362,8 @@ def _log_step_coord(t_step: torch.Tensor, max_steps: float = 8192.0) -> torch.Te
     return torch.sign(t_step) * (torch.log1p(t_step.abs()) / scale)
 
 
-class GatedCausalGaborBankV33(nn.Module):
-    """Strictly-Gated Constant-Q Causal Gabor Bank (`V3.3`).
-
-    Fixes V3.2's un-gated `delta_pair` hijacking (where inactive `mid_bank` bins inflated to
-    21.9x the Gabor signal and drowned `q_low` at `T = 8192`):
-      1. Gates BOTH the raw projection and bounded learned refinement:
-         `c_eff = gate * (c_raw + 0.5 * tanh(dc))` so silent frequencies emit exact zero.
-      2. Expands calendar anchors to include `P = 96` (15-min daily solar), `P = 28, 21`
-         (`24h x 168h` modulation sidebands), `P = 32, 16, 14, 4.8`, while keeping `omega` in fp32.
-    """
+class GatedCausalGaborBank(nn.Module):
+    """Encode and decode causal spectral features with a gated constant-Q Gabor bank."""
 
     def __init__(
         self,
@@ -820,21 +812,8 @@ class CausalPhaseFoldingBank(nn.Module):
         return q_phase, y_phase_fut, y_phase_ctx
 
 
-class ValueSpaceFunctionalBranchV2(nn.Module):
-    """Strictly-O(C * M_func * T) Upgraded Functional Covariate Branch (`V3.3`).
-
-    Fixes all 4 bottlenecks diagnosed in V3.2's `ValueSpaceFunctionalBranch`:
-      1. **Multi-scale 1D temporal covariate context** on `[cov_ctx, cov_fut]` (zero target leakage):
-         instantaneous `x(t)`, backward ramps `dx_-1, dx_-6`, lead-1 transition `dx_+1` (pre-closure
-         spike), and causal thermal-inertia EMAs (`ema6 - x`, `ema24 - x`).
-      2. **Multi-bandwidth Laplace value-distance kernel bias** `-gamma_h * |x - grid_m|` on BOTH
-         encode and decode (`gamma in [1..16]`): locks binary indicators (`Open=0`, `Promo=1`) onto
-         exact prototypes with zero blur while giving continuous covariates sharp kernel regression.
-      3. **Dual target binding** (`y_asinh` + deseasonalized residual `y_res = y_asinh - y_periodic_ctx`)
-         plus exact per-channel correlation cues `[corr(x, y), corr(x, y_res), obs_frac]`.
-      4. **FiLM multiplicative + additive horizon fusion** `(1 + tanh(gate)) * q_target + fused` so
-         zero-gate covariates (`Open=0`) cleanly zero out seasonal waves.
-    """
+class FunctionalCovariateBranch(nn.Module):
+    """Bind historical targets to covariate values and apply the learned response at future queries."""
 
     def __init__(
         self,
@@ -1129,24 +1108,10 @@ class ValueSpaceFunctionalBranchV2(nn.Module):
         return (1.0 + torch.tanh(self.film_gate(fused))) * q_target + fused
 
 
-class SpecializedLatentPerceiverV332(nn.Module):
-    """100% Pure-O(T) Specialized-Latent Perceiver V3.3.2 (ZERO `local_k`, ZERO fixed-size patches).
+class Perceiver(nn.Module):
+    """Forecast quantiles from temporal and spectral latents and aligned covariates."""
 
-    Integrates all 3 pure-O(T) architectural levers diagnosed from V3.2:
-      1. **Spectral Lock + Causal Multi-Scale EMA Level Anchors**: `GatedCausalGaborBankV33` gates
-         its bounded refinement `gate * (c_raw + 0.5 * tanh(dc))` so inactive bins stay silent at
-         `T = 8192`, while `CausalMultiScaleEMA` anchors recent level, slope, and volatility across
-         `tau in [4 .. 4096]` steps.
-      2. **Causal Periodic Phase-Folding Bank** (`CausalPhaseFoldingBank`): folds causally detrended
-         history modulo top-K Gabor-detected periods onto circular von Mises phase prototypes,
-         capturing sharp non-sinusoidal profiles (`168h` weekday/weekend, `P=96` solar, `P=7` retail).
-      3. **Upgraded Value-Space Functional Branch** (`ValueSpaceFunctionalBranchV2`): adds multi-scale
-         1D temporal covariate context (`dx_-1, dx_-6, dx_+1, ema6, ema24`), sharp Laplace value-distance
-         kernel biases on encode & decode, locally centered and deseasonalized residual binding, channel
-         correlation cues, and FiLM multiplicative/additive fusion.
-    """
-
-    def __init__(self, cfg: PerceiverIOConfig) -> None:
+    def __init__(self, cfg: PerceiverConfig) -> None:
         super().__init__()
         self.cfg = cfg
         d = cfg.d_model
@@ -1178,10 +1143,10 @@ class SpecializedLatentPerceiverV332(nn.Module):
         self.ema_anchor = CausalMultiScaleEMA(d)
 
         # Group 2: Strictly gated Constant-Q Gabor Banks + Causal Phase-Folding Bank
-        self.mid_bank = GatedCausalGaborBankV33(
+        self.mid_bank = GatedCausalGaborBank(
             d, num_latents=self.m_mid, min_period=36.0, max_period=2048.0, init_q_cycles=5.0
         )
-        self.high_bank = GatedCausalGaborBankV33(
+        self.high_bank = GatedCausalGaborBank(
             d, num_latents=self.m_high, min_period=2.0, max_period=36.0, init_q_cycles=8.0
         )
         # Scale the kernel concentration with bin density to resolve shorter phase features.
@@ -1199,9 +1164,9 @@ class SpecializedLatentPerceiverV332(nn.Module):
         ])
         self.lat_ln = nn.LayerNorm(d)
 
-        # Group 3: Value-Space Functional Branch V2
+        # Group 3: Functional covariate branch
         d_ff_func = max(d, cfg.d_ff // 2)
-        self.func_branch = ValueSpaceFunctionalBranchV2(
+        self.func_branch = FunctionalCovariateBranch(
             d, cfg.nhead, d_ff_func, num_func_latents=self.m_func, dropout=cfg.dropout
         )
 
@@ -1364,7 +1329,7 @@ class SpecializedLatentPerceiverV332(nn.Module):
         )
         q = q + q_phase
 
-        # Stage 3b: Value-Space Functional Branch V2 with deseasonalized residual binding
+        # Stage 3b: Functional covariate branch with deseasonalized residual binding
         if cov_ctx_a is not None and cov_fut_a is not None:
             # The temporal branch still sees the original level. Keep absolute
             # covariate values as keys so a response can depend on their level.

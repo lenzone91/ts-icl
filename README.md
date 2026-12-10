@@ -1,7 +1,6 @@
-# Augmented Perceiver V3.3.2
+# Perceiver
 
-This TS-ICL fork branch contains the model used in the Incite V3.3.2 experiment
-and the preprocessing and inference pipeline needed to use it. It loads a local
+This branch contains a Perceiver forecaster and its shared input pipeline. It loads a local
 Incite checkpoint with `cfg` and `ema` entries. The original weights of the 96-latent
 model load directly.
 
@@ -33,12 +32,12 @@ import torch
 
 from tsicl import TSICL
 
-pipe = TSICL("/path/to/v332/best.ckpt", device="cpu")
+pipe = TSICL("/path/to/best.ckpt", device="cpu")
 history = torch.sin(torch.arange(192, dtype=torch.float32) / 4)
 point, quantiles = pipe.forecast(history, prediction_length=24)
 ```
 
 Incite provides the synthetic priors, training recipe, and evaluation. Use the
-V3.3.2 EMA export from that run, such as `best.ckpt` at 27,000 steps. The model
+EMA export from your training run. The model
 implementation is in `src/tsicl/perceiver.py` and the shared runtime is in
 `src/tsicl/pipeline.py`.

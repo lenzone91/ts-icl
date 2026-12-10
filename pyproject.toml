@@ -1,7 +1,7 @@
 [project]
 name = "tsicl"
 dynamic = ["version"]
-description = "TS-ICL experimental branch for the augmented Perceiver V3.3.2"
+description = "TS-ICL Perceiver forecaster"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.12"
