@@ -200,9 +200,15 @@ class TSICL:
             return preds, torch.asinh(data.labels)
         return torch.sinh(preds.clamp(-10.0, 10.0)), data.labels
 
-    def _rollout(self, series, covariates, horizon: int, lookback: int, denormalize: bool) -> torch.Tensor:
+    def _rollout(
+        self,
+        series: torch.Tensor,
+        covariates: torch.Tensor | None,
+        horizon: int,
+        lookback: int,
+        denormalize: bool,
+    ) -> torch.Tensor:
         context = series.shape[1]
-        self._check_covariate_length(covariates, context, horizon)
         known_future = covariates is not None and covariates.shape[2] > context
         out_scaler = None
         if not denormalize:
@@ -213,6 +219,7 @@ class TSICL:
         for start in range(0, horizon, self.max_target_length):
             length = min(self.max_target_length, horizon - start)
             if known_future:
+                assert covariates is not None
                 current_covars = covariates[:, :, :context + start + length]
 
             data = self._prepare(series, current_covars, length, lookback)
@@ -228,7 +235,17 @@ class TSICL:
         result = torch.cat(forecasts, dim=1)
         return out_scaler.transform(result) if out_scaler is not None else result
 
-    def _predict_rows(self, series, covars, horizon, lookback, batch_size, denormalize, quantile_indices, point_indices):
+    def _predict_rows(
+        self,
+        series: torch.Tensor,
+        covars: torch.Tensor | None,
+        horizon: int,
+        lookback: int,
+        batch_size: int,
+        denormalize: bool,
+        quantile_indices: list[int],
+        point_indices: list[int],
+    ) -> torch.Tensor:
         context = series.shape[1]
         self._check_covariate_length(covars, context, horizon)
         first = max(0, context - lookback)
@@ -243,18 +260,23 @@ class TSICL:
         while start < len(series):
             end = min(start + rows, len(series))
             try:
-                batch_x = series[start:end].to(self.device)
-                batch_cov = covars[start:end].to(self.device) if covars is not None else None
-                full = self._rollout(batch_x, batch_cov, horizon, lookback, denormalize)
-                point = full[..., point_indices].mean(dim=-1, keepdim=True)
-                outputs.append(torch.cat((point, full[..., quantile_indices]), dim=-1).cpu())
+                full = self._rollout(
+                    series[start:end].to(self.device),
+                    covars[start:end].to(self.device) if covars is not None else None,
+                    horizon, lookback, denormalize,
+                )
             except torch.cuda.OutOfMemoryError:
                 if rows == 1:
                     raise
                 rows //= 2
-                torch.cuda.empty_cache()
+            else:
+                point = full[..., point_indices].mean(dim=-1, keepdim=True)
+                outputs.append(torch.cat((point, full[..., quantile_indices]), dim=-1).cpu())
+                del full, point
+                start = end
                 continue
-            start = end
+            # The failed call's traceback has been released before retrying.
+            torch.cuda.empty_cache()
         return torch.cat(outputs)
 
     @torch.no_grad()

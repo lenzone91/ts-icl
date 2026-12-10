@@ -1,9 +1,13 @@
-from typing import Union
-
 import torch
 
-# Std threshold below which a context counts as constant when `constant_std_to_one=True` (TimesFM-3 tolerance).
+# The Perceiver uses unit scale for nearly constant channels.
 CONSTANT_STD_TOL = 1e-6
+
+
+def _nan_moments(x: torch.Tensor, dim: int | tuple[int, ...]) -> tuple[torch.Tensor, torch.Tensor]:
+    mean = x.nanmean(dim=dim, keepdim=True)
+    variance = (x - mean).square().nanmean(dim=dim, keepdim=True)
+    return torch.nan_to_num(mean, nan=0.0), variance
 
 
 def znorm_nan(
@@ -12,12 +16,11 @@ def znorm_nan(
     eps: float = 1e-7,
 ) -> torch.Tensor:
     """Z-normalize covariates `(B, C, T, 1)` along time (`dim=-2`), ignoring `NaN`s."""
-    mean = torch.nanmean(x, dim=-2, keepdim=True)
-    var = torch.nanmean((x - mean) ** 2, dim=-2, keepdim=True)
+    mean, var = _nan_moments(x, dim=-2)
     std = torch.sqrt(torch.nan_to_num(var, nan=0.0)) + eps
     if min_std is not None:
         std = torch.where(std < min_std, torch.ones_like(std), std)
-    return (x - torch.nan_to_num(mean, nan=0.0)) / std
+    return (x - mean) / std
 
 
 class CustomStandardScaler:
@@ -25,7 +28,7 @@ class CustomStandardScaler:
 
     def __init__(
         self,
-        dim: Union[int, tuple] = 1,
+        dim: int | tuple[int, ...] = 1,
         epsilon: float = 1e-5,
         min_std: float | None = None,
     ) -> None:
@@ -36,9 +39,8 @@ class CustomStandardScaler:
         self.min_std = min_std
 
     def fit(self, X: torch.Tensor) -> None:
-        # X has shape (batch_size, grid_size, d) (in general: d=1)
-        self.mean = torch.nan_to_num(torch.nanmean(X, dim=self.dim, keepdim=True), nan=0.0)
-        scale = torch.nan_to_num((X - self.mean).square().nanmean(dim=self.dim, keepdim=True).sqrt(), nan=1.0)
+        self.mean, variance = _nan_moments(X, self.dim)
+        scale = torch.nan_to_num(variance.sqrt(), nan=1.0)
         if self.min_std is not None:
             self.std = torch.where(scale < self.min_std, 1.0, scale)
         else:
@@ -64,7 +66,6 @@ class LinearDetrender:
         self.threshold = threshold
         self.slope = torch.empty((1,))
         self.t_mean = torch.empty((1,))
-        self.applied = torch.empty((1,))
 
     def fit(self, X: torch.Tensor, coords: torch.Tensor) -> None:
         """Fit per-series slopes on context values `X` and timestamps `coords` `(B, T, 1)`."""
@@ -87,8 +88,8 @@ class LinearDetrender:
         var_res = (var_x - slope * cov).clamp_min(0.0)
 
         # Strict inequality guarantees constant contexts (var_x == 0) are never detrended.
-        self.applied = (var_res.sqrt() < self.threshold * var_x.sqrt()) & (n >= 2)
-        self.slope = torch.where(self.applied, slope, 0.0)
+        applied = (var_res.sqrt() < self.threshold * var_x.sqrt()) & (n >= 2)
+        self.slope = torch.where(applied, slope, 0.0)
         self.t_mean = t_mean
 
     def _trend(self, coords: torch.Tensor) -> torch.Tensor:

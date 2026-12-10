@@ -352,13 +352,9 @@ class BandFourierEncoding(nn.Module):
         return self.proj(feats.to(self.proj[0].weight.dtype))
 
 
-def _log_step_coord(t_step: torch.Tensor, max_steps: float = 8192.0) -> torch.Tensor:
-    """Signed log-step coordinate `psi(t) = sign(t) * log1p(|t|) / log1p(8192)`.
-
-    Maps `t_step = 0` to `0.0`, `-1..-24` to `-0.08..-0.36`, `-168` to `-0.57`, and `-8192` to `-1.0`.
-    Gives 1-step boundary precision at `t_end` that is strictly invariant to total context length `T`.
-    """
-    scale = math.log1p(max_steps)
+def _log_step_coord(t_step: torch.Tensor) -> torch.Tensor:
+    """Map elapsed steps to the fixed log scale used by the learned latent anchors."""
+    scale = math.log1p(8192.0)
     return torch.sign(t_step) * (torch.log1p(t_step.abs()) / scale)
 
 
@@ -754,8 +750,8 @@ class CausalPhaseFoldingBank(nn.Module):
         omega_mid: torch.Tensor,
         raw_mid: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None],
         z_summary: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Returns `(q_phase (B, T_q, D), y_phase_fut (B, T_q, 1), y_phase_ctx (B, T_ctx, 1))`."""
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the query features and the fitted context seasonal component."""
         B, T_ctx, _ = y_asinh.shape
         T_q = t_step_fut.shape[1]
         if mask is not None:
@@ -809,7 +805,7 @@ class CausalPhaseFoldingBank(nn.Module):
         q_phase = self.out_ln(self.out_proj(step_feats.to(z_summary.dtype))) + self.val_enc(
             y_phase_fut.to(z_summary.dtype)
         )
-        return q_phase, y_phase_fut, y_phase_ctx
+        return q_phase, y_phase_ctx
 
 
 class FunctionalCovariateBranch(nn.Module):
@@ -1316,7 +1312,7 @@ class Perceiver(nn.Module):
             q = q + self.wave_val_enc(y_wave.to(q.dtype))
 
         z_summary = zt.mean(dim=1)
-        q_phase, _, y_phase_ctx = self.phase_bank(
+        q_phase, y_phase_ctx = self.phase_bank(
             y_asinh,
             t_step_ctx,
             t_step_fut,
