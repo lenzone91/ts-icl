@@ -12,7 +12,7 @@ import torch.nn.functional as F
 
 @dataclass
 class PerceiverIOConfig:
-    """Shape and quantile parameters of the V3.3.2 checkpoint."""
+    """Shape, quantile and forecast limits of the V3.3.2 checkpoint."""
 
     d_model: int = 512
     nhead: int = 8
@@ -23,6 +23,8 @@ class PerceiverIOConfig:
     start_quantile: float = 0.01
     end_quantile: float = 0.99
     nb_quantiles: int = 99
+    max_context_length: int = 8192
+    max_target_length: int = 720
 
 
 

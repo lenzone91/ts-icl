@@ -15,15 +15,18 @@ def model():
 
 def test_load_incite_checkpoint_and_forecast(tmp_path, model):
     path = tmp_path / "best.ckpt"
+    legacy_config = {**vars(model.cfg), "local_k": 0, "num_local_layers": 0}
+    del legacy_config["max_context_length"], legacy_config["max_target_length"]
     torch.save(
         {
-            "cfg": {**vars(model.cfg), "local_k": 0, "num_local_layers": 0},
+            "cfg": legacy_config,
             "ema": model.state_dict(),
             "extra": {"arch": "v332_specialized"},
         },
         path,
     )
     pipe = TSICL(path, device="cpu")
+    assert (pipe.max_context_length, pipe.max_target_length) == (8192, 720)
     history = torch.sin(torch.arange(96) / 4)
     point, q = pipe.forecast(history, prediction_length=12, squeeze_output=False)
     assert point.shape == (1, 1, 12, 1)
@@ -57,9 +60,16 @@ def test_forward_train_with_irregular_time_and_mixed_covariates(model):
     assert torch.isfinite(model.head[-1].weight.grad).all()
 
 
-def test_official_ragged_formats_and_long_horizon(model):
+def test_official_ragged_formats_and_long_horizon(tmp_path, model):
+    model.cfg.max_context_length = 24
+    model.cfg.max_target_length = 8
     pipe = TSICL.from_model(model, device="cpu")
-    pipe.max_target_length = 8
+    path = tmp_path / "custom-limits.ckpt"
+    torch.save(pipe.checkpoint_payload(model.state_dict()), path)
+    pipe = TSICL(path, device="cpu")
+    assert (pipe.max_context_length, pipe.max_target_length) == (24, 8)
+    with pytest.raises(ValueError, match="between 1 and 8"):
+        pipe.forward_train(torch.zeros(1, 24, 1), torch.zeros(1, 9, 1))
     first = torch.arange(20, dtype=torch.float32).sin()
     second = torch.arange(28, dtype=torch.float32).cos()
 

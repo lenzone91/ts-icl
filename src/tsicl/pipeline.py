@@ -38,9 +38,6 @@ class _ForecastInputs:
 class TSICL:
     """Forecast with a local Incite Perceiver V3.3.2 checkpoint."""
 
-    max_context_length = 8192
-    max_target_length = 720
-
     def __init__(
         self,
         model_path: str | Path,
@@ -53,7 +50,7 @@ class TSICL:
         if arch is not None and arch != "v332_specialized":
             raise ValueError(f"Expected a V3.3.2 checkpoint, got {arch!r}.")
         config = checkpoint["cfg"]
-        cfg = PerceiverIOConfig(**{f.name: config[f.name] for f in fields(PerceiverIOConfig)})
+        cfg = PerceiverIOConfig(**{f.name: config[f.name] for f in fields(PerceiverIOConfig) if f.name in config})
         model = SpecializedLatentPerceiverV332(cfg)
         model.load_state_dict(checkpoint["ema"], strict=True)
         self._init_model(model.eval(), device, token_budget)
@@ -82,6 +79,10 @@ class TSICL:
         token_budget: int | Literal["auto"] | None,
     ) -> None:
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        self.max_context_length = model.cfg.max_context_length
+        self.max_target_length = model.cfg.max_target_length
+        self._positive_int(self.max_context_length, "max_context_length")
+        self._positive_int(self.max_target_length, "max_target_length")
         self.forecaster = model.to(self.device)
         self.token_budget = 160_000 if token_budget == "auto" else token_budget
         if self.token_budget is not None:
