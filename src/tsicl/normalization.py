@@ -1,3 +1,5 @@
+"""Fit reversible target transforms on history and normalize available covariate values."""
+
 import torch
 
 # The Perceiver uses unit scale for nearly constant channels.
@@ -71,18 +73,18 @@ class LinearDetrender:
         """Fit per-series slopes on context values `X` and timestamps `coords` `(B, T, 1)`."""
         valid = torch.isfinite(X)
         n = valid.sum(dim=1, keepdim=True).float()
-        n_ = n.clamp_min(1.0)
+        count = n.clamp_min(1.0)
 
         x = torch.where(valid, X, 0.0).float()
         t = torch.where(valid, coords, 0.0).float()
-        t_mean = t.sum(dim=1, keepdim=True) / n_
-        x_mean = x.sum(dim=1, keepdim=True) / n_
+        t_mean = t.sum(dim=1, keepdim=True) / count
+        x_mean = x.sum(dim=1, keepdim=True) / count
         dt = torch.where(valid, t - t_mean, 0.0)
         dx = torch.where(valid, x - x_mean, 0.0)
 
-        var_t = dt.square().sum(dim=1, keepdim=True) / n_
-        var_x = dx.square().sum(dim=1, keepdim=True) / n_
-        cov = (dt * dx).sum(dim=1, keepdim=True) / n_
+        var_t = dt.square().sum(dim=1, keepdim=True) / count
+        var_x = dx.square().sum(dim=1, keepdim=True) / count
+        cov = (dt * dx).sum(dim=1, keepdim=True) / count
 
         slope = torch.where(var_t > 0, cov / var_t.clamp_min(1e-30), 0.0)
         var_res = (var_x - slope * cov).clamp_min(0.0)

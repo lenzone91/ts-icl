@@ -114,26 +114,36 @@ class TSICL:
         query_coords: torch.Tensor | None = None,
         coords_covar: torch.Tensor | None = None,
     ) -> _ForecastInputs:
+        """Use the same grid, masks and context statistics for training and inference."""
         batch, context, _ = series.shape
         self._check_covariate_length(covariates, context, horizon)
         first = max(0, context - lookback)
         if coords_c is None:
             if query_coords is not None or coords_covar is not None:
                 raise ValueError("Custom query and covariate coordinates require coords_c.")
+            # Anchor shorter histories at the same forecast origin as full windows.
             origin = self.max_context_length
-            grid = torch.linspace(
-                0.0, 1.0, origin + self.max_target_length, dtype=torch.float32, device=series.device
-            ).view(1, -1, 1).expand(batch, -1, -1)
-            coords_c = grid[:, origin - min(context, lookback):origin]
-            future_coords = grid[:, origin:origin + horizon]
+            grid = (
+                torch.linspace(0.0, 1.0, origin + self.max_target_length, dtype=torch.float32, device=series.device)
+                .view(1, -1, 1)
+                .expand(batch, -1, -1)
+            )
+            coords_c = grid[:, origin - min(context, lookback) : origin]
+            future_coords = grid[:, origin : origin + horizon]
         else:
-            if coords_c.shape != series.shape or query_coords is None or query_coords.shape != (
-                batch, context + horizon, 1
+            if (
+                coords_c.shape != series.shape
+                or query_coords is None
+                or query_coords.shape != (batch, context + horizon, 1)
             ):
                 raise ValueError("Expected coords_c (B, T, 1) and query_coords (B, T + H, 1).")
             if coords_covar is not None:
                 aligned = query_coords if covariates is not None and covariates.shape[2] > context else coords_c
-                if covariates is None or coords_covar.shape != aligned.shape or not torch.allclose(coords_covar, aligned):
+                if (
+                    covariates is None
+                    or coords_covar.shape != aligned.shape
+                    or not torch.allclose(coords_covar, aligned)
+                ):
                     raise ValueError("Covariate coordinates must align with the target and forecast grid.")
             coords_c = coords_c[:, first:]
             future_coords = query_coords[:, context:]
@@ -142,10 +152,11 @@ class TSICL:
         mask = ~series[..., 0].isnan()
         if not mask.any(dim=1).all():
             raise ValueError("Every forecast lookback must contain an observed target.")
-        detrender = LinearDetrender(threshold=0.5)
+        # Fit on observed history only. Labels use these same statistics.
+        detrender = LinearDetrender()
         detrender.fit(series, coords_c)
         detrended = detrender.transform(series, coords_c)
-        scaler = CustomStandardScaler(dim=1, epsilon=1e-5, min_std=CONSTANT_STD_TOL)
+        scaler = CustomStandardScaler(min_std=CONSTANT_STD_TOL)
         scaler.fit(detrended)
         normalized = scaler.transform(detrended).masked_fill(~mask.unsqueeze(-1), 0.0)
         if covariates is not None:
@@ -191,8 +202,14 @@ class TSICL:
             raise ValueError(f"Training horizon must be between 1 and {self.max_target_length}.")
         with torch.no_grad():
             data = self._prepare(
-                series_c, covariates, horizon, self.max_context_length, labels=target_fut,
-                coords_c=coords_c, query_coords=query_coords, coords_covar=coords_covar,
+                series_c,
+                covariates,
+                horizon,
+                self.max_context_length,
+                labels=target_fut,
+                coords_c=coords_c,
+                query_coords=query_coords,
+                coords_covar=coords_covar,
             )
         preds = self._predict(data)
         assert data.labels is not None
@@ -208,11 +225,12 @@ class TSICL:
         lookback: int,
         denormalize: bool,
     ) -> torch.Tensor:
+        """Extend history with block medians in original units and refit each window."""
         context = series.shape[1]
         known_future = covariates is not None and covariates.shape[2] > context
         out_scaler = None
         if not denormalize:
-            out_scaler = CustomStandardScaler(dim=1, epsilon=1e-5, min_std=CONSTANT_STD_TOL)
+            out_scaler = CustomStandardScaler(min_std=CONSTANT_STD_TOL)
             out_scaler.fit(series[:, -lookback:])
         forecasts = []
         current_covars = covariates
@@ -220,7 +238,7 @@ class TSICL:
             length = min(self.max_target_length, horizon - start)
             if known_future:
                 assert covariates is not None
-                current_covars = covariates[:, :, :context + start + length]
+                current_covars = covariates[:, :, : context + start + length]
 
             data = self._prepare(series, current_covars, length, lookback)
             asinh = self._predict(data).sort(dim=-1).values
@@ -228,8 +246,9 @@ class TSICL:
             quantiles = data.detrender.inv_transform(data.scaler.inv_transform(quantiles), data.future_coords)
             forecasts.append(quantiles)
             if start + length < horizon:
-                series = torch.cat((series, quantiles[..., self._median:self._median + 1]), dim=1)
+                series = torch.cat((series, quantiles[..., self._median : self._median + 1]), dim=1)
                 if current_covars is not None and not known_future:
+                    # Past-only channels become unknown as we advance beyond the observed history.
                     pad = current_covars.new_full((*current_covars.shape[:2], length, 1), torch.nan)
                     current_covars = torch.cat((current_covars, pad), dim=2)
         result = torch.cat(forecasts, dim=1)
@@ -263,7 +282,9 @@ class TSICL:
                 full = self._rollout(
                     series[start:end].to(self.device),
                     covars[start:end].to(self.device) if covars is not None else None,
-                    horizon, lookback, denormalize,
+                    horizon,
+                    lookback,
+                    denormalize,
                 )
             except torch.cuda.OutOfMemoryError:
                 if rows == 1:
@@ -308,6 +329,7 @@ class TSICL:
         indices = [self._quantile_indices[q] for q in qs]
         if point_estimator not in ("mean", "median"):
             raise ValueError("point_estimator must be mean or median.")
+        # The mean estimator always averages model deciles, independent of requested quantiles.
         point_indices = [self._median] if point_estimator == "median" else self._deciles
         series, covars, num_var = adapt_inputs(inputs, covars, prediction_length)
         self.forecaster.eval()
@@ -325,6 +347,7 @@ class TSICL:
             out = run(series, covars).unflatten(0, (-1, num_var))
             return split(out)
 
+        # Batch matching shapes together, then restore the caller’s sample order.
         buckets = defaultdict(list)
         for i, x in enumerate(series):
             cov = None if covars is None else covars[i]

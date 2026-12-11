@@ -1,5 +1,7 @@
 """Checkpoint and public pipeline regressions for the retained Perceiver."""
 
+import math
+
 import pytest
 import torch
 
@@ -51,7 +53,11 @@ def test_forward_train_with_irregular_time_and_mixed_covariates(model):
     times = (torch.arange(t + h, dtype=torch.float32) ** 1.15).view(1, -1, 1)
     times /= times.max()
     preds, target = pipe.forward_train(
-        history, torch.randn(1, h, 1), covariates, coords_c=times[:, :t], query_coords=times,
+        history,
+        torch.randn(1, h, 1),
+        covariates,
+        coords_c=times[:, :t],
+        query_coords=times,
         coords_covar=times,
     )
     assert preds.shape == (1, h, 99)
@@ -97,3 +103,33 @@ def test_forecast_budget_is_optional(model):
         assert batches == [2, 1]
     finally:
         hook.remove()
+
+
+def test_covariate_changes_and_decay_across_missing_values(model):
+    times = torch.tensor([0.0, 1.0, 4.0, 7.0, 8.0, 10.0, 12.0]).view(1, -1, 1)
+    cov = torch.tensor([1.0, 3.0, torch.nan, 6.0, 6.0, 6.0, 7.0]).view(1, 1, -1, 1)
+    feats = model.func_branch._extract_temporal_cov_feats(cov, times)[0]
+    torch.testing.assert_close(feats[2], torch.zeros(12))
+    torch.testing.assert_close(feats[3, 1:4], torch.zeros(3))
+    torch.testing.assert_close(feats[1, 7:10], torch.zeros(3))
+    torch.testing.assert_close(feats[6, 4:7], torch.tensor([6.0, 0.5, math.log(13)]))
+    for column, tau in [(10, 6), (11, 24)]:
+        weights = (torch.tensor([-7.0, -6.0, 0.0]) / tau).softmax(0)
+        expected = weights @ torch.tensor([1.0, 3.0, 6.0]) - 6
+        torch.testing.assert_close(feats[3, column], expected)
+
+
+def test_interleaved_covariates_restore_batch_channel_and_query_order(model):
+    extract = model.func_branch._extract_temporal_cov_feats
+    times = torch.tensor([[-4.0, -3.0, 0.0, -1.0, -2.0], [-5.0, -2.0, 0.0, -3.0, 2.0]])
+    cov = torch.stack((times, -times), dim=1).unsqueeze(-1).requires_grad_()
+    feats = extract(cov, times.unsqueeze(-1)).view(2, 2, 5, 12)
+    for batch in range(2):
+        order = times[batch].argsort()
+        ordered = extract(cov[batch : batch + 1, :, order], times[batch, order].view(1, -1, 1))
+        torch.testing.assert_close(feats[batch, :, order], ordered)
+    # At t=-3 in batch 1, the preceding point is t=-5 and the next is t=-2.
+    torch.testing.assert_close(feats[1, 0, 3, 1:4], torch.tensor([2.0, 1.0, math.log(3)]))
+    torch.testing.assert_close(feats[1, 0, 3, 7:9], torch.ones(2))
+    feats.sum().backward()
+    assert torch.isfinite(cov.grad).all()
