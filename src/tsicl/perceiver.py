@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
-from .covariates import FutureEncoder, TargetBlock
+from .covariates import ChannelBlock, HorizonRead
 from .layers import (
     PreNormCrossBlock,
     ScalarValueEncoding,
@@ -33,7 +33,6 @@ class PerceiverConfig:
     nhead: int = 8
     d_ff: int = 1280
     num_latents: int = 96
-    num_future_latents: int = 32
     num_latent_layers: int = 4
     dropout: float = 0.0
     start_quantile: float = 0.01
@@ -46,8 +45,8 @@ class PerceiverConfig:
     phase_checkpoint_threshold: int = 4096
 
     def __post_init__(self):
-        if self.num_future_latents < 1 or self.num_latents < 12 or self.num_latent_layers < 1:
-            raise ValueError("Expected at least 12 history latents, one future latent and one target block.")
+        if self.num_latents < 12 or self.num_latent_layers < 1:
+            raise ValueError("Expected at least 12 latents and one processing block.")
         if self.nb_quantiles < 1 or not 0 <= self.start_quantile <= self.end_quantile <= 1:
             raise ValueError("Expected a nonempty quantile grid in [0, 1].")
         if self.nb_quantiles > 1 and self.start_quantile == self.end_quantile:
@@ -77,7 +76,6 @@ class Perceiver(nn.Module):
 
         basis = nn.Linear(1, 64)
         self.val_enc = ScalarValueEncoding(d, basis)
-        self.tgt_bind_enc = ScalarValueEncoding(d, basis)
         self.wave_val_enc = ScalarValueEncoding(d, basis)
         self.role_emb = nn.Parameter(torch.randn(3, d) * 0.2)
 
@@ -86,7 +84,7 @@ class Perceiver(nn.Module):
         self.trend_proj = nn.Linear(1, d, bias=False)
         nn.init.normal_(self.trend_proj.weight, std=0.05)
         self.low_latents = nn.Parameter(torch.randn(1, self.m_low, d) * 0.05)
-        anchors = torch.linspace(-1.0, 0.0, self.m_low, dtype=torch.float32).view(1, self.m_low, 1)
+        anchors = torch.linspace(0.0, 1.0, self.m_low, dtype=torch.float32).view(1, self.m_low, 1)
         self.register_buffer("low_anchors", anchors, persistent=False)
         self.low_enc = PreNormCrossBlock(d, cfg.nhead, cfg.d_ff, dropout=cfg.dropout, use_temporal_bias=True)
         self.low_enc_ln = nn.LayerNorm(d)
@@ -121,9 +119,9 @@ class Perceiver(nn.Module):
             mid_kappa_scale=(mid_bins / 56) ** 2,
         )
 
-        self.future_encoder = FutureEncoder(cfg.num_future_latents, d, cfg.nhead, cfg.d_ff, cfg.dropout)
+        self.horizon_read = HorizonRead(d, cfg.nhead, cfg.dropout)
         self.lat_blocks = nn.ModuleList(
-            TargetBlock(d, cfg.nhead, cfg.d_ff, cfg.dropout) for _ in range(cfg.num_latent_layers)
+            ChannelBlock(d, cfg.nhead, cfg.d_ff, cfg.dropout) for _ in range(cfg.num_latent_layers)
         )
         self.lat_ln = nn.LayerNorm(d)
 
@@ -164,125 +162,111 @@ class Perceiver(nn.Module):
         """
         batch, length, _ = series.shape
         context, queries = TimeGrid.from_coords(coords, future_coords)
-        y = torch.asinh(series)
-        values = self.val_enc(y) + self.role_emb[0]
-        values = values * mask.unsqueeze(-1).to(values.dtype)
-        anchors = self.low_anchors.to(context.log_steps.dtype).expand(batch, -1, -1)
-        time_tokens = self.low_time_enc(context.log_steps) + self.trend_proj(context.normalized.to(values.dtype))
-        ema = self.ema_anchor(y, context.steps, mask=mask)
-        target, mid, high = self._encode_channels(
-            values,
-            mask,
-            context.steps,
-            context.log_steps,
-            anchors,
-            time_tokens,
-            scalar=y,
-            ema=ema,
-        )
-
-        query_time = self.low_time_enc(queries.log_steps) + self.trend_proj(queries.normalized.to(values.dtype))
-        past = past_mask = future = future_mask = None
+        horizon = future_coords.shape[1]
+        # Only the target history enters the model. Query labels are never inputs.
+        channels = series.unsqueeze(1)
+        valid = mask.any(dim=1, keepdim=True)
+        has_future = False
         if series_covar is not None and series_covar.shape[1] > 0:
             total = series_covar.shape[2]
-            if total not in (length, length + queries.steps.shape[1]):
-                raise ValueError("Covariates must cover the history or the history plus the full horizon.")
-            cov = torch.asinh(series_covar)
-            history, valid = self._encode_covariates(cov[:, :, :length], y, mask, context, anchors, time_tokens)
-            past = history.flatten(1, 2)
-            past_mask = valid.unsqueeze(-1).expand(-1, -1, self.m_tot).flatten(1, 2)
-            if total > length:
-                known = cov[:, :, length:]
-                observed = torch.isfinite(known[..., 0])
-                # Shared time and value encodings keep the two memories on the same scale.
-                tokens = self.val_enc(known.masked_fill(~observed.unsqueeze(-1), 0)) + query_time.unsqueeze(1)
-                bound = self.future_encoder(tokens, observed, queries.steps, history)
-                available = valid & observed.any(dim=2)
-                future_mask = available.unsqueeze(-1).expand(-1, -1, bound.shape[2]).flatten(1, 2)
-                future = bound.flatten(1, 2)
+            if total not in (length, length + horizon):
+                raise ValueError("Covariates must cover history or history plus horizon.")
+            has_future = total > length
+            valid = torch.cat((valid, torch.isfinite(series_covar[:, :, :length, 0]).any(-1)), dim=1)
+            if has_future:
+                channels = nn.functional.pad(channels, (0, 0, 0, horizon), value=torch.nan)
+            channels = torch.cat((channels, series_covar), dim=1)
+
+        k = channels.size(1)
+        observed = torch.isfinite(channels[..., 0]) & valid.unsqueeze(-1)
+        observed[:, 0, :length] = mask
+        x = torch.asinh(channels.masked_fill(~observed.unsqueeze(-1), 0))
+        values = self.val_enc(x)
+        local = None
+        if has_future:
+            # A missing value contributes exactly zero, including the embedding bias.
+            local = values[:, 1:, length:].masked_fill(~observed[:, 1:, length:, None], 0)
+
+        query_time = self._time_tokens(queries)
+        time = self._time_tokens(context)
+        steps, logs = context.steps, context.log_steps
+        if has_future:
+            time = torch.cat((time, query_time), dim=1)
+            steps = torch.cat((steps, queries.steps), dim=1)
+            logs = torch.cat((logs, queries.log_steps), dim=1)
+
+        # One shared encoder over B*K trajectories. Temporal coordinates stay
+        # relative to the target origin, including for partly observed channels.
+        role = torch.cat((self.role_emb[:1], self.role_emb[1:2].expand(k - 1, -1)))
+        role = role[None, :, None, :]
+        tokens = (values + role).flatten(0, 1)
+        scalar = x.flatten(0, 1)
+        seen = observed.flatten(0, 1)
+        grid = across_channels(steps, k)
+        log_grid = across_channels(logs, k)
+        # Always span the history, even for an empty channel. A collapsed
+        # grid makes the Gaussian decoder bias ill-conditioned in BF16.
+        low_grid = log_grid
+        if has_future:
+            low_grid = torch.cat(
+                (log_grid[:, :length], log_grid[:, length:].masked_fill(~seen[:, length:, None], 0)), dim=1
+            )
+        start = low_grid.amin(dim=1, keepdim=True)
+        end = low_grid.amax(dim=1, keepdim=True)
+        anchors = start + self.low_anchors * (end - start).clamp_min(0.1)
+        ema = self.ema_anchor(scalar[:, :length], grid[:, :length], mask=seen[:, :length])
+        low_queries = (self.low_latents + role).expand(batch, -1, -1, -1).flatten(0, 1)
+        low = self.low_enc(
+            low_queries, tokens + across_channels(time, k), kv_mask=seen, q_coords=anchors, kv_coords=low_grid
+        )
+        low = self.low_enc_ln(low + ema)
+        # Query rows may be interleaved or permuted. Only the chronological
+        # history has neighbor-based integration weights.
+        dt = self.mid_bank._quadrature_dt(context.steps)
+        if has_future:
+            dt = torch.cat((dt, torch.ones_like(queries.steps)), dim=1)
+        weights = across_channels(dt, k) * seen.unsqueeze(-1)
+        mid, raw_mid = self.mid_bank.encode(tokens, grid, weights, scalar)
+        high, raw_high = self.high_bank.encode(tokens, grid, weights, scalar)
+        z = torch.cat((low, mid, high), dim=1).unflatten(0, (batch, k))
 
         for block in self.lat_blocks:
-            if self.training and torch.is_grad_enabled() and batch * self.m_tot >= self.cfg.latent_checkpoint_threshold:
-                target = checkpoint(
-                    block,
-                    target,
-                    past,
-                    past_mask,
-                    future,
-                    future_mask,
-                    use_reentrant=False,
-                )
+            if (
+                self.training
+                and torch.is_grad_enabled()
+                and batch * k * self.m_tot >= self.cfg.latent_checkpoint_threshold
+            ):
+                z = checkpoint(block, z, valid, use_reentrant=False)
             else:
-                target = block(target, past, past_mask, future, future_mask)
-        q = self._decode(
-            self.lat_ln(target),
-            y,
-            mask,
-            context,
-            queries,
-            query_time,
+                z = block(z, valid)
+
+        decoded = self._decode(
+            self.lat_ln(z.flatten(0, 1)),
+            scalar,
+            seen,
+            grid,
+            across_channels(queries.steps, k),
+            across_channels(queries.log_steps, k),
+            across_channels(query_time, k),
             anchors,
             ema,
-            mid,
-            high,
+            raw_mid,
+            raw_high,
         )
-        raw = self.head(self.out_ln(q))
-        return ordered_quantiles(raw, self.quantile_anchor, self.gap_scale)
+        q = self.horizon_read(decoded.unflatten(0, (batch, k)), valid, local)
+        return ordered_quantiles(self.head(self.out_ln(q)), self.quantile_anchor, self.gap_scale)
 
-    def _encode_channels(
-        self,
-        values,
-        mask,
-        steps,
-        log_steps,
-        anchors,
-        time_tokens,
-        *,
-        scalar=None,
-        ema=None,
-    ):
-        """Share the three banks. Only the target needs an EMA anchor and scalar spectra."""
-        role = 0 if scalar is not None else 1
-        queries = (self.low_latents + self.role_emb[role]).expand(values.shape[0], -1, -1).to(values.dtype)
-        low = self.low_enc(
-            queries,
-            time_tokens + values,
-            kv_mask=mask,
-            q_coords=anchors,
-            kv_coords=log_steps,
-        )
-        low = self.low_enc_ln(low if ema is None else low + ema)
-        mid, raw_mid = self.mid_bank.encode(values, steps, mask=mask, y_scalar=scalar)
-        high, raw_high = self.high_bank.encode(values, steps, mask=mask, y_scalar=scalar)
-        return torch.cat((low, mid, high), dim=1), raw_mid, raw_high
-
-    def _encode_covariates(self, past, y, mask, context, anchors, time_tokens):
-        """Flatten channels into the batch for encoding, then restore (B, C, M, D)."""
-        batch, channels = past.shape[:2]
-        observed = torch.isfinite(past)
-        binding = self.tgt_bind_enc(y)
-        binding = binding * mask.unsqueeze(-1).to(binding.dtype)
-        values = self.val_enc(torch.where(observed, past, 0.0)) + binding.unsqueeze(1) * observed + self.role_emb[1]
-        z, _, _ = self._encode_channels(
-            values.flatten(0, 1),
-            observed[..., 0].flatten(0, 1),
-            across_channels(context.steps, channels),
-            across_channels(context.log_steps, channels),
-            across_channels(anchors, channels),
-            across_channels(time_tokens, channels),
-        )
-        z = z.unflatten(0, (batch, channels))
-        valid = observed[..., 0].any(dim=2)
-        # Missing channels are excluded as keys at every mixing layer.
-        return z, valid
+    def _time_tokens(self, grid):
+        return self.low_time_enc(grid.log_steps) + self.trend_proj(grid.normalized)
 
     def _decode(
         self,
         zt,
         y_asinh,
         mask,
-        context,
-        queries,
+        steps,
+        query_steps,
+        query_logs,
         query_time,
         anchors,
         ema_emb,
@@ -294,23 +278,22 @@ class Perceiver(nn.Module):
             self.low_dec(
                 query_time + self.role_emb[2],
                 zt[:, : self.m_low],
-                q_coords=queries.log_steps,
+                q_coords=query_logs,
                 kv_coords=anchors,
             )
             + ema_emb
         )
-        q_mid, yw_mid = self.mid_bank.decode(zt[:, self.m_low : self.m_low + self.m_mid], raw_mid, queries.steps)
-        q_high, yw_high = self.high_bank.decode(zt[:, self.m_low + self.m_mid :], raw_high, queries.steps)
+        q_mid, yw_mid = self.mid_bank.decode(zt[:, self.m_low : self.m_low + self.m_mid], raw_mid, query_steps)
+        q_high, yw_high = self.high_bank.decode(zt[:, self.m_low + self.m_mid :], raw_high, query_steps)
         q = q_low + q_mid + q_high
-        if yw_mid is not None and yw_high is not None:
-            y_wave = (yw_mid + yw_high).clamp(-10.0, 10.0)
-            q = q + self.wave_val_enc(y_wave.to(q.dtype))
+        y_wave = (yw_mid + yw_high).clamp(-10.0, 10.0)
+        q = q + self.wave_val_enc(y_wave.to(q.dtype))
 
         z_summary = zt.mean(dim=1)
         q_phase = self.phase_bank(
             y_asinh,
-            context.steps,
-            queries.steps,
+            steps,
+            query_steps,
             mask,
             self.high_bank.omega,
             raw_high,

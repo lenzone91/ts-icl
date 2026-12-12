@@ -1,23 +1,28 @@
-# Perceiver V4
+# Perceiver V5
 
-V4 learns separate memories for observed history and known future trajectories.
-Use a V4 checkpoint. V3.3.2 and compact checkpoints require the code that trained them.
+Each covariate is a single trajectory spanning its history and all known query
+values in the current forecast block. Use the V5 branch for V5 checkpoints.
+Earlier architectures require their original code.
 
 ## Model
 
-- The target and each covariate use 96 history tokens (32 low, 32 mid, 32 high).
-  Past covariate tokens include the observed target binding.
-- Each known channel has 32 additional learned queries anchored across its forecast
-  horizon. These tokens read observed future values, then the same channel's history.
-  All channels share the encoder. Only channels with history and at least one known
-  future value contribute to the future memory.
-- Four blocks update the target alone. Each applies self-attention, an independent
-  past read, an independent future read and a feed-forward layer. Empty memories
-  contribute zero. A known value can inform predictions at other horizon steps.
-- The compact temporal decoder uses the resulting target latents, Gabor banks and
-  phase folding. The head constructs 99 ordered quantiles from positive gaps.
-- The pipeline fits covariate statistics on history and applies them to both segments.
-  Future values cannot change the historical representation through normalization.
+- All channels use one encoder and a common time origin at the target cutoff.
+  Channel zero is the target. Its forecast values are always masked. A covariate
+  needs at least one observation in the lookback to provide a usable scale.
+- Each trajectory has 96 latents. Low attention covers the channel's time span.
+  The Mid and High Gabor banks preserve phase across the cutoff, with a decaying
+  history window and unit envelope for known future times. EMA and normalization
+  use history only. Query points have unit integration weights, so interleaved
+  queries may appear in any order.
+- Four blocks alternate attention over channels at each latent position and
+  attention over the latents of each channel. Missing channels cannot act as keys.
+- The same temporal decoder reconstructs every channel at each query time.
+  The model adds the observed value embedding to each decoded covariate wherever
+  that value is known. Missing values add exactly zero. The target reads these
+  channels at the same timestamp and predicts 99 ordered quantiles.
+- With fixed channel and latent counts the model is linear in history plus
+  horizon per block. The latent channel interaction is quadratic in channel
+  count. No attention matrix spans pairs of forecast timestamps.
 
 The forecast pipeline accepts the same input forms as official TS-ICL:
 tensors, NumPy arrays, DataFrames, ragged batches and dictionaries with target,
@@ -61,6 +66,5 @@ or `Perceiver.forward` in [perceiver.py](src/tsicl/perceiver.py) for the model.
    applies the inverse transforms before feeding a block median back into the history.
 3. [temporal.py](src/tsicl/temporal.py) converts timestamps to median steps, estimates trends
    and extracts periodic patterns. [layers.py](src/tsicl/layers.py) contains the shared attention blocks.
-4. [covariates.py](src/tsicl/covariates.py) implements the paired future encoder
-   and the target blocks. The forward pass in [perceiver.py](src/tsicl/perceiver.py)
-   constructs both memory masks before applying the blocks.
+4. [covariates.py](src/tsicl/covariates.py) implements the two latent attention
+   axes and the final timestamp-aligned read.

@@ -11,7 +11,7 @@ def test_default_budget_and_shared_scalar_basis():
     model = Perceiver(PerceiverConfig())
     assert model.count_parameters() <= 40_000_000
     encoders = [m for m in model.modules() if isinstance(m, ScalarValueEncoding)]
-    assert len(encoders) == 4
+    assert len(encoders) == 3
     assert len({m.mlp[0] for m in encoders}) == 1
     assert len({m.mlp[2] for m in encoders}) == len(encoders)
     assert model.val_enc.mlp[0].out_features == 64
@@ -49,12 +49,12 @@ def test_model_training_and_fusion_gradients():
     assert (pred.diff(dim=-1) >= 0).all()
     (pred - target).square().mean().backward()
     layer = model.lat_blocks[0]
-    weights = [model.val_enc.mlp[0].weight, model.lat_blocks[0].ff.fc1.weight]
+    weights = [model.val_enc.mlp[0].weight, layer.ff.fc1.weight]
     weights.extend(
         [
-            layer.read_past.attn.q_proj.weight,
-            layer.read_future.attn.q_proj.weight,
-            model.future_encoder.latents,
+            layer.channel_attn.qkv.weight,
+            layer.latent_attn.qkv.weight,
+            model.horizon_read.attn.q_proj.weight,
         ]
     )
     for weight in weights:
@@ -93,4 +93,4 @@ def test_phase_and_future_binding_gradients():
     assert captured[0][0].count_nonzero() == 0
     pred.square().mean().backward()
     assert model.phase_bank.gate_mlp[-1].weight.grad.abs().max() > 0
-    assert model.future_encoder.read_history.attn.kv_proj.weight.grad.abs().max() > 0
+    assert model.horizon_read.attn.kv_proj.weight.grad.abs().max() > 0

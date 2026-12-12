@@ -146,6 +146,9 @@ def _gabor_periods(count: int, low: float, high: float, include_max: bool) -> to
     return torch.tensor(periods[:count], dtype=torch.float32)
 
 
+SpectralState = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+
+
 class GatedCausalGaborBank(nn.Module):
     """Encode and decode causal spectral features with a gated constant-Q Gabor bank."""
 
@@ -194,24 +197,18 @@ class GatedCausalGaborBank(nn.Module):
         self,
         val_tokens: torch.Tensor,
         t_step: torch.Tensor,
-        mask: torch.Tensor | None = None,
-        y_scalar: torch.Tensor | None = None,
-    ) -> tuple[
-        torch.Tensor,
-        tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None],
-    ]:
-        """Project `(N, T, D)` (and optional 1D `y_scalar`) onto Constant-Q Causal Gabor latents."""
-        h = self.in_proj(self.in_norm(val_tokens)).float()
+        dt_w: torch.Tensor,
+        y_scalar: torch.Tensor,
+    ) -> tuple[torch.Tensor, SpectralState]:
+        """One projection over all observations, with phase fixed at the target origin."""
+        h = self.in_norm(val_tokens)
         t_f = t_step.float()
-        dt_w = self._quadrature_dt(t_f)
-        if mask is not None:
-            dt_w = dt_w * mask.float().unsqueeze(-1)
-
         omega = self.omega.float().view(1, 1, self.M)
         period = (2.0 * math.pi) / omega
         q_cycles = self.raw_q.exp().clamp(2.0, 24.0).view(1, 1, self.M)
         tau = (q_cycles * period).clamp(min=1.0)
 
+        # Decay into history and keep all known horizon points at unit envelope.
         win = (t_f / tau).clamp(min=-30.0, max=0.0).exp() * dt_w
         denom = win.sum(dim=1, keepdim=True).clamp(min=1e-6).transpose(1, 2)
         win_t = win.transpose(1, 2)
@@ -222,25 +219,29 @@ class GatedCausalGaborBank(nn.Module):
         cos_mean = cos_w.sum(dim=2, keepdim=True) / denom
         sin_mean = sin_w.sum(dim=2, keepdim=True) / denom
 
-        mean_h = torch.bmm(win_t, h) / denom
-        c_raw = (2.0 * torch.bmm(cos_w, h)) / denom - 2.0 * cos_mean * mean_h
-        s_raw = (2.0 * torch.bmm(sin_w, h)) / denom - 2.0 * sin_mean * mean_h
+        # The bias-free projection commutes with the weighted sum. Project
+        # 2*M coefficients rather than every timestamp, including in backward.
+        weights = torch.cat(
+            (
+                2 * (cos_w - cos_mean * win_t) / denom,
+                2 * (sin_w - sin_mean * win_t) / denom,
+            ),
+            dim=1,
+        )
+        projected = self.in_proj(torch.bmm(weights, h)).float()
+        c_raw, s_raw = projected.chunk(2, dim=1)
 
-        cy_raw: torch.Tensor | None = None
-        sy_raw: torch.Tensor | None = None
-        if y_scalar is not None:
-            ys = y_scalar.float()
-            t_s = t_f / 1000.0
-            mean_y = torch.bmm(win_t, ys) / denom
-            mean_t = torch.bmm(win_t, t_s) / denom
-            mean_ty = torch.bmm(win_t, t_s * ys) / denom
-            mean_t2 = torch.bmm(win_t, t_s * t_s) / denom
-            var_t = (mean_t2 - mean_t * mean_t).clamp(min=1e-6)
-            slope_y = ((mean_ty - mean_t * mean_y) / var_t).clamp(-50.0, 50.0)
-            cos_t = (torch.bmm(cos_w, t_s) / denom) - cos_mean * mean_t
-            sin_t = (torch.bmm(sin_w, t_s) / denom) - sin_mean * mean_t
-            cy_raw = 2.0 * ((torch.bmm(cos_w, ys) / denom) - cos_mean * mean_y - slope_y * cos_t)
-            sy_raw = 2.0 * ((torch.bmm(sin_w, ys) / denom) - sin_mean * mean_y - slope_y * sin_t)
+        ys = y_scalar.float()
+        t_s = t_f / 1000.0
+        # Reuse the same centered weights for the scalar and linear time basis.
+        stats = torch.cat((ys, t_s, t_s * ys, t_s.square()), dim=-1)
+        mean_y, mean_t, mean_ty, mean_t2 = (torch.bmm(win_t, stats) / denom).unbind(-1)
+        var_t = (mean_t2 - mean_t.square()).clamp(min=1e-6)
+        slope = ((mean_ty - mean_t * mean_y) / var_t).clamp(-50.0, 50.0)
+        pairs = torch.bmm(weights, stats[..., :2]).float()
+        cy, sy = pairs.chunk(2, dim=1)
+        cy_raw = (cy[..., 0] - slope * cy[..., 1]).unsqueeze(-1)
+        sy_raw = (sy[..., 0] - slope * sy[..., 1]).unsqueeze(-1)
 
         amp = (c_raw.pow(2).mean(dim=-1, keepdim=True) + s_raw.pow(2).mean(dim=-1, keepdim=True) + 1e-8).sqrt()
         snr = amp / amp.mean(dim=1, keepdim=True).clamp(min=1e-4)
@@ -255,9 +256,9 @@ class GatedCausalGaborBank(nn.Module):
     def decode(
         self,
         z_spectral: torch.Tensor,
-        raw_state: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None],
+        raw_state: SpectralState,
         t_step_query: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Strictly gated phase-locked synthesis in both D-dim feature space and 1D scalar space."""
         _, M, D = z_spectral.shape
         c_raw, s_raw, cy_raw, sy_raw = raw_state
@@ -275,10 +276,8 @@ class GatedCausalGaborBank(nn.Module):
         out_feat = torch.bmm(cos_q, c_eff) + torch.bmm(sin_q, s_eff)
         out_feat = (out_feat * (self.dec_scale.float() / math.sqrt(M))).to(z_spectral.dtype)
 
-        y_wave: torch.Tensor | None = None
-        if cy_raw is not None and sy_raw is not None:
-            sgate = torch.sigmoid(self.scalar_gate_head(z_spectral)).float()
-            y_wave = torch.bmm(cos_q, sgate * cy_raw) + torch.bmm(sin_q, sgate * sy_raw)
+        sgate = torch.sigmoid(self.scalar_gate_head(z_spectral)).float()
+        y_wave = torch.bmm(cos_q, sgate * cy_raw) + torch.bmm(sin_q, sgate * sy_raw)
         return out_feat, y_wave
 
 
@@ -497,29 +496,18 @@ class CausalPhaseFoldingBank(nn.Module):
         t_step_fut: torch.Tensor,
         mask: torch.Tensor | None,
         omega_high: torch.Tensor,
-        raw_high: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None],
+        raw_high: SpectralState,
         omega_mid: torch.Tensor,
-        raw_mid: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None],
+        raw_mid: SpectralState,
         z_summary: torch.Tensor,
     ) -> torch.Tensor:
         """Return seasonal query features."""
         B, T_ctx, _ = y_asinh.shape
+        observed_steps = t_step_ctx.squeeze(-1).float()
         if mask is not None:
-            t_obs_min = (
-                torch.where(
-                    mask,
-                    t_step_ctx.squeeze(-1).float(),
-                    torch.zeros_like(t_step_ctx.squeeze(-1).float()),
-                )
-                .min(dim=1)
-                .values
-            )
-            t_span = (-t_obs_min).clamp(min=0.0)
-        else:
-            t_span = (-t_step_ctx[:, 0, 0].float()).clamp(min=0.0)
+            observed_steps = observed_steps.masked_fill(~mask, 0)
+        t_span = observed_steps.amax(dim=1) - observed_steps.amin(dim=1)
 
-        assert raw_high[2] is not None and raw_high[3] is not None
-        assert raw_mid[2] is not None and raw_mid[3] is not None
         om_h, val_h = self._select_top_periods(omega_high, raw_high[2], raw_high[3], t_span, self.k_high)
         om_m, val_m = self._select_top_periods(omega_mid, raw_mid[2], raw_mid[3], t_span, self.k_mid)
 

@@ -110,7 +110,12 @@ class MultiheadCrossAttention(nn.Module):
             )
             dt_norm = (q_coords.float() - kv_coords.float().transpose(1, 2)) / span  # (B, Nq, Nkv)
             slopes = self.temporal_log_slope.exp().clamp(max=1e4)  # (1, H, 1, 1)
-            attn_bias = (-slopes * dt_norm.pow(2).unsqueeze(1)).to(qh.dtype)  # (B, H, Nq, Nkv)
+            distance = dt_norm.square()
+            if kv_mask is None:
+                # The nearest anchor can be far outside the queried horizon.
+                # Remove the row constant before rounding logits to BF16.
+                distance = distance - distance.amin(dim=-1, keepdim=True)
+            attn_bias = (-slopes * distance.unsqueeze(1)).to(qh.dtype)
 
         attn_mask: torch.Tensor | None = attn_bias
         if kv_mask is not None:

@@ -17,7 +17,7 @@ def test_load_incite_checkpoint_and_forecast(tmp_path, model):
     path = tmp_path / "best.ckpt"
     pipe_payload = TSICL.from_model(model, device="cpu").checkpoint_payload(model.state_dict())
     torch.save(pipe_payload, path)
-    assert pipe_payload["extra"]["arch"] == "perceiver_v4"
+    assert pipe_payload["extra"]["arch"] == "perceiver_v5"
     pipe = TSICL(path, device="cpu")
     assert (pipe.max_context_length, pipe.max_target_length) == (8192, 720)
     history = torch.sin(torch.arange(96) / 4)
@@ -174,17 +174,16 @@ def test_custom_architecture_checkpoint_and_gradients(tmp_path):
         num_latents=18,
         latent_checkpoint_threshold=0,
         phase_checkpoint_threshold=0,
-        num_future_latents=5,
     )
     model = Perceiver(config)
     pipe = TSICL.from_model(model, device="cpu")
-    assert model.m_tot == 18 and model.future_encoder.latents.shape == (1, 5, 32)
+    assert model.m_tot == 18
     history = torch.randn(2, 32, 1)
     cov = torch.randn(2, 2, 36, 1)
     target = torch.randn(2, 4, 1)
     preds, _ = pipe.forward_train(history, target, cov)
     preds.square().mean().backward()
-    assert torch.isfinite(model.future_encoder.latents.grad).all()
+    assert torch.isfinite(model.horizon_read.attn.kv_proj.weight.grad).all()
     path = tmp_path / "custom.ckpt"
     torch.save(pipe.checkpoint_payload(model.state_dict()), path)
     restored = TSICL(path, device="cpu")
@@ -223,6 +222,7 @@ def test_incompatible_quantile_head_is_rejected(tmp_path, model):
         {
             "cfg": {**vars(model.cfg), "monotone_quantiles": False},
             "ema": model.state_dict(),
+            "extra": {"arch": "perceiver_v5"},
         },
         path,
     )
@@ -250,8 +250,54 @@ def test_channel_permutation_and_history_isolation(model):
     torch.testing.assert_close(a.covariates[:, :, :48], b.covariates[:, :, :48])
 
 
-def test_reject_v3_weights(tmp_path):
+@pytest.mark.parametrize("arch", ["perceiver", "perceiver_v4"])
+def test_reject_older_weights(tmp_path, arch):
     path = tmp_path / "v3.ckpt"
-    torch.save({"cfg": {"num_latents": 96}, "ema": {}, "extra": {"arch": "perceiver"}}, path)
-    with pytest.raises(ValueError, match="Perceiver V4"):
+    torch.save({"cfg": {"num_latents": 96}, "ema": {}, "extra": {"arch": arch}}, path)
+    with pytest.raises(ValueError, match="Perceiver V5"):
         TSICL(path, device="cpu")
+
+
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"))],
+)
+def test_sparse_channels_have_finite_gradients_and_empty_channels_are_neutral(device):
+    torch.manual_seed(42)
+    model = Perceiver(PerceiverConfig(d_model=64, nhead=4, d_ff=128, num_latents=24, num_latent_layers=2))
+    pipe = TSICL.from_model(model, device=device)
+    history = torch.randn(2, 64, 1, device=device)
+    labels = torch.randn(2, 96, 1, device=device)
+    cov = torch.full((2, 3, 160, 1), torch.nan, device=device)
+    cov[1, 0, 63] = 1
+    cov[1, 1] = torch.randn(160, 1, device=device)
+    pred, _ = pipe.forward_train(history, labels, cov)
+    pred.square().mean().backward()
+    assert all(torch.isfinite(w.grad).all() for w in model.parameters() if w.grad is not None)
+    with torch.no_grad():
+        solo, _ = pipe.forward_train(history[:1], labels[:1])
+    tol = 0.03 if device == "cuda" else 1e-5
+    torch.testing.assert_close(pred[:1], solo, rtol=tol, atol=tol)
+
+
+def test_same_observations_drive_encoder_and_local_read_without_target_labels(model):
+    pipe = TSICL.from_model(model, device="cpu")
+    history = torch.randn(2, 40, 1)
+    cov = torch.randn(2, 2, 48, 1)
+    cov[:, 0, 40:] = torch.nan
+    cov[:, 1, 42] = torch.nan
+    seen = []
+    hook = model.horizon_read.register_forward_pre_hook(lambda module, args: seen.append(args))
+    pred, _ = pipe.forward_train(history, torch.randn(2, 8, 1), cov)
+    other, _ = pipe.forward_train(history, torch.zeros(2, 8, 1), cov)
+    changed = cov.clone()
+    changed[:, 1, 41] += 5
+    pipe.forward_train(history, torch.zeros(2, 8, 1), changed)
+    hook.remove()
+    torch.testing.assert_close(pred, other)
+    decoded, valid, local = seen[0]
+    assert decoded.shape == (2, 3, 8, 32) and valid.all()
+    assert local[:, 0].count_nonzero() == local[:, 1, 2].count_nonzero() == 0
+    assert not torch.allclose(decoded[:, 2], seen[2][0][:, 2])
+    delta = (local - seen[2][2]).abs().sum(dim=-1)
+    assert (delta[:, 1, 1] > 0).all() and delta.count_nonzero() == 2

@@ -1,20 +1,61 @@
-"""Per-channel future memory and separate reads from the target latents."""
+"""Attention over aligned channels in latent space and at prediction time."""
 
-from __future__ import annotations
-
-import torch
 from torch import nn
 
-from .layers import (
-    FeedForward,
-    MultiheadCrossAttention,
-    PreNormCrossBlock,
-    across_channels,
-)
+from .layers import FeedForward, MultiheadCrossAttention
 
 
-class MemoryRead(nn.Module):
-    """Residual cross-attention with an exact identity for samples without keys."""
+class SelfAttention(nn.Module):
+    """Project Q, K and V in one GEMM for either axis of the latent grid."""
+
+    def __init__(self, d_model, nhead, dropout):
+        super().__init__()
+        self.norm = nn.LayerNorm(d_model)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.out = nn.Linear(d_model, d_model, bias=False)
+        self.nhead = nhead
+        self.dropout = dropout
+
+    def forward(self, x, valid=None):
+        b, n, d = x.shape
+        packed = self.qkv(self.norm(x)).view(b, n, 3, self.nhead, d // self.nhead)
+        q, k, v = packed.permute(2, 0, 3, 1, 4).unbind()
+        y = nn.functional.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=None if valid is None else valid[:, None, None, :],
+            dropout_p=self.dropout if self.training else 0.0,
+        )
+        return self.out(y.transpose(1, 2).reshape(b, n, d))
+
+
+class ChannelBlock(nn.Module):
+    """Mix variables at each latent position, then latents within each variable."""
+
+    def __init__(self, d_model: int, nhead: int, d_ff: int, dropout: float):
+        super().__init__()
+        self.channel_attn = SelfAttention(d_model, nhead, dropout)
+        self.latent_attn = SelfAttention(d_model, nhead, dropout)
+        self.ff_norm = nn.LayerNorm(d_model)
+        self.ff = FeedForward(d_model, d_ff, dropout)
+
+    def forward(self, z, valid):
+        b, k, m, d = z.shape
+        if k > 1:
+            # Target is always a valid key. A sample with no usable covariates
+            # must follow the same path as an individually forecast univariate.
+            x = z.transpose(1, 2).reshape(b * m, k, d)
+            keys = valid[:, None, :].expand(b, m, k).reshape(b * m, k)
+            update = self.channel_attn(x, keys).view(b, m, k, d).transpose(1, 2)
+            z = z + update * valid[:, 1:].any(dim=1)[:, None, None, None]
+        x = z.flatten(0, 1)
+        z = z + self.latent_attn(x).view_as(z)
+        return z + self.ff(self.ff_norm(z))
+
+
+class HorizonRead(nn.Module):
+    """At each query time read decoded covariates plus their aligned observations."""
 
     def __init__(self, d_model: int, nhead: int, dropout: float):
         super().__init__()
@@ -22,57 +63,18 @@ class MemoryRead(nn.Module):
         self.norm_kv = nn.LayerNorm(d_model)
         self.attn = MultiheadCrossAttention(d_model, nhead, dropout)
 
-    def forward(self, query, memory, valid=None):
-        update = self.attn(self.norm_q(query), self.norm_kv(memory), kv_mask=valid)
-        if valid is not None:
-            # The attention kernel uses a fallback key for an entirely masked row.
-            update = update.masked_fill(~valid.any(dim=1)[:, None, None], 0)
-        return query + update
-
-
-class FutureEncoder(nn.Module):
-    """Compress each known trajectory and bind it to its own historical memory."""
-
-    def __init__(self, count: int, d_model: int, nhead: int, d_ff: int, dropout: float):
-        super().__init__()
-        self.latents = nn.Parameter(torch.randn(1, count, d_model) * 0.05)
-        self.register_buffer("fractions", torch.linspace(0, 1, count).view(1, count, 1), persistent=False)
-        self.encode = PreNormCrossBlock(d_model, nhead, d_ff, dropout, use_temporal_bias=True)
-        self.read_history = MemoryRead(d_model, nhead, dropout)
-
-    def forward(self, tokens, observed, steps, history):
-        # Flatten B,C together until after binding. Channel indices carry no learned identity.
-        batch, channels = history.shape[:2]
-        start = steps.amin(dim=1, keepdim=True)
-        end = steps.amax(dim=1, keepdim=True)
-        anchors = start + self.fractions * (end - start)
-        future = self.encode(
-            self.latents.expand(batch * channels, -1, -1),
-            tokens.flatten(0, 1),
-            kv_mask=observed.flatten(0, 1),
-            q_coords=across_channels(anchors, channels),
-            kv_coords=across_channels(steps, channels),
-        )
-        return self.read_history(future, history.flatten(0, 1)).unflatten(0, (batch, channels))
-
-
-class TargetBlock(nn.Module):
-    """Only the target evolves through depth. Each memory has its own softmax."""
-
-    def __init__(self, d_model: int, nhead: int, d_ff: int, dropout: float):
-        super().__init__()
-        self.self_norm = nn.LayerNorm(d_model)
-        self.self_attn = MultiheadCrossAttention(d_model, nhead, dropout)
-        self.read_past = MemoryRead(d_model, nhead, dropout)
-        self.read_future = MemoryRead(d_model, nhead, dropout)
-        self.norm_ff = nn.LayerNorm(d_model)
-        self.ff = FeedForward(d_model, d_ff, dropout)
-
-    def forward(self, target, past=None, past_mask=None, future=None, future_mask=None):
-        x = self.self_norm(target)
-        target = target + self.self_attn(x, x)
-        if past is not None:
-            target = self.read_past(target, past, past_mask)
-        if future is not None:
-            target = self.read_future(target, future, future_mask)
-        return target + self.ff(self.norm_ff(target))
+    def forward(self, decoded, valid, local):
+        target = decoded[:, 0]
+        if decoded.size(1) == 1:
+            return target
+        cov = decoded[:, 1:]
+        if local is not None:
+            cov = cov + local
+        b, c, h, d = cov.shape
+        # Fold horizon into batch: the only attention axis is the channel axis.
+        kv = self.norm_kv(cov.transpose(1, 2).reshape(b * h, c, d))
+        q = self.norm_q(target).reshape(b * h, 1, d)
+        keys = valid[:, 1:]
+        mask = keys[:, None, :].expand(b, h, c).reshape(b * h, c)
+        update = self.attn(q, kv, kv_mask=mask).view(b, h, d)
+        return target + update.masked_fill(~keys.any(dim=1)[:, None, None], 0)

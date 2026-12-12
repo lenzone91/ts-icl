@@ -43,8 +43,8 @@ class TSICL:
     ) -> None:
         checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
         arch = (checkpoint.get("extra") or {}).get("arch")
-        if arch not in (None, "perceiver_v4") or "num_future_latents" not in checkpoint["cfg"]:
-            raise ValueError(f"Expected a Perceiver V4 checkpoint, got {arch!r}.")
+        if arch != "perceiver_v5":
+            raise ValueError(f"Expected a Perceiver V5 checkpoint, got {arch!r}.")
         config = checkpoint["cfg"]
         # The two experimental heads have identical shapes but different semantics.
         if config.get("monotone_quantiles", True) is not True or not config.get("share_scalar_basis", True):
@@ -72,7 +72,7 @@ class TSICL:
         return {
             "cfg": asdict(self.forecaster.cfg),
             "ema": state_dict,
-            "extra": {"arch": "perceiver_v4"},
+            "extra": {"arch": "perceiver_v5"},
         }
 
     def _init_model(
