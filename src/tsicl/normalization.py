@@ -1,58 +1,35 @@
 """Fit reversible target transforms on history and normalize available covariate values."""
 
+from dataclasses import dataclass
+
 import torch
 
 # The Perceiver uses unit scale for nearly constant channels.
 CONSTANT_STD_TOL = 1e-6
 
 
-def _nan_moments(x: torch.Tensor, dim: int | tuple[int, ...]) -> tuple[torch.Tensor, torch.Tensor]:
-    mean = x.nanmean(dim=dim, keepdim=True)
-    variance = (x - mean).square().nanmean(dim=dim, keepdim=True)
-    return torch.nan_to_num(mean, nan=0.0), variance
+@dataclass(frozen=True)
+class Standardizer:
+    """Per-series statistics. Missing values stay missing and flat channels use unit scale."""
 
+    mean: torch.Tensor
+    std: torch.Tensor
 
-def znorm_nan(
-    x: torch.Tensor,
-    min_std: float | None = None,
-    eps: float = 1e-7,
-) -> torch.Tensor:
-    """Z-normalize covariates `(B, C, T, 1)` along time (`dim=-2`), ignoring `NaN`s."""
-    mean, var = _nan_moments(x, dim=-2)
-    std = torch.sqrt(torch.nan_to_num(var, nan=0.0)) + eps
-    if min_std is not None:
-        std = torch.where(std < min_std, torch.ones_like(std), std)
-    return (x - mean) / std
+    @classmethod
+    def fit(cls, x: torch.Tensor, dim: int = 1, *, eps: float = 0.0) -> "Standardizer":
+        mean = x.nanmean(dim=dim, keepdim=True)
+        variance = (x - mean).square().nanmean(dim=dim, keepdim=True)
+        scale = torch.nan_to_num(variance.sqrt(), nan=0.0) + eps
+        return cls(
+            torch.nan_to_num(mean, nan=0.0),
+            torch.where(scale < CONSTANT_STD_TOL, 1.0, scale),
+        )
 
+    def normalize(self, x: torch.Tensor) -> torch.Tensor:
+        return (x - self.mean) / self.std
 
-class CustomStandardScaler:
-    """NaN-aware per-series z-normalization along `dim`, with optional constant-series guard."""
-
-    def __init__(
-        self,
-        dim: int | tuple[int, ...] = 1,
-        epsilon: float = 1e-5,
-        min_std: float | None = None,
-    ) -> None:
-        self.mean = torch.empty((1,))
-        self.std = torch.empty((1,))
-        self.dim = dim
-        self.epsilon = epsilon
-        self.min_std = min_std
-
-    def fit(self, X: torch.Tensor) -> None:
-        self.mean, variance = _nan_moments(X, self.dim)
-        scale = torch.nan_to_num(variance.sqrt(), nan=1.0)
-        if self.min_std is not None:
-            self.std = torch.where(scale < self.min_std, 1.0, scale)
-        else:
-            self.std = torch.where(scale == 0, self.epsilon, scale)
-
-    def transform(self, X: torch.Tensor) -> torch.Tensor:
-        return (X - self.mean) / self.std
-
-    def inv_transform(self, X: torch.Tensor) -> torch.Tensor:
-        return X * self.std + self.mean
+    def denormalize(self, x: torch.Tensor) -> torch.Tensor:
+        return x * self.std + self.mean
 
 
 class LinearDetrender:
@@ -61,7 +38,7 @@ class LinearDetrender:
     Fits an OLS slope on the observed context of each series in FP32 and removes it only when
     the residual standard deviation drops below `threshold * original_std` (i.e. the linear trend
     explains more than `1 - threshold**2` of the context variance; 75% at `threshold=0.5`).
-    Only the slope is removed; the level is handled by the subsequent `CustomStandardScaler`.
+    Only the slope is removed; the level is handled by the subsequent `Standardizer`.
     """
 
     def __init__(self, threshold: float = 0.5) -> None:

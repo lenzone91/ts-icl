@@ -1,7 +1,5 @@
 """Checkpoint and public pipeline regressions for the retained Perceiver."""
 
-import math
-
 import pytest
 import torch
 
@@ -17,16 +15,9 @@ def model():
 
 def test_load_incite_checkpoint_and_forecast(tmp_path, model):
     path = tmp_path / "best.ckpt"
-    legacy_config = {**vars(model.cfg), "local_k": 0, "num_local_layers": 0}
-    del legacy_config["max_context_length"], legacy_config["max_target_length"]
-    torch.save(
-        {
-            "cfg": legacy_config,
-            "ema": model.state_dict(),
-            "extra": {"arch": "v332_specialized"},
-        },
-        path,
-    )
+    pipe_payload = TSICL.from_model(model, device="cpu").checkpoint_payload(model.state_dict())
+    torch.save(pipe_payload, path)
+    assert pipe_payload["extra"]["arch"] == "perceiver_v4"
     pipe = TSICL(path, device="cpu")
     assert (pipe.max_context_length, pipe.max_target_length) == (8192, 720)
     history = torch.sin(torch.arange(96) / 4)
@@ -37,7 +28,11 @@ def test_load_incite_checkpoint_and_forecast(tmp_path, model):
 
     history[12:16] = torch.nan
     cov = torch.randn(108)
-    dict_input = {"target": history, "past_covariates": {"x": cov[:96]}, "future_covariates": {"x": cov[96:]}}
+    dict_input = {
+        "target": history,
+        "past_covariates": {"x": cov[:96]},
+        "future_covariates": {"x": cov[96:]},
+    }
     _, dict_q = pipe.forecast([dict_input], prediction_length=12, squeeze_output=False)
     _, tensor_q = pipe.forecast(history, covars=cov.view(1, -1, 1), prediction_length=12, squeeze_output=False)
     torch.testing.assert_close(dict_q, tensor_q)
@@ -105,31 +100,158 @@ def test_forecast_budget_is_optional(model):
         hook.remove()
 
 
-def test_covariate_changes_and_decay_across_missing_values(model):
-    times = torch.tensor([0.0, 1.0, 4.0, 7.0, 8.0, 10.0, 12.0]).view(1, -1, 1)
-    cov = torch.tensor([1.0, 3.0, torch.nan, 6.0, 6.0, 6.0, 7.0]).view(1, 1, -1, 1)
-    feats = model.func_branch._extract_temporal_cov_feats(cov, times)[0]
-    torch.testing.assert_close(feats[2], torch.zeros(12))
-    torch.testing.assert_close(feats[3, 1:4], torch.zeros(3))
-    torch.testing.assert_close(feats[1, 7:10], torch.zeros(3))
-    torch.testing.assert_close(feats[6, 4:7], torch.tensor([6.0, 0.5, math.log(13)]))
-    for column, tau in [(10, 6), (11, 24)]:
-        weights = (torch.tensor([-7.0, -6.0, 0.0]) / tau).softmax(0)
-        expected = weights @ torch.tensor([1.0, 3.0, 6.0]) - 6
-        torch.testing.assert_close(feats[3, column], expected)
+def test_unknown_future_matches_past_only_across_rollout(model):
+    model.cfg.max_target_length = 4
+    pipe = TSICL.from_model(model, device="cpu")
+    history = torch.randn(2, 48, 1)
+    past = torch.randn(2, 48, 2)
+    padded = torch.cat((past, torch.full((2, 9, 2), torch.nan)), dim=1)
+    expected = pipe.forecast(history, past, prediction_length=9)
+    actual = pipe.forecast(history, padded, prediction_length=9)
+    torch.testing.assert_close(actual, expected)
 
 
-def test_interleaved_covariates_restore_batch_channel_and_query_order(model):
-    extract = model.func_branch._extract_temporal_cov_feats
-    times = torch.tensor([[-4.0, -3.0, 0.0, -1.0, -2.0], [-5.0, -2.0, 0.0, -3.0, 2.0]])
-    cov = torch.stack((times, -times), dim=1).unsqueeze(-1).requires_grad_()
-    feats = extract(cov, times.unsqueeze(-1)).view(2, 2, 5, 12)
-    for batch in range(2):
-        order = times[batch].argsort()
-        ordered = extract(cov[batch : batch + 1, :, order], times[batch, order].view(1, -1, 1))
-        torch.testing.assert_close(feats[batch, :, order], ordered)
-    # At t=-3 in batch 1, the preceding point is t=-5 and the next is t=-2.
-    torch.testing.assert_close(feats[1, 0, 3, 1:4], torch.tensor([2.0, 1.0, math.log(3)]))
-    torch.testing.assert_close(feats[1, 0, 3, 7:9], torch.ones(2))
-    feats.sum().backward()
-    assert torch.isfinite(cov.grad).all()
+def test_conditioning_uses_whole_known_trajectory_per_sample(model):
+    model.eval()
+    history = torch.randn(2, 32, 1)
+    coords = torch.arange(36.0).reshape(1, -1, 1).expand(2, -1, -1)
+    cov = torch.randn(2, 2, 36, 1)
+    cov[0, :, 32:] = torch.nan
+    cov[1, 0, 33:] = torch.nan
+    cov[1, 1, :32] = torch.nan
+
+    def run(values):
+        return model(
+            history,
+            coords[:, :32],
+            coords[:, 32:],
+            mask=torch.isfinite(history[..., 0]),
+            series_covar=values,
+        )
+
+    baseline = run(cov[:, :, :32])
+    actual = run(cov)
+    torch.testing.assert_close(actual[0], baseline[0])
+    # A single known time can inform other steps via the shared target memory.
+    assert not torch.allclose(actual[1, 1:], baseline[1, 1:])
+    cov[1, 1, 32:] += 100
+    torch.testing.assert_close(run(cov), actual)
+    assert not torch.allclose(actual[1, 0], baseline[1, 0])
+
+
+def test_custom_grid_rejects_misaligned_history(model):
+    pipe = TSICL.from_model(model, device="cpu")
+    times = torch.arange(36.0).view(1, -1, 1)
+    history = times[:, :32]
+    cov = times.unsqueeze(1)
+    with pytest.raises(ValueError, match="start with coords_c"):
+        pipe.forward_train(
+            history,
+            times[:, 32:],
+            cov,
+            coords_c=history + 0.5,
+            query_coords=times,
+            coords_covar=times,
+        )
+    with pytest.raises(ValueError, match="Covariate coordinates"):
+        pipe.forward_train(
+            history,
+            times[:, 32:],
+            cov,
+            coords_c=history,
+            query_coords=times,
+            coords_covar=times + 1,
+        )
+
+
+def test_custom_architecture_checkpoint_and_gradients(tmp_path):
+    torch.manual_seed(42)
+    config = PerceiverConfig(
+        d_model=32,
+        nhead=4,
+        d_ff=64,
+        num_latent_layers=2,
+        num_latents=18,
+        latent_checkpoint_threshold=0,
+        phase_checkpoint_threshold=0,
+        num_future_latents=5,
+    )
+    model = Perceiver(config)
+    pipe = TSICL.from_model(model, device="cpu")
+    assert model.m_tot == 18 and model.future_encoder.latents.shape == (1, 5, 32)
+    history = torch.randn(2, 32, 1)
+    cov = torch.randn(2, 2, 36, 1)
+    target = torch.randn(2, 4, 1)
+    preds, _ = pipe.forward_train(history, target, cov)
+    preds.square().mean().backward()
+    assert torch.isfinite(model.future_encoder.latents.grad).all()
+    path = tmp_path / "custom.ckpt"
+    torch.save(pipe.checkpoint_payload(model.state_dict()), path)
+    restored = TSICL(path, device="cpu")
+    assert restored.forecaster.cfg == config
+    torch.testing.assert_close(restored.forward_train(history, target, cov)[0], preds)
+
+
+def test_interleaved_training_grid_after_lookback_crop(model):
+    model.cfg.max_context_length = 24
+    pipe = TSICL.from_model(model, device="cpu")
+    history = torch.randn(1, 32, 1)
+    times = torch.arange(32.0).reshape(1, -1, 1)
+    queries = torch.tensor([20.5, 15.5, 18.5]).view(1, -1, 1)
+    cov = torch.randn(1, 2, 35, 1)
+    target = torch.randn_like(queries)
+
+    def predict(indices):
+        combined = torch.cat((times, queries[:, indices]), dim=1)
+        values = torch.cat((cov[:, :, :32], cov[:, :, 32:][:, :, indices]), dim=2)
+        return pipe.forward_train(
+            history,
+            target[:, indices],
+            values,
+            coords_c=times,
+            query_coords=combined,
+            coords_covar=combined,
+        )[0]
+
+    perm = [1, 2, 0]
+    torch.testing.assert_close(predict(perm), predict([0, 1, 2])[:, perm])
+
+
+def test_incompatible_quantile_head_is_rejected(tmp_path, model):
+    path = tmp_path / "incompatible.ckpt"
+    torch.save(
+        {
+            "cfg": {**vars(model.cfg), "monotone_quantiles": False},
+            "ema": model.state_dict(),
+        },
+        path,
+    )
+    with pytest.raises(ValueError, match="Incompatible experimental"):
+        TSICL(path, device="cpu")
+
+
+def test_channel_permutation_and_history_isolation(model):
+    pipe = TSICL.from_model(model.eval(), device="cpu")
+    history = torch.randn(2, 64, 1)
+    cov = torch.randn(2, 3, 72, 1)
+    cov[:, 2, 64:] = torch.nan
+    cov[0, 0, 65] = torch.nan
+
+    def predict(values):
+        return pipe._predict(pipe._prepare(history, values, 8, 48))
+
+    reference = predict(cov)
+    torch.testing.assert_close(reference, predict(cov[:, [2, 0, 1]]))
+    scenario = cov.clone()
+    scenario[:, :2, 64:] = cov[:, [1, 0], 64:]
+    assert not torch.allclose(reference, predict(scenario))
+    a = pipe._prepare(history, cov, 8, 48)
+    b = pipe._prepare(history, scenario, 8, 48)
+    torch.testing.assert_close(a.covariates[:, :, :48], b.covariates[:, :, :48])
+
+
+def test_reject_v3_weights(tmp_path):
+    path = tmp_path / "v3.ckpt"
+    torch.save({"cfg": {"num_latents": 96}, "ema": {}, "extra": {"arch": "perceiver"}}, path)
+    with pytest.raises(ValueError, match="Perceiver V4"):
+        TSICL(path, device="cpu")

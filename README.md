@@ -1,15 +1,23 @@
-# Perceiver
+# Perceiver V4
 
-This branch contains a Perceiver forecaster and its shared input pipeline. It loads a local
-Incite checkpoint with `cfg` and `ema` entries. The covariate projection expects 12 features. Earlier
-checkpoints with a six-feature projection cannot be loaded directly.
+V4 learns separate memories for observed history and known future trajectories.
+Use a V4 checkpoint. V3.3.2 and compact checkpoints require the code that trained them.
 
 ## Model
 
-- The temporal encoder combines log-recency latents, multi-scale EMA and gated Gabor banks.
-- The phase bank folds the context over selected periods. Its middle-frequency band uses 168 bins.
-- The functional branch binds covariates to the locally centered and de-seasonalized target.
-- The prediction head returns 99 quantiles from 0.01 to 0.99 for the experiment checkpoint.
+- The target and each covariate use 96 history tokens (32 low, 32 mid, 32 high).
+  Past covariate tokens include the observed target binding.
+- Each known channel has 32 additional learned queries anchored across its forecast
+  horizon. These tokens read observed future values, then the same channel's history.
+  All channels share the encoder. Only channels with history and at least one known
+  future value contribute to the future memory.
+- Four blocks update the target alone. Each applies self-attention, an independent
+  past read, an independent future read and a feed-forward layer. Empty memories
+  contribute zero. A known value can inform predictions at other horizon steps.
+- The compact temporal decoder uses the resulting target latents, Gabor banks and
+  phase folding. The head constructs 99 ordered quantiles from positive gaps.
+- The pipeline fits covariate statistics on history and applies them to both segments.
+  Future values cannot change the historical representation through normalization.
 
 The forecast pipeline accepts the same input forms as official TS-ICL:
 tensors, NumPy arrays, DataFrames, ragged batches and dictionaries with target,
@@ -17,7 +25,7 @@ past covariates and optional known future covariates. It prepares the masks,
 scales and time coordinates, then calls the Perceiver directly.
 `forward_train` shares that preprocessing on raw batches from Incite.
 The model returns its raw quantiles in `asinh` space and the forecast pipeline
-sorts them and restores the data scale. Optional inference augmentations can
+restores the data scale. Optional inference augmentations can
 be applied by the caller.
 
 Inference uses `batch_size` by default. Pass an explicit `token_budget` to
@@ -53,7 +61,6 @@ or `Perceiver.forward` in [perceiver.py](src/tsicl/perceiver.py) for the model.
    applies the inverse transforms before feeding a block median back into the history.
 3. [temporal.py](src/tsicl/temporal.py) converts timestamps to median steps, estimates trends
    and extracts periodic patterns. [layers.py](src/tsicl/layers.py) contains the shared attention blocks.
-4. [covariates.py](src/tsicl/covariates.py) learns how the target responds to known covariate values.
-   Each channel contributes its value, three changes with their slopes and elapsed times,
-   and deviations from two exponential means. Interleaved queries are reordered on the CPU
-   for feature extraction and returned in their original order.
+4. [covariates.py](src/tsicl/covariates.py) implements the paired future encoder
+   and the target blocks. The forward pass in [perceiver.py](src/tsicl/perceiver.py)
+   constructs both memory masks before applying the blocks.

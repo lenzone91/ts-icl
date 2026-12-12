@@ -3,43 +3,57 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from .layers import ScalarValueEncoding
 
 
-def compute_step_coords(
-    coords: torch.Tensor, target_coords: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Convert raw continuous coordinates into dimensionless step-scale and span-normalized views.
+@dataclass(frozen=True)
+class TimeGrid:
+    """Three views of the same timestamps, all anchored on the observed context."""
 
-    Anchored strictly on the context grid (`coords`) so target queries never leak into context
-    normalization:
-      - `t_step_* = (c - t_end) / dt_med`: dimensionless physical step units (`<= 0` in context,
-        `> 0` in forecast, `<= 0` inside context for imputation). Invariant to `grid_len` and
-        `[0, 1]` rescaling (`make_grid(8912)` and irregular `[0, 1]` grids share identical units).
-      - `t_norm_* = (c - t_end) / span`: scale-invariant relative time in `[-1, 0]` (context)
-        and clamped `[-2, 2]` (queries) for slow trends and log-recency temporal anchors.
-    """
-    t_min = coords.amin(dim=1, keepdim=True)
-    t_end = coords.amax(dim=1, keepdim=True)
-    span = (t_end - t_min).clamp(min=1e-6)
+    steps: torch.Tensor
+    normalized: torch.Tensor
+    log_steps: torch.Tensor
 
-    if coords.shape[1] > 1:
-        diffs = (coords[:, 1:] - coords[:, :-1]).abs().clamp(min=1e-7)
-        dt_med = diffs.median(dim=1, keepdim=True).values.clamp(min=1e-7)
-    else:
-        dt_med = torch.ones_like(span)
+    @staticmethod
+    def validate(context, combined, covariate_coords, covariates):
+        """The combined grid must start with the actual history, even for interleaved queries."""
+        length = context.shape[1]
+        if not torch.isfinite(combined).all() or not torch.equal(context, combined[:, :length]):
+            raise ValueError("query_coords must be finite and start with coords_c.")
+        if (context[:, 1:] < context[:, :-1]).any():
+            raise ValueError("Context timestamps must be chronological.")
+        if covariate_coords is not None:
+            expected = combined if covariates is not None and covariates.shape[2] > length else context
+            if (
+                covariates is None
+                or covariate_coords.shape != expected.shape
+                or not torch.equal(covariate_coords, expected)
+            ):
+                raise ValueError("Covariate coordinates must align with the target and forecast grid.")
 
-    t_step_ctx = (coords - t_end) / dt_med
-    t_step_fut = (target_coords - t_end) / dt_med
-    t_norm_ctx = (coords - t_end) / span
-    t_norm_fut = ((target_coords - t_end) / span).clamp(-2.0, 2.0)
-    return t_step_ctx, t_step_fut, t_norm_ctx, t_norm_fut
+    @classmethod
+    def from_coords(cls, context: torch.Tensor, queries: torch.Tensor) -> tuple[TimeGrid, TimeGrid]:
+        """Periods use median steps, trends use span, and attention uses signed log steps."""
+        end = context.amax(dim=1, keepdim=True)
+        span = (end - context.amin(dim=1, keepdim=True)).clamp_min(1e-6)
+        if context.shape[1] > 1:
+            gaps = context.diff(dim=1).abs().clamp_min(1e-7)
+            step = gaps.median(dim=1, keepdim=True).values
+        else:
+            step = torch.ones_like(span)
+
+        def grid(coords):
+            offset = coords - end
+            steps = offset / step
+            return cls(steps, (offset / span).clamp(-2, 2), _log_step_coord(steps))
+
+        return grid(context), grid(queries)
 
 
 class BandFourierEncoding(nn.Module):
@@ -55,9 +69,12 @@ class BandFourierEncoding(nn.Module):
     ) -> None:
         super().__init__()
         self.include_linear_t = include_linear_t
-        freqs = torch.logspace(math.log10(min_cycles), math.log10(max_cycles), num_bands, dtype=torch.float32) * (
-            2.0 * math.pi
-        )
+        freqs = torch.logspace(
+            math.log10(min_cycles),
+            math.log10(max_cycles),
+            num_bands,
+            dtype=torch.float32,
+        ) * (2.0 * math.pi)
         self.register_buffer("freqs", freqs, persistent=False)
         in_dim = (1 if include_linear_t else 0) + 2 * num_bands
         self.proj = nn.Sequential(
@@ -85,6 +102,50 @@ def _log_step_coord(t_step: torch.Tensor) -> torch.Tensor:
     return torch.sign(t_step) * (torch.log1p(t_step.abs()) / scale)
 
 
+# Priority matters for small banks. Daily, weekly and annual cycles come first.
+_CALENDAR_PERIODS = (
+    24.0,
+    7.0,
+    168.0,
+    365.0,
+    12.0,
+    96.0,
+    52.0,
+    48.0,
+    336.0,
+    6.0,
+    84.0,
+    8.0,
+    14.0,
+    28.0,
+    4.0,
+    56.0,
+    42.0,
+    33.6,
+    32.0,
+    30.0,
+    21.0,
+    16.0,
+    4.8,
+    3.5,
+    2.3333,
+)
+
+
+def _gabor_periods(count: int, low: float, high: float, include_max: bool) -> torch.Tensor:
+    """Reserve calendar periods, then bisect the largest remaining log-frequency gaps."""
+    calendar = [p for p in _CALENDAR_PERIODS if low < p < high]
+    # The upper endpoint can belong to the next bank. Keep it as a boundary
+    # during subdivision so the last interval still receives its fair share.
+    size = count if include_max else count + 1
+    periods = sorted([low, high, *calendar[: size - 2]])
+    while len(periods) < size:
+        left, right = max(zip(periods, periods[1:]), key=lambda pair: pair[1] / pair[0])
+        periods.append(math.sqrt(left * right))
+        periods.sort()
+    return torch.tensor(periods[:count], dtype=torch.float32)
+
+
 class GatedCausalGaborBank(nn.Module):
     """Encode and decode causal spectral features with a gated constant-Q Gabor bank."""
 
@@ -95,46 +156,13 @@ class GatedCausalGaborBank(nn.Module):
         min_period: float = 2.0,
         max_period: float = 2048.0,
         init_q_cycles: float = 6.0,
+        include_max: bool = True,
     ) -> None:
         super().__init__()
         self.M = num_latents
         self.d_model = d_model
 
-        cal_periods = [
-            365.0,
-            336.0,
-            168.0,
-            96.0,
-            84.0,
-            56.0,
-            52.0,
-            48.0,
-            42.0,
-            33.6,
-            32.0,
-            30.0,
-            28.0,
-            24.0,
-            21.0,
-            16.0,
-            14.0,
-            12.0,
-            8.0,
-            7.0,
-            6.0,
-            4.8,
-            4.0,
-            3.5,
-            2.3333,
-        ]
-        cal_in = [p for p in cal_periods if min_period <= p <= max_period]
-        if len(cal_in) >= num_latents:
-            periods = torch.logspace(math.log10(min_period), math.log10(max_period), num_latents, dtype=torch.float32)
-        else:
-            n_log = num_latents - len(cal_in)
-            log_p = torch.logspace(math.log10(min_period), math.log10(max_period), n_log).tolist()
-            periods = torch.tensor(sorted(cal_in + log_p)[:num_latents], dtype=torch.float32)
-
+        periods = _gabor_periods(num_latents, min_period, max_period, include_max)
         omega = (2.0 * math.pi) / periods
         self.register_buffer("omega", omega, persistent=True)
         self.raw_q = nn.Parameter(torch.full((num_latents,), math.log(init_q_cycles)))
@@ -168,7 +196,10 @@ class GatedCausalGaborBank(nn.Module):
         t_step: torch.Tensor,
         mask: torch.Tensor | None = None,
         y_scalar: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]]:
+    ) -> tuple[
+        torch.Tensor,
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None],
+    ]:
         """Project `(N, T, D)` (and optional 1D `y_scalar`) onto Constant-Q Causal Gabor latents."""
         h = self.in_proj(self.in_norm(val_tokens)).float()
         t_f = t_step.float()
@@ -254,11 +285,14 @@ class GatedCausalGaborBank(nn.Module):
 class CausalMultiScaleEMA(nn.Module):
     """Exact O(T) multi-scale causal level, dimensionless slope, and local volatility summary.
 
-    Anchors the recent operating level across `tau in {4, 16, 64, 256, 1024, 4096}` steps so long
-    contexts (`T = 8192`) with seasonal/annual drift never pull forecasts back toward the global mean.
+    Each configured decay scale summarizes a different portion of the history.
     """
 
-    def __init__(self, d_model: int, taus: tuple[float, ...] = (4.0, 16.0, 64.0, 256.0, 1024.0, 4096.0)) -> None:
+    def __init__(
+        self,
+        d_model: int,
+        taus: tuple[float, ...] = (4.0, 16.0, 64.0, 256.0, 1024.0, 4096.0),
+    ) -> None:
         super().__init__()
         self.register_buffer("taus", torch.tensor(taus, dtype=torch.float32), persistent=False)
         self.n_scales = len(taus)
@@ -269,7 +303,12 @@ class CausalMultiScaleEMA(nn.Module):
         )
         self.ln = nn.LayerNorm(d_model)
 
-    def forward(self, y_asinh: torch.Tensor, t_step: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        y_asinh: torch.Tensor,
+        t_step: torch.Tensor,
+        mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Returns normalized scale-invariant summary embedding `(B, 1, D)`."""
         ys = y_asinh.float()
         tf = t_step.float()
@@ -293,43 +332,6 @@ class CausalMultiScaleEMA(nn.Module):
         return self.ln(self.proj(feats.to(y_asinh.dtype))).unsqueeze(1)
 
 
-def _exponential_prefix(decay: torch.Tensor, updates: torch.Tensor) -> torch.Tensor:
-    """Apply the recurrence state[t] = decay[t] * state[t-1] + updates[t].
-
-    Compose adjacent updates, scan the pairs, then reconstruct the even
-    positions. Every level halves the work and the decays stay in [0, 1].
-    """
-    length = updates.shape[1]
-    if length <= 1:
-        return updates
-    even_decay, odd_decay = decay[:, ::2], decay[:, 1::2]
-    even_update, odd_update = updates[:, ::2], updates[:, 1::2]
-    pairs = odd_update.shape[1]
-    odd_state = _exponential_prefix(
-        odd_decay * even_decay[:, :pairs],
-        odd_update + odd_decay * even_update[:, :pairs],
-    )
-    prev_odd = F.pad(odd_state, (0, 0, 1, 0))[:, : even_update.shape[1]]
-    even_state = even_update + even_decay * prev_odd
-    interleaved = torch.stack((even_state[:, :pairs], odd_state), dim=2).flatten(1, 2)
-    return torch.cat((interleaved, even_state[:, pairs:]), dim=1)
-
-
-def _causal_local_level(
-    values: torch.Tensor, times: torch.Tensor, mask: torch.Tensor | None, tau: float = 168.0
-) -> torch.Tensor:
-    """Normalized exponential mean over observed values up to each timestamp."""
-    steps = times.float().diff(dim=1, prepend=times[:, :1].float())
-    decay = (-steps.clamp_min(0.0) / tau).exp()
-    observed = torch.isfinite(values)
-    if mask is not None:
-        observed = observed & mask.unsqueeze(-1)
-    safe_values = torch.where(observed, values.float(), 0.0)
-    weights = observed.float()
-    numerator, mass = _exponential_prefix(decay, torch.cat((safe_values, weights), dim=-1)).split(1, dim=-1)
-    return (numerator / mass.clamp_min(1e-8)).to(values.dtype)
-
-
 class CausalPhaseFoldingBank(nn.Module):
     """Recover repeating shapes that a single sinusoid cannot represent.
 
@@ -346,6 +348,9 @@ class CausalPhaseFoldingBank(nn.Module):
         m_phi_high: int = 32,
         m_phi_mid: int = 56,
         mid_kappa_scale: float = 1.0,
+        checkpoint_threshold: int = 4096,
+        *,
+        scalar_basis: nn.Linear,
     ) -> None:
         super().__init__()
         self.k_high = k_high
@@ -354,9 +359,18 @@ class CausalPhaseFoldingBank(nn.Module):
         self.m_phi_high = m_phi_high
         self.m_phi_mid = m_phi_mid
         self.mid_kappa_scale = mid_kappa_scale
+        self.checkpoint_threshold = checkpoint_threshold
 
-        self.register_buffer("theta_high", torch.linspace(0.0, 2.0 * math.pi, m_phi_high + 1)[:-1], persistent=False)
-        self.register_buffer("theta_mid", torch.linspace(0.0, 2.0 * math.pi, m_phi_mid + 1)[:-1], persistent=False)
+        self.register_buffer(
+            "theta_high",
+            torch.linspace(0.0, 2.0 * math.pi, m_phi_high + 1)[:-1],
+            persistent=False,
+        )
+        self.register_buffer(
+            "theta_mid",
+            torch.linspace(0.0, 2.0 * math.pi, m_phi_mid + 1)[:-1],
+            persistent=False,
+        )
 
         self.log_kappa_high = nn.Parameter(torch.tensor(math.log(24.0)))
         self.log_kappa_mid = nn.Parameter(torch.tensor(math.log(48.0)))
@@ -372,13 +386,7 @@ class CausalPhaseFoldingBank(nn.Module):
         )
         nn.init.constant_(self.gate_mlp[-1].bias, -2.5)
 
-        self.out_proj = nn.Sequential(
-            nn.Linear(self.k_tot * 3, d_model),
-            nn.GELU(),
-            nn.Linear(d_model, d_model),
-        )
-        self.out_ln = nn.LayerNorm(d_model)
-        self.val_enc = ScalarValueEncoding(d_model)
+        self.val_enc = ScalarValueEncoding(d_model, scalar_basis)
 
     @staticmethod
     def _select_top_periods(
@@ -419,7 +427,7 @@ class CausalPhaseFoldingBank(nn.Module):
         log_kappa: torch.Tensor,
         log_q: torch.Tensor,
         kappa_scale: float = 1.0,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         B, T_ctx, _ = y_asinh.shape
         T_q = t_step_fut.shape[1]
         K = sel_omega.shape[1]
@@ -468,7 +476,6 @@ class CausalPhaseFoldingBank(nn.Module):
         amp_fold = (proto_y.pow(2).mean(dim=1, keepdim=True) + 1e-8).sqrt().view(B, K, 1)
 
         v_mask = sel_valid.float().view(B, K, 1)
-        y_hat_ctx = y_hat_ctx.view(B, K, T_ctx) * v_mask
         y_hat_fut = y_hat_fut.view(B, K, T_q) * v_mask
         r2 = r2 * v_mask
         amp_fold = amp_fold * v_mask
@@ -481,7 +488,7 @@ class CausalPhaseFoldingBank(nn.Module):
             ],
             dim=-1,
         )
-        return y_hat_ctx, y_hat_fut, r2, cues
+        return y_hat_fut, cues
 
     def forward(
         self,
@@ -494,13 +501,16 @@ class CausalPhaseFoldingBank(nn.Module):
         omega_mid: torch.Tensor,
         raw_mid: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None],
         z_summary: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return the query features and the fitted context seasonal component."""
+    ) -> torch.Tensor:
+        """Return seasonal query features."""
         B, T_ctx, _ = y_asinh.shape
-        T_q = t_step_fut.shape[1]
         if mask is not None:
             t_obs_min = (
-                torch.where(mask, t_step_ctx.squeeze(-1).float(), torch.zeros_like(t_step_ctx.squeeze(-1).float()))
+                torch.where(
+                    mask,
+                    t_step_ctx.squeeze(-1).float(),
+                    torch.zeros_like(t_step_ctx.squeeze(-1).float()),
+                )
                 .min(dim=1)
                 .values
             )
@@ -513,8 +523,16 @@ class CausalPhaseFoldingBank(nn.Module):
         om_h, val_h = self._select_top_periods(omega_high, raw_high[2], raw_high[3], t_span, self.k_high)
         om_m, val_m = self._select_top_periods(omega_mid, raw_mid[2], raw_mid[3], t_span, self.k_mid)
 
-        yc_h, yf_h, r2_h, cues_h = self._fold_bank(
-            y_asinh, t_step_ctx, t_step_fut, mask, om_h, val_h, self.theta_high, self.log_kappa_high, self.log_q_high
+        yf_h, cues_h = self._fold_bank(
+            y_asinh,
+            t_step_ctx,
+            t_step_fut,
+            mask,
+            om_h,
+            val_h,
+            self.theta_high,
+            self.log_kappa_high,
+            self.log_q_high,
         )
         mid_args = (
             y_asinh,
@@ -529,31 +547,27 @@ class CausalPhaseFoldingBank(nn.Module):
             self.mid_kappa_scale,
         )
         # Recompute the dense phase kernels on large fine-grid training batches.
-        if self.mid_kappa_scale > 1 and self.training and torch.is_grad_enabled() and B * T_ctx >= 4096:
-            yc_m, yf_m, r2_m, cues_m = checkpoint(self._fold_bank, *mid_args, use_reentrant=False)
+        if (
+            self.mid_kappa_scale > 1
+            and self.training
+            and torch.is_grad_enabled()
+            and B * T_ctx >= self.checkpoint_threshold
+        ):
+            yf_m, cues_m = checkpoint(self._fold_bank, *mid_args, use_reentrant=False)
         else:
-            yc_m, yf_m, r2_m, cues_m = self._fold_bank(*mid_args)
+            yf_m, cues_m = self._fold_bank(*mid_args)
 
-        y_ctx_all = torch.cat([yc_h, yc_m], dim=1)
         y_fut_all = torch.cat([yf_h, yf_m], dim=1)
-        r2_all = torch.cat([r2_h, r2_m], dim=1)
         cues_all = torch.cat([cues_h, cues_m], dim=1)
 
         g_in = self.cue_proj(cues_all.to(z_summary.dtype)) + z_summary.unsqueeze(1)
         gates = torch.sigmoid(self.gate_mlp(g_in)).float()
 
         y_phase_fut = (gates * y_fut_all).sum(dim=1).unsqueeze(-1).clamp(-10.0, 10.0)
-        y_phase_ctx = (gates * y_ctx_all).sum(dim=1).unsqueeze(-1).clamp(-10.0, 10.0)
 
-        step_feats = torch.cat(
-            [
-                y_fut_all.transpose(1, 2),
-                (gates * y_fut_all).transpose(1, 2),
-                r2_all.transpose(1, 2).expand(B, T_q, self.k_tot),
-            ],
-            dim=-1,
-        )
-        q_phase = self.out_ln(self.out_proj(step_feats.to(z_summary.dtype))) + self.val_enc(
-            y_phase_fut.to(z_summary.dtype)
-        )
-        return q_phase, y_phase_ctx
+        # In scalar mode only gated seasonal estimates reach the decoder.
+        q_phase = self.val_enc(y_phase_fut.to(z_summary.dtype))
+        # A zero scalar still produces embedding biases. Suppress those when
+        # the history is too short to support even one selected period.
+        has_period = val_h.any(dim=1) | val_m.any(dim=1)
+        return torch.where(has_period[:, None, None], q_phase, 0.0)

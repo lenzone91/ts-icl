@@ -12,13 +12,9 @@ import numpy as np
 import torch
 
 from .inputs import adapt_inputs
-from .normalization import (
-    CONSTANT_STD_TOL,
-    CustomStandardScaler,
-    LinearDetrender,
-    znorm_nan,
-)
+from .normalization import LinearDetrender, Standardizer
 from .perceiver import Perceiver, PerceiverConfig
+from .temporal import TimeGrid
 
 DEFAULT_QUANTILE_LEVELS = tuple(i / 10 for i in range(1, 10))
 
@@ -30,7 +26,7 @@ class _ForecastInputs:
     future_coords: torch.Tensor
     covariates: torch.Tensor | None
     mask: torch.Tensor
-    scaler: CustomStandardScaler
+    scaler: Standardizer
     detrender: LinearDetrender
     labels: torch.Tensor | None
 
@@ -47,9 +43,12 @@ class TSICL:
     ) -> None:
         checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
         arch = (checkpoint.get("extra") or {}).get("arch")
-        if arch not in (None, "perceiver", "v332_specialized"):
-            raise ValueError(f"Expected a Perceiver checkpoint, got {arch!r}.")
+        if arch not in (None, "perceiver_v4") or "num_future_latents" not in checkpoint["cfg"]:
+            raise ValueError(f"Expected a Perceiver V4 checkpoint, got {arch!r}.")
         config = checkpoint["cfg"]
+        # The two experimental heads have identical shapes but different semantics.
+        if config.get("monotone_quantiles", True) is not True or not config.get("share_scalar_basis", True):
+            raise ValueError("Incompatible experimental checkpoint. Load it with its original model definition.")
         cfg = PerceiverConfig(**{f.name: config[f.name] for f in fields(PerceiverConfig) if f.name in config})
         model = Perceiver(cfg)
         model.load_state_dict(checkpoint["ema"], strict=True)
@@ -70,7 +69,11 @@ class TSICL:
 
     def checkpoint_payload(self, state_dict: dict[str, torch.Tensor]) -> dict:
         """Describe weights using the same format as the Incite EMA export."""
-        return {"cfg": asdict(self.forecaster.cfg), "ema": state_dict, "extra": {"arch": "perceiver"}}
+        return {
+            "cfg": asdict(self.forecaster.cfg),
+            "ema": state_dict,
+            "extra": {"arch": "perceiver_v4"},
+        }
 
     def _init_model(
         self,
@@ -99,7 +102,10 @@ class TSICL:
 
     @staticmethod
     def _check_covariate_length(covariates: torch.Tensor | None, context: int, horizon: int) -> None:
-        if covariates is not None and covariates.shape[2] not in (context, context + horizon):
+        if covariates is not None and covariates.shape[2] not in (
+            context,
+            context + horizon,
+        ):
             raise ValueError(f"Covariates must contain {context} or {context + horizon} timesteps.")
 
     def _prepare(
@@ -124,7 +130,13 @@ class TSICL:
             # Anchor shorter histories at the same forecast origin as full windows.
             origin = self.max_context_length
             grid = (
-                torch.linspace(0.0, 1.0, origin + self.max_target_length, dtype=torch.float32, device=series.device)
+                torch.linspace(
+                    0.0,
+                    1.0,
+                    origin + self.max_target_length,
+                    dtype=torch.float32,
+                    device=series.device,
+                )
                 .view(1, -1, 1)
                 .expand(batch, -1, -1)
             )
@@ -137,14 +149,7 @@ class TSICL:
                 or query_coords.shape != (batch, context + horizon, 1)
             ):
                 raise ValueError("Expected coords_c (B, T, 1) and query_coords (B, T + H, 1).")
-            if coords_covar is not None:
-                aligned = query_coords if covariates is not None and covariates.shape[2] > context else coords_c
-                if (
-                    covariates is None
-                    or coords_covar.shape != aligned.shape
-                    or not torch.allclose(coords_covar, aligned)
-                ):
-                    raise ValueError("Covariate coordinates must align with the target and forecast grid.")
+            TimeGrid.validate(coords_c, query_coords, coords_covar, covariates)
             coords_c = coords_c[:, first:]
             future_coords = query_coords[:, context:]
 
@@ -156,21 +161,36 @@ class TSICL:
         detrender = LinearDetrender()
         detrender.fit(series, coords_c)
         detrended = detrender.transform(series, coords_c)
-        scaler = CustomStandardScaler(min_std=CONSTANT_STD_TOL)
-        scaler.fit(detrended)
-        normalized = scaler.transform(detrended).masked_fill(~mask.unsqueeze(-1), 0.0)
+        scaler = Standardizer.fit(detrended)
+        normalized = scaler.normalize(detrended).masked_fill(~mask.unsqueeze(-1), 0.0)
         if covariates is not None:
-            covariates = znorm_nan(covariates[:, :, first:], min_std=CONSTANT_STD_TOL)
+            covariates = covariates[:, :, first:]
+            # Future scenarios must never change historical keys, even through scaling.
+            stats = Standardizer.fit(covariates[:, :, : context - first], dim=2, eps=1e-7)
+            covariates = stats.normalize(covariates)
         if labels is not None:
-            labels = scaler.transform(detrender.transform(labels, future_coords))
-        return _ForecastInputs(normalized, coords_c, future_coords, covariates, mask, scaler, detrender, labels)
+            labels = scaler.normalize(detrender.transform(labels, future_coords))
+        return _ForecastInputs(
+            normalized,
+            coords_c,
+            future_coords,
+            covariates,
+            mask,
+            scaler,
+            detrender,
+            labels,
+        )
 
     def _predict(self, data: _ForecastInputs) -> torch.Tensor:
         device = data.series.device
         use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
             raw = self.forecaster(
-                data.series, data.coords, data.future_coords, series_covar=data.covariates, mask=data.mask
+                data.series,
+                data.coords,
+                data.future_coords,
+                series_covar=data.covariates,
+                mask=data.mask,
             )
         return raw.float()
 
@@ -230,8 +250,7 @@ class TSICL:
         known_future = covariates is not None and covariates.shape[2] > context
         out_scaler = None
         if not denormalize:
-            out_scaler = CustomStandardScaler(min_std=CONSTANT_STD_TOL)
-            out_scaler.fit(series[:, -lookback:])
+            out_scaler = Standardizer.fit(series[:, -lookback:])
         forecasts = []
         current_covars = covariates
         for start in range(0, horizon, self.max_target_length):
@@ -241,9 +260,9 @@ class TSICL:
                 current_covars = covariates[:, :, : context + start + length]
 
             data = self._prepare(series, current_covars, length, lookback)
-            asinh = self._predict(data).sort(dim=-1).values
+            asinh = self._predict(data)
             quantiles = torch.sinh(asinh.clamp(-10.0, 10.0))
-            quantiles = data.detrender.inv_transform(data.scaler.inv_transform(quantiles), data.future_coords)
+            quantiles = data.detrender.inv_transform(data.scaler.denormalize(quantiles), data.future_coords)
             forecasts.append(quantiles)
             if start + length < horizon:
                 series = torch.cat((series, quantiles[..., self._median : self._median + 1]), dim=1)
@@ -252,7 +271,7 @@ class TSICL:
                     pad = current_covars.new_full((*current_covars.shape[:2], length, 1), torch.nan)
                     current_covars = torch.cat((current_covars, pad), dim=2)
         result = torch.cat(forecasts, dim=1)
-        return out_scaler.transform(result) if out_scaler is not None else result
+        return out_scaler.normalize(result) if out_scaler is not None else result
 
     def _predict_rows(
         self,
@@ -336,7 +355,14 @@ class TSICL:
 
         def run(x, c):
             return self._predict_rows(
-                x, c, prediction_length, lookback, batch_size, denormalize, indices, point_indices
+                x,
+                c,
+                prediction_length,
+                lookback,
+                batch_size,
+                denormalize,
+                indices,
+                point_indices,
             )
 
         def split(raw):
@@ -351,7 +377,11 @@ class TSICL:
         buckets = defaultdict(list)
         for i, x in enumerate(series):
             cov = None if covars is None else covars[i]
-            key = (x.shape[1], x.device, None if cov is None else (cov.shape[1:], cov.device))
+            key = (
+                x.shape[1],
+                x.device,
+                None if cov is None else (cov.shape[1:], cov.device),
+            )
             buckets[key].append((i, x, cov))
         results = {}
         for group in buckets.values():
@@ -360,4 +390,7 @@ class TSICL:
             raw = run(xs, cs)
             for (i, _, _), item in zip(group, raw.split([len(x) for _, x, _ in group]), strict=True):
                 results[i] = split(item)
-        return ([results[i][0] for i in range(len(series))], [results[i][1] for i in range(len(series))])
+        return (
+            [results[i][0] for i in range(len(series))],
+            [results[i][1] for i in range(len(series))],
+        )

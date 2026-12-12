@@ -2,28 +2,26 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
-from .covariates import FunctionalCovariateBranch
+from .covariates import FutureEncoder, TargetBlock
 from .layers import (
     PreNormCrossBlock,
-    PreNormSelfBlock,
     ScalarValueEncoding,
-    VariableAttention2D,
     across_channels,
+    ordered_quantiles,
 )
 from .temporal import (
     BandFourierEncoding,
     CausalMultiScaleEMA,
     CausalPhaseFoldingBank,
     GatedCausalGaborBank,
-    _causal_local_level,
-    _log_step_coord,
-    compute_step_coords,
+    TimeGrid,
 )
 
 
@@ -33,8 +31,9 @@ class PerceiverConfig:
 
     d_model: int = 512
     nhead: int = 8
-    d_ff: int = 2048
+    d_ff: int = 1280
     num_latents: int = 96
+    num_future_latents: int = 32
     num_latent_layers: int = 4
     dropout: float = 0.0
     start_quantile: float = 0.01
@@ -42,6 +41,25 @@ class PerceiverConfig:
     nb_quantiles: int = 99
     max_context_length: int = 8192
     max_target_length: int = 720
+
+    latent_checkpoint_threshold: int = 4096
+    phase_checkpoint_threshold: int = 4096
+
+    def __post_init__(self):
+        if self.num_future_latents < 1 or self.num_latents < 12 or self.num_latent_layers < 1:
+            raise ValueError("Expected at least 12 history latents, one future latent and one target block.")
+        if self.nb_quantiles < 1 or not 0 <= self.start_quantile <= self.end_quantile <= 1:
+            raise ValueError("Expected a nonempty quantile grid in [0, 1].")
+        if self.nb_quantiles > 1 and self.start_quantile == self.end_quantile:
+            raise ValueError("Multiple quantiles require distinct endpoints.")
+        if any(
+            type(n) is not int or n < 0
+            for n in (
+                self.latent_checkpoint_threshold,
+                self.phase_checkpoint_threshold,
+            )
+        ):
+            raise ValueError("Checkpoint thresholds must be nonnegative integers.")
 
 
 class Perceiver(nn.Module):
@@ -51,19 +69,17 @@ class Perceiver(nn.Module):
         super().__init__()
         self.cfg = cfg
         d = cfg.d_model
-        var_nhead = max(1, cfg.nhead // 2)
 
-        self.m_low = max(4, cfg.num_latents // 3)
-        self.m_mid = max(4, (cfg.num_latents - self.m_low) // 2)
-        self.m_high = max(4, cfg.num_latents - self.m_low - self.m_mid)
-        self.m_tot = self.m_low + self.m_mid + self.m_high
-        self.m_func = self.m_low
+        self.m_low = cfg.num_latents // 3
+        self.m_mid = (cfg.num_latents - self.m_low) // 2
+        self.m_high = cfg.num_latents - self.m_low - self.m_mid
+        self.m_tot = cfg.num_latents
 
-        self.val_enc = ScalarValueEncoding(d)
-        self.tgt_bind_enc = ScalarValueEncoding(d)
-        self.wave_val_enc = ScalarValueEncoding(d)
+        basis = nn.Linear(1, 64)
+        self.val_enc = ScalarValueEncoding(d, basis)
+        self.tgt_bind_enc = ScalarValueEncoding(d, basis)
+        self.wave_val_enc = ScalarValueEncoding(d, basis)
         self.role_emb = nn.Parameter(torch.randn(3, d) * 0.2)
-        self.missing_channel_emb = nn.Parameter(torch.randn(1, 1, d) * 0.05)
 
         # Group 1: Scale-balanced physical log-step recency + exact multi-scale causal EMA level anchors
         self.low_time_enc = BandFourierEncoding(d, min_cycles=0.25, max_cycles=4.0, num_bands=16, include_linear_t=True)
@@ -80,29 +96,36 @@ class Perceiver(nn.Module):
 
         # Group 2: Strictly gated Constant-Q Gabor Banks + Causal Phase-Folding Bank
         self.mid_bank = GatedCausalGaborBank(
-            d, num_latents=self.m_mid, min_period=36.0, max_period=2048.0, init_q_cycles=5.0
+            d,
+            num_latents=self.m_mid,
+            min_period=36.0,
+            max_period=2048.0,
+            init_q_cycles=5.0,
         )
         self.high_bank = GatedCausalGaborBank(
-            d, num_latents=self.m_high, min_period=2.0, max_period=36.0, init_q_cycles=8.0
+            d,
+            num_latents=self.m_high,
+            min_period=2.0,
+            max_period=36.0,
+            init_q_cycles=8.0,
+            include_max=False,
         )
         # Scale the kernel concentration with bin density to resolve shorter phase features.
         mid_bins = 168
-        self.phase_bank = CausalPhaseFoldingBank(d, m_phi_mid=mid_bins, mid_kappa_scale=(mid_bins / 56) ** 2)
-
-        # Joint 2D latent processor over [Low || Mid || High] across channels (O(1) in T)
-        self.var_blocks = nn.ModuleList(
-            [VariableAttention2D(d, nhead=var_nhead, dropout=cfg.dropout) for _ in range(cfg.num_latent_layers)]
+        self.phase_bank = CausalPhaseFoldingBank(
+            d,
+            scalar_basis=basis,
+            m_phi_mid=mid_bins,
+            m_phi_high=32,
+            checkpoint_threshold=cfg.phase_checkpoint_threshold,
+            mid_kappa_scale=(mid_bins / 56) ** 2,
         )
+
+        self.future_encoder = FutureEncoder(cfg.num_future_latents, d, cfg.nhead, cfg.d_ff, cfg.dropout)
         self.lat_blocks = nn.ModuleList(
-            [PreNormSelfBlock(d, cfg.nhead, cfg.d_ff, dropout=cfg.dropout) for _ in range(cfg.num_latent_layers)]
+            TargetBlock(d, cfg.nhead, cfg.d_ff, cfg.dropout) for _ in range(cfg.num_latent_layers)
         )
         self.lat_ln = nn.LayerNorm(d)
-
-        # Group 3: Functional covariate branch
-        d_ff_func = max(d, cfg.d_ff // 2)
-        self.func_branch = FunctionalCovariateBranch(
-            d, cfg.nhead, d_ff_func, num_func_latents=self.m_func, dropout=cfg.dropout
-        )
 
         self.out_ln = nn.LayerNorm(d)
         self.head = nn.Sequential(
@@ -113,6 +136,13 @@ class Perceiver(nn.Module):
         self.start_quantile = cfg.start_quantile
         self.end_quantile = cfg.end_quantile
         self.nb_quantiles = cfg.nb_quantiles
+        step = (cfg.end_quantile - cfg.start_quantile) / max(cfg.nb_quantiles - 1, 1)
+        self.quantile_anchor = min(
+            range(cfg.nb_quantiles),
+            key=lambda i: abs(cfg.start_quantile + i * step - 0.5),
+        )
+        # At zero logits, softplus(0) * spacing gives a slope of 3 in asinh space.
+        self.gap_scale = 3.0 * step / math.log(2)
 
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
@@ -132,116 +162,155 @@ class Perceiver(nn.Module):
         mask (B, T) and zeros at masked target positions. Aligned covariates
         have T past-only values or T + H known or mixed values.
         """
-        B, T_ctx, _ = series.shape
-        T_q = future_coords.shape[1]
-        D = self.cfg.d_model
-
-        # Each channel gets the same latent layout: time anchors, mid band, high band.
-        y_asinh = torch.asinh(series)
-        tgt_val = self.val_enc(y_asinh) + self.role_emb[0]
-        tgt_val = tgt_val * mask.unsqueeze(-1).to(tgt_val.dtype)
-
-        t_step_ctx, t_step_fut, t_norm_ctx, t_norm_fut = compute_step_coords(coords, future_coords)
-        psi_ctx = _log_step_coord(t_step_ctx)
-        psi_fut = _log_step_coord(t_step_fut)
-        low_c = self.low_anchors.to(psi_ctx.dtype).expand(B, -1, -1)
-        low_t_ctx = self.low_time_enc(psi_ctx) + self.trend_proj(t_norm_ctx.to(tgt_val.dtype))
-
-        ema_emb = self.ema_anchor(y_asinh, t_step_ctx, mask=mask)
-        z_t_low = self.low_enc_ln(
-            self.low_enc(
-                (self.low_latents + self.role_emb[0].view(1, 1, -1)).expand(B, -1, -1).to(tgt_val.dtype),
-                low_t_ctx + tgt_val,
-                kv_mask=mask,
-                q_coords=low_c,
-                kv_coords=psi_ctx,
-            )
-            + ema_emb
+        batch, length, _ = series.shape
+        context, queries = TimeGrid.from_coords(coords, future_coords)
+        y = torch.asinh(series)
+        values = self.val_enc(y) + self.role_emb[0]
+        values = values * mask.unsqueeze(-1).to(values.dtype)
+        anchors = self.low_anchors.to(context.log_steps.dtype).expand(batch, -1, -1)
+        time_tokens = self.low_time_enc(context.log_steps) + self.trend_proj(context.normalized.to(values.dtype))
+        ema = self.ema_anchor(y, context.steps, mask=mask)
+        target, mid, high = self._encode_channels(
+            values,
+            mask,
+            context.steps,
+            context.log_steps,
+            anchors,
+            time_tokens,
+            scalar=y,
+            ema=ema,
         )
-        z_t_mid, raw_mid = self.mid_bank.encode(tgt_val, t_step_ctx, mask=mask, y_scalar=y_asinh)
-        z_t_high, raw_high = self.high_bank.encode(tgt_val, t_step_ctx, mask=mask, y_scalar=y_asinh)
-        z_tgt = torch.cat([z_t_low, z_t_mid, z_t_high], dim=1)
-        cov_ctx_a: torch.Tensor | None = None
-        cov_fut_a: torch.Tensor | None = None
 
+        query_time = self.low_time_enc(queries.log_steps) + self.trend_proj(queries.normalized.to(values.dtype))
+        past = past_mask = future = future_mask = None
         if series_covar is not None and series_covar.shape[1] > 0:
-            C, T_cov = series_covar.shape[1], series_covar.shape[2]
-            cov_asinh = torch.asinh(series_covar)
-            if T_cov not in (T_ctx, T_ctx + T_q):
-                raise ValueError(f"Expected {T_ctx} or {T_ctx + T_q} covariate points, got {T_cov}.")
-            cov_ctx_a = cov_asinh[:, :, :T_ctx]
-            cov_ctx_obs = torch.isfinite(cov_ctx_a[..., 0])
-            cov_ctx_safe = torch.where(cov_ctx_obs.unsqueeze(-1), cov_ctx_a, torch.zeros_like(cov_ctx_a))
+            total = series_covar.shape[2]
+            if total not in (length, length + queries.steps.shape[1]):
+                raise ValueError("Covariates must cover the history or the history plus the full horizon.")
+            cov = torch.asinh(series_covar)
+            history, valid = self._encode_covariates(cov[:, :, :length], y, mask, context, anchors, time_tokens)
+            past = history.flatten(1, 2)
+            past_mask = valid.unsqueeze(-1).expand(-1, -1, self.m_tot).flatten(1, 2)
+            if total > length:
+                known = cov[:, :, length:]
+                observed = torch.isfinite(known[..., 0])
+                # Shared time and value encodings keep the two memories on the same scale.
+                tokens = self.val_enc(known.masked_fill(~observed.unsqueeze(-1), 0)) + query_time.unsqueeze(1)
+                bound = self.future_encoder(tokens, observed, queries.steps, history)
+                available = valid & observed.any(dim=2)
+                future_mask = available.unsqueeze(-1).expand(-1, -1, bound.shape[2]).flatten(1, 2)
+                future = bound.flatten(1, 2)
 
-            y_bind = self.tgt_bind_enc(y_asinh)
-            y_bind = y_bind * mask.unsqueeze(-1).to(y_bind.dtype)
-            cov_ctx_val = (
-                self.val_enc(cov_ctx_safe)
-                + y_bind.unsqueeze(1) * cov_ctx_obs.unsqueeze(-1).to(y_bind.dtype)
-                + self.role_emb[1]
-            ).reshape(B * C, T_ctx, D)
-
-            obs_flat = cov_ctx_obs.reshape(B * C, T_ctx)
-            t_step_c = across_channels(t_step_ctx, C)
-            psi_c = across_channels(psi_ctx, C)
-            low_c_cov = across_channels(low_c, C)
-            low_t_cov = across_channels(low_t_ctx, C)
-
-            z_c_low = self.low_enc_ln(
-                self.low_enc(
-                    (self.low_latents + self.role_emb[1].view(1, 1, -1)).expand(B * C, -1, -1).to(cov_ctx_val.dtype),
-                    low_t_cov + cov_ctx_val,
-                    kv_mask=obs_flat,
-                    q_coords=low_c_cov,
-                    kv_coords=psi_c,
+        for block in self.lat_blocks:
+            if self.training and torch.is_grad_enabled() and batch * self.m_tot >= self.cfg.latent_checkpoint_threshold:
+                target = checkpoint(
+                    block,
+                    target,
+                    past,
+                    past_mask,
+                    future,
+                    future_mask,
+                    use_reentrant=False,
                 )
-            )
-            z_c_mid, _ = self.mid_bank.encode(cov_ctx_val, t_step_c, mask=obs_flat)
-            z_c_high, _ = self.high_bank.encode(cov_ctx_val, t_step_c, mask=obs_flat)
-            z_cov = torch.cat([z_c_low, z_c_mid, z_c_high], dim=1).view(B, C, self.m_tot, D)
-            ch_valid = cov_ctx_obs.any(dim=2, keepdim=True).expand(B, C, self.m_tot)
-            empty_ch = ~ch_valid
-            if empty_ch.any():
-                z_cov = torch.where(
-                    empty_ch.unsqueeze(-1), self.missing_channel_emb.to(z_cov.dtype).unsqueeze(1), z_cov
-                )
-            Z = torch.cat([z_tgt.unsqueeze(1), z_cov], dim=1)
-            lat_var_mask: torch.Tensor | None = torch.cat(
-                [torch.ones((B, 1, self.m_tot), dtype=torch.bool, device=series.device), ch_valid], dim=1
-            )
+            else:
+                target = block(target, past, past_mask, future, future_mask)
+        q = self._decode(
+            self.lat_ln(target),
+            y,
+            mask,
+            context,
+            queries,
+            query_time,
+            anchors,
+            ema,
+            mid,
+            high,
+        )
+        raw = self.head(self.out_ln(q))
+        return ordered_quantiles(raw, self.quantile_anchor, self.gap_scale)
 
-            if T_cov == T_ctx + T_q:
-                cov_fut_a = cov_asinh[:, :, T_ctx:]
-        else:
-            Z = z_tgt.unsqueeze(1)
-            lat_var_mask = None
+    def _encode_channels(
+        self,
+        values,
+        mask,
+        steps,
+        log_steps,
+        anchors,
+        time_tokens,
+        *,
+        scalar=None,
+        ema=None,
+    ):
+        """Share the three banks. Only the target needs an EMA anchor and scalar spectra."""
+        role = 0 if scalar is not None else 1
+        queries = (self.low_latents + self.role_emb[role]).expand(values.shape[0], -1, -1).to(values.dtype)
+        low = self.low_enc(
+            queries,
+            time_tokens + values,
+            kv_mask=mask,
+            q_coords=anchors,
+            kv_coords=log_steps,
+        )
+        low = self.low_enc_ln(low if ema is None else low + ema)
+        mid, raw_mid = self.mid_bank.encode(values, steps, mask=mask, y_scalar=scalar)
+        high, raw_high = self.high_bank.encode(values, steps, mask=mask, y_scalar=scalar)
+        return torch.cat((low, mid, high), dim=1), raw_mid, raw_high
 
-        # Channel zero is the target. Other channels contribute through attention.
-        zt = self._mix_latents(Z, lat_var_mask)
+    def _encode_covariates(self, past, y, mask, context, anchors, time_tokens):
+        """Flatten channels into the batch for encoding, then restore (B, C, M, D)."""
+        batch, channels = past.shape[:2]
+        observed = torch.isfinite(past)
+        binding = self.tgt_bind_enc(y)
+        binding = binding * mask.unsqueeze(-1).to(binding.dtype)
+        values = self.val_enc(torch.where(observed, past, 0.0)) + binding.unsqueeze(1) * observed + self.role_emb[1]
+        z, _, _ = self._encode_channels(
+            values.flatten(0, 1),
+            observed[..., 0].flatten(0, 1),
+            across_channels(context.steps, channels),
+            across_channels(context.log_steps, channels),
+            across_channels(anchors, channels),
+            across_channels(time_tokens, channels),
+        )
+        z = z.unflatten(0, (batch, channels))
+        valid = observed[..., 0].any(dim=2)
+        # Missing channels are excluded as keys at every mixing layer.
+        return z, valid
 
+    def _decode(
+        self,
+        zt,
+        y_asinh,
+        mask,
+        context,
+        queries,
+        query_time,
+        anchors,
+        ema_emb,
+        raw_mid,
+        raw_high,
+    ):
         # Decode the three latent groups at each query time, then add the folded seasonal template.
-        low_t_fut = self.low_time_enc(psi_fut) + self.trend_proj(t_norm_fut.to(zt.dtype))
         q_low = self.low_dec_ln(
             self.low_dec(
-                low_t_fut + self.role_emb[2],
+                query_time + self.role_emb[2],
                 zt[:, : self.m_low],
-                q_coords=psi_fut,
-                kv_coords=low_c,
+                q_coords=queries.log_steps,
+                kv_coords=anchors,
             )
             + ema_emb
         )
-        q_mid, yw_mid = self.mid_bank.decode(zt[:, self.m_low : self.m_low + self.m_mid], raw_mid, t_step_fut)
-        q_high, yw_high = self.high_bank.decode(zt[:, self.m_low + self.m_mid :], raw_high, t_step_fut)
+        q_mid, yw_mid = self.mid_bank.decode(zt[:, self.m_low : self.m_low + self.m_mid], raw_mid, queries.steps)
+        q_high, yw_high = self.high_bank.decode(zt[:, self.m_low + self.m_mid :], raw_high, queries.steps)
         q = q_low + q_mid + q_high
         if yw_mid is not None and yw_high is not None:
             y_wave = (yw_mid + yw_high).clamp(-10.0, 10.0)
             q = q + self.wave_val_enc(y_wave.to(q.dtype))
 
         z_summary = zt.mean(dim=1)
-        q_phase, y_phase_ctx = self.phase_bank(
+        q_phase = self.phase_bank(
             y_asinh,
-            t_step_ctx,
-            t_step_fut,
+            context.steps,
+            queries.steps,
             mask,
             self.high_bank.omega,
             raw_high,
@@ -249,37 +318,4 @@ class Perceiver(nn.Module):
             raw_mid,
             z_summary,
         )
-        q = q + q_phase
-
-        # Past-only channels already contributed above. Known query values also condition each prediction.
-        if cov_ctx_a is not None and cov_fut_a is not None:
-            # The temporal branch still sees the original level. Keep absolute
-            # covariate values as keys so a response can depend on their level.
-            y_bind = y_asinh - _causal_local_level(y_asinh, t_step_ctx, mask)
-            y_res_ctx = (y_bind - y_phase_ctx.detach().to(y_asinh.dtype)).clamp(-10.0, 10.0)
-            q = self.func_branch(
-                q,
-                y_bind,
-                y_res_ctx,
-                cov_ctx_a,
-                cov_fut_a,
-                tgt_mask=mask,
-                t_step_ctx=t_step_ctx,
-                t_step_fut=t_step_fut,
-            )
-
-        return self.head(self.out_ln(q))
-
-    def _mix_latents(self, Z: torch.Tensor, lat_var_mask: torch.Tensor | None) -> torch.Tensor:
-        """Alternate attention across channels and across latent positions, then read the target."""
-        B, K, _, D = Z.shape
-        use_ckpt = self.training and torch.is_grad_enabled() and (B * K * self.m_tot > 4096)
-        for va, lb in zip(self.var_blocks, self.lat_blocks):
-            # Bind the current layers so checkpoint recomputation uses the same pair.
-            def _run_lat(x_in: torch.Tensor, _va=va, _lb=lb) -> torch.Tensor:
-                x = _va(x_in, target_only=False, kv_mask=lat_var_mask) if K > 1 else x_in
-                return _lb(x.reshape(B * K, self.m_tot, D)).view(B, K, self.m_tot, D)
-
-            Z = checkpoint(_run_lat, Z, use_reentrant=False) if use_ckpt else _run_lat(Z)
-
-        return self.lat_ln(Z)[:, 0]
+        return q + q_phase
