@@ -45,13 +45,18 @@ class TSICL:
         arch = (checkpoint.get("extra") or {}).get("arch")
         config = checkpoint["cfg"]
         legacy_abt = arch == "perceiver_v6a" and config.get("experiment") == "ABT"
-        if arch != "perceiver_abt" and not legacy_abt:
+        config_cls, model_cls = PerceiverConfig, Perceiver
+        if arch == "perceiver_factorial":
+            from .ablations import FactorialConfig, FactorialPerceiver
+
+            config_cls, model_cls = FactorialConfig, FactorialPerceiver
+        elif arch != "perceiver_abt" and not legacy_abt:
             raise ValueError(f"Expected a Perceiver ABT checkpoint, got {arch!r}.")
         # The two experimental heads have identical shapes but different semantics.
         if config.get("monotone_quantiles", True) is not True or not config.get("share_scalar_basis", True):
             raise ValueError("Incompatible experimental checkpoint. Load it with its original model definition.")
-        cfg = PerceiverConfig(**{f.name: config[f.name] for f in fields(PerceiverConfig) if f.name in config})
-        model = Perceiver(cfg)
+        cfg = config_cls(**{f.name: config[f.name] for f in fields(config_cls) if f.name in config})
+        model = model_cls(cfg)
         model.load_state_dict(checkpoint["ema"], strict=True)
         self._init_model(model.eval(), device, token_budget)
 
@@ -73,7 +78,7 @@ class TSICL:
         return {
             "cfg": asdict(self.forecaster.cfg),
             "ema": state_dict,
-            "extra": {"arch": "perceiver_abt"},
+            "extra": {"arch": getattr(self.forecaster, "checkpoint_arch", "perceiver_abt")},
         }
 
     def _init_model(

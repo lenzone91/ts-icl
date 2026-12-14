@@ -25,14 +25,16 @@ class ScalarValueEncoding(nn.Module):
     Deliberately avoids LayerNorm so signal amplitude and sign are preserved cleanly.
     """
 
-    def __init__(self, d_model: int) -> None:
+    def __init__(self, d_model: int, basis: nn.Linear | None = None) -> None:
         super().__init__()
 
         self.lin = nn.Linear(1, d_model)
+        if basis is None:
+            basis = nn.Linear(1, 64)
         self.mlp = nn.Sequential(
-            nn.Linear(1, 64),
+            basis,
             nn.GELU(),
-            nn.Linear(64, d_model),
+            nn.Linear(basis.out_features, d_model),
         )
 
     def forward(self, values: torch.Tensor) -> torch.Tensor:

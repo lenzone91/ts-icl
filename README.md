@@ -87,3 +87,25 @@ or `Perceiver.forward` in [perceiver.py](src/tsicl/perceiver.py) for the model.
    and extracts periodic patterns. [layers.py](src/tsicl/layers.py) contains the shared attention blocks.
 4. [covariates.py](src/tsicl/covariates.py) implements the two latent attention
    axes and final channel read.
+
+### Paired V6a experiments
+
+The optional `tsicl.ablations` module contains the V6a A0 reference, the eight
+cells of the A3 × B2 × B5 design including A0, and two additional controls.
+A3 disables scalar spectral synthesis, B2 adds the last observed target in
+asinh space, and B5 adds associative retrieval. ABT combines further changes.
+ABT+keys restores time features only in the associative keys. Use the same
+seed to preserve the initialization of common layers across the design.
+
+```python
+from tsicl import TSICL
+from tsicl.ablations import FactorialConfig, FactorialPerceiver
+
+model = FactorialPerceiver(FactorialConfig(experiment="A3+B2+B5"))
+pipeline = TSICL.from_model(model, device="cpu")
+```
+
+These experiments export `perceiver_factorial` checkpoints with an explicit
+experiment name. Load them with this branch. Existing `perceiver_abt` exports
+and the default production model are unchanged. The experimental ABT control
+uses historical initialization and the experimental checkpoint format.
