@@ -111,6 +111,8 @@ class MultiheadCrossAttention(nn.Module):
             dt_norm = (q_coords.float() - kv_coords.float().transpose(1, 2)) / span  # (B, Nq, Nkv)
             slopes = self.temporal_log_slope.exp().clamp(max=1e4)  # (1, H, 1, 1)
             distance = dt_norm.square()
+            if hasattr(self, "log_precision"):
+                distance = distance * self.log_precision.clamp(-6, 6).exp()[None, :, None]
             if kv_mask is None:
                 # The nearest anchor can be far outside the queried horizon.
                 # Remove the row constant before rounding logits to BF16.

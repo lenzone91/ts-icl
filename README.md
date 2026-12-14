@@ -1,10 +1,52 @@
-# Perceiver V6A
+# Perceiver ABT
+
+This branch contains the TS-ICL source snapshot used for the combined ABT
+experiment. The parent commit contains the V6a baseline. The same code supports
+individual ablations and keeps A0 as the default for older V6a checkpoints.
+Select **ABT** explicitly when creating a model from scratch.
+
+```python
+from tsicl import Perceiver, PerceiverConfig, TSICL
+
+cfg = PerceiverConfig(experiment="ABT", latent_checkpoint_threshold=12288)
+model = Perceiver(cfg)
+assert model.count_parameters() == 26_795_135
+pipe = TSICL.from_model(model, device="cpu")
+```
+
+This example creates random weights. To load a trained Incite EMA export,
+use `TSICL("/path/to/abt.ckpt", device="cpu")`. The loader reads
+`cfg.experiment` from the checkpoint. An optimizer resume file such as
+`train_state.pt` is a different format. Training data and weights are external.
+
+## ABT data flow
+
+1. [Perceiver.forward](src/tsicl/perceiver.py#L198) adds a joint embedding of
+   the asinh value, its change from the previous observed history value,
+   and elapsed steps divided by 8192. Changes are zero at query positions.
+   LOW attention uses step distances. ABT omits the additive Fourier and
+   trend embeddings, temporal EMA anchors and separate covariate memory.
+2. Each channel retains 32 LOW, 32 MID and 32 HIGH latents. The decoder
+   sums LOW and both vector Gabor reconstructions. ABT removes scalar
+   wave synthesis and phase folding.
+3. Observed future covariate embeddings feed the channel read directly.
+   Two [retrieval heads](src/tsicl/experiments.py) then read historical
+   target embeddings in parallel. One matches pooled covariate features.
+   The other matches periodic phases. Both use the target observation mask.
+   These reads add work proportional to history length times horizon.
+4. The forecast adds the last valid target in asinh space to every ordered
+   quantile. The pipeline restores the original scale.
+
+The [ABT tests](tests/test_abt.py) cover model capacity, gradients, missing
+channels and checkpoint round trips. Run them with `uv run --extra dev pytest -q tests/test_abt.py`.
+
+## V6a baseline (A0)
 
 Each covariate is a single trajectory spanning its history and all known query
 values in the current forecast block. Use the V5 branch for V5 checkpoints.
 Earlier architectures require their original code.
 
-## Model
+### Baseline model
 
 - All channels use one encoder and a common time origin at the target cutoff.
   Channel zero is the target. Its forecast values are always masked. A covariate
@@ -59,15 +101,8 @@ point, quantiles = pipe.forecast(history, prediction_length=24)
 Incite provides the synthetic priors, training recipe, and evaluation. Use the
 EMA export from your training run.
 
-With Incite checked out alongside this repository, run the CPU integration test
-for DAG v1.3. It performs one optimizer step per regime and one additional step
-with the history masked on a known-only batch.
+## Reading the baseline code
 
-```bash
-OMP_NUM_THREADS=4 PYTHONPATH=src:../Incite/src ../Incite/.venv/bin/python bench/check_dag_v13.py ../Incite/configs/prior/dag_v1_3.yaml
-```
-
-## Reading the code
 
 Start with `TSICL.forecast` in [pipeline.py](src/tsicl/pipeline.py) for inference
 or `Perceiver.forward` in [perceiver.py](src/tsicl/perceiver.py) for the model.

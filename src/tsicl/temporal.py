@@ -276,6 +276,8 @@ class GatedCausalGaborBank(nn.Module):
         out_feat = torch.bmm(cos_q, c_eff) + torch.bmm(sin_q, s_eff)
         out_feat = (out_feat * (self.dec_scale.float() / math.sqrt(M))).to(z_spectral.dtype)
 
+        if not hasattr(self, "scalar_gate_head"):
+            return out_feat, None
         sgate = torch.sigmoid(self.scalar_gate_head(z_spectral)).float()
         y_wave = torch.bmm(cos_q, sgate * cy_raw) + torch.bmm(sin_q, sgate * sy_raw)
         return out_feat, y_wave
