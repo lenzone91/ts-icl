@@ -155,15 +155,15 @@ class TSICL:
             future_coords = query_coords[:, context:]
 
         series = series[:, first:]
-        mask = ~series[..., 0].isnan()
+        mask = torch.isfinite(series[..., 0])
         if not mask.any(dim=1).all():
             raise ValueError("Every forecast lookback must contain an observed target.")
         # Fit on observed history only. Labels use these same statistics.
         detrender = LinearDetrender()
-        detrender.fit(series, coords_c)
+        detrender.fit(series, coords_c, valid=mask.unsqueeze(-1))
         detrended = detrender.transform(series, coords_c)
         scaler = Standardizer.fit(detrended)
-        normalized = scaler.normalize(detrended).masked_fill(~mask.unsqueeze(-1), 0.0)
+        normalized = scaler.normalize(detrended)
         if covariates is not None:
             covariates = covariates[:, :, first:]
             # Future scenarios must never change historical keys, even through scaling.

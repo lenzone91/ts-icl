@@ -29,7 +29,7 @@ class CovariateRetrieval(_TargetRead):
 
     def forward(self, q, target, cov, observed, mask):
         length = target.size(1)
-        pooled = cov.masked_fill(~observed[..., None], 0).sum(1) / observed.sum(1).clamp_min(1).unsqueeze(-1)
+        pooled = cov.sum(1) / observed.sum(1).clamp_min(1).unsqueeze(-1)
         if pooled.size(1) > length:
             q = q + pooled[:, length:]
         return self._read(self.query(q), self.key(pooled[:, :length]), target, mask)

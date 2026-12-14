@@ -132,30 +132,29 @@ class Perceiver(nn.Module):
     ) -> torch.Tensor:
         """Predict raw asinh quantiles for the prepared future grid (B, H, 1).
 
-        The pipeline supplies normalized target history, a boolean observation
-        mask (B, T) and zeros at masked target positions. Aligned covariates
-        cover T or T + H steps, with NaN for any unavailable segment.
+        The boolean mask (B, T) marks observed target history only. Each
+        covariate has its own finite observations over T or T + H steps.
+        Missing values are zeroed once, before the value embeddings.
         """
         batch, length, _ = series.shape
         context, queries = TimeGrid.from_coords(coords, future_coords)
         horizon = future_coords.shape[1]
         # Only the target history enters the model. Query labels are never inputs.
         channels = series.unsqueeze(1)
-        valid = mask.any(dim=1, keepdim=True)
-        has_future = False
-        if series_covar is not None and series_covar.shape[1] > 0:
-            total = series_covar.shape[2]
+        observed = mask.unsqueeze(1)
+        if series_covar is not None and series_covar.size(1):
+            total = series_covar.size(2)
             if total not in (length, length + horizon):
                 raise ValueError("Covariates must cover history or history plus horizon.")
-            has_future = total > length
-            valid = torch.cat((valid, torch.isfinite(series_covar[..., 0]).any(-1)), dim=1)
-            if has_future:
-                channels = nn.functional.pad(channels, (0, 0, 0, horizon), value=torch.nan)
+            if total > length:
+                channels = nn.functional.pad(channels, (0, 0, 0, horizon))
+                observed = nn.functional.pad(observed, (0, horizon), value=False)
             channels = torch.cat((channels, series_covar), dim=1)
+            observed = torch.cat((observed, torch.isfinite(series_covar[..., 0])), dim=1)
 
         k = channels.size(1)
-        observed = torch.isfinite(channels[..., 0]) & valid.unsqueeze(-1)
-        observed[:, 0, :length] = mask
+        has_future = channels.size(2) > length
+        valid = observed.any(dim=-1)
         x = torch.asinh(channels.masked_fill(~observed.unsqueeze(-1), 0))
         steps = torch.cat((context, queries), dim=1) if has_future else context
 
@@ -229,12 +228,13 @@ class Perceiver(nn.Module):
             raw_high,
         )
         decoded = decoded.unflatten(0, (batch, k))
-        direct = 0
-        if has_future:
-            direct = values[:, 1:, length:].masked_fill(~observed[:, 1:, length:, None], 0)
+        # Zero inputs can still produce nonzero embeddings through learned biases.
+        cov_observed = observed[:, 1:]
+        cov = values[:, 1:].masked_fill(~cov_observed[..., None], 0)
+        direct = cov[:, :, length:] if has_future else 0
         q = self.horizon_read(decoded, valid, direct)
         target = values[:, 0, :length]
-        update = self.retrieve(q, target, values[:, 1:], observed[:, 1:], mask)
+        update = self.retrieve(q, target, cov, cov_observed, mask)
         update = update + self.periodic_read(target, context, queries, mask)
         q = q + update
         out = ordered_quantiles(self.head(self.out_ln(q)), self.quantile_anchor, self.gap_scale)

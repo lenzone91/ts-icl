@@ -331,3 +331,33 @@ def test_constant_future_only_keeps_level(model, horizon):
         return pipe.forecast([sample], prediction_length=horizon)[1]
 
     assert not torch.allclose(predict(0.0), predict(5.0))
+
+
+def test_observation_masks_are_independent_across_channels(model):
+    pipe = TSICL.from_model(model, device="cpu")
+    history = torch.tensor([1.0, torch.nan, 0.0, 3.0]).view(1, 4, 1)
+    cov = torch.full((1, 3, 6, 1), torch.nan)
+    cov[0, 0, 1] = 0  # Observed even though the target is missing here.
+    cov[0, 1, 5] = 2  # Future-only channel. The last channel stays empty.
+    data = pipe._prepare(history, cov, 2, 4)
+    assert data.series[0, 1].isnan().all()
+    masks = []
+    with model.low_enc.register_forward_pre_hook(
+        lambda _, args, kwargs: masks.append(kwargs["kv_mask"]), with_kwargs=True
+    ), model.lat_blocks[0].register_forward_pre_hook(lambda _, args: masks.append(args[1])):
+        pred = pipe._predict(data)
+    assert pred.isfinite().all()
+    assert masks[0].tolist() == [
+        [True, False, True, True, False, False],
+        [False, True, False, False, False, False],
+        [False, False, False, False, False, True],
+        [False, False, False, False, False, False],
+    ]
+    assert masks[1].tolist() == [[True, True, True, False]]
+
+    # Direct callers may supply a finite placeholder at a masked target position.
+    actual = model(
+        data.series.nan_to_num(nan=42.0), data.coords, data.future_coords,
+        mask=data.mask, series_covar=data.covariates,
+    )
+    torch.testing.assert_close(actual, pred)

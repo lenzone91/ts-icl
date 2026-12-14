@@ -46,9 +46,10 @@ class LinearDetrender:
         self.slope = torch.empty((1,))
         self.t_mean = torch.empty((1,))
 
-    def fit(self, X: torch.Tensor, coords: torch.Tensor) -> None:
+    def fit(self, X: torch.Tensor, coords: torch.Tensor, *, valid: torch.Tensor | None = None) -> None:
         """Fit per-series slopes on context values `X` and timestamps `coords` `(B, T, 1)`."""
-        valid = torch.isfinite(X)
+        if valid is None:
+            valid = torch.isfinite(X)
         n = valid.sum(dim=1, keepdim=True).float()
         count = n.clamp_min(1.0)
 
