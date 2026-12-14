@@ -43,9 +43,10 @@ class TSICL:
     ) -> None:
         checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
         arch = (checkpoint.get("extra") or {}).get("arch")
-        if arch != "perceiver_v6a":
-            raise ValueError(f"Expected a Perceiver V6A checkpoint, got {arch!r}.")
         config = checkpoint["cfg"]
+        legacy_abt = arch == "perceiver_v6a" and config.get("experiment") == "ABT"
+        if arch != "perceiver_abt" and not legacy_abt:
+            raise ValueError(f"Expected a Perceiver ABT checkpoint, got {arch!r}.")
         # The two experimental heads have identical shapes but different semantics.
         if config.get("monotone_quantiles", True) is not True or not config.get("share_scalar_basis", True):
             raise ValueError("Incompatible experimental checkpoint. Load it with its original model definition.")
@@ -72,7 +73,7 @@ class TSICL:
         return {
             "cfg": asdict(self.forecaster.cfg),
             "ema": state_dict,
-            "extra": {"arch": "perceiver_v6a"},
+            "extra": {"arch": "perceiver_abt"},
         }
 
     def _init_model(

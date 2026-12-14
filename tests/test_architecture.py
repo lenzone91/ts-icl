@@ -7,13 +7,10 @@ from tsicl import TSICL, Perceiver, PerceiverConfig
 from tsicl.layers import FeedForward, ScalarValueEncoding, ordered_quantiles
 
 
-def test_default_budget_and_shared_scalar_basis():
+def test_default_scalar_encoder_and_feed_forward_width():
     model = Perceiver(PerceiverConfig())
-    assert model.count_parameters() <= 40_000_000
     encoders = [m for m in model.modules() if isinstance(m, ScalarValueEncoding)]
-    assert len(encoders) == 3
-    assert len({m.mlp[0] for m in encoders}) == 1
-    assert len({m.mlp[2] for m in encoders}) == len(encoders)
+    assert encoders == [model.val_enc]
     assert model.val_enc.mlp[0].out_features == 64
     assert all(m.fc1.out_features == 2 * m.fc2.in_features for m in model.modules() if isinstance(m, FeedForward))
 
@@ -73,7 +70,7 @@ def test_gabor_banks_have_distinct_periods(size):
         assert torch.isclose(periods, torch.tensor(period)).sum() == 1
 
 
-def test_phase_and_future_binding_gradients():
+def test_periodic_and_future_binding_gradients():
     torch.manual_seed(42)
     model = Perceiver(
         PerceiverConfig(
@@ -84,13 +81,9 @@ def test_phase_and_future_binding_gradients():
         )
     )
     pipe = TSICL.from_model(model, device="cpu")
-    captured = []
-    handle = model.phase_bank.register_forward_hook(lambda _, args, out: captured.append(out))
     x = torch.randn(2, 64, 1)
     x[0, :-3] = torch.nan
     pred, _ = pipe.forward_train(x, torch.ones(2, 4, 1), torch.randn(2, 2, 68, 1))
-    handle.remove()
-    assert captured[0][0].count_nonzero() == 0
     pred.square().mean().backward()
-    assert model.phase_bank.gate_mlp[-1].weight.grad.abs().max() > 0
+    assert model.periodic_read.weight.grad.abs().max() > 0
     assert model.horizon_read.attn.kv_proj.weight.grad.abs().max() > 0

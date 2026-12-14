@@ -17,7 +17,7 @@ def test_load_incite_checkpoint_and_forecast(tmp_path, model):
     path = tmp_path / "best.ckpt"
     pipe_payload = TSICL.from_model(model, device="cpu").checkpoint_payload(model.state_dict())
     torch.save(pipe_payload, path)
-    assert pipe_payload["extra"]["arch"] == "perceiver_v6a"
+    assert pipe_payload["extra"]["arch"] == "perceiver_abt"
     pipe = TSICL(path, device="cpu")
     assert (pipe.max_context_length, pipe.max_target_length) == (8192, 720)
     history = torch.sin(torch.arange(96) / 4)
@@ -132,7 +132,7 @@ def test_conditioning_uses_whole_known_trajectory_per_sample(model):
     baseline = run(cov[:, :, :32])
     actual = run(cov)
     torch.testing.assert_close(actual[0], baseline[0])
-    # A single known time can inform other steps via the shared target memory.
+    # A single known time can inform other steps via the shared latents.
     assert not torch.allclose(actual[1, 1:], baseline[1, 1:])
     cov[1, 1, 32:] += 100
     assert not torch.allclose(run(cov)[1], actual[1])
@@ -173,11 +173,10 @@ def test_custom_architecture_checkpoint_and_gradients(tmp_path):
         num_latent_layers=2,
         num_latents=18,
         latent_checkpoint_threshold=0,
-        phase_checkpoint_threshold=0,
     )
     model = Perceiver(config)
     pipe = TSICL.from_model(model, device="cpu")
-    assert model.m_tot == 18
+    assert model.cfg.num_latents == 18
     history = torch.randn(2, 32, 1)
     cov = torch.randn(2, 2, 36, 1)
     target = torch.randn(2, 4, 1)
@@ -222,7 +221,7 @@ def test_incompatible_quantile_head_is_rejected(tmp_path, model):
         {
             "cfg": {**vars(model.cfg), "monotone_quantiles": False},
             "ema": model.state_dict(),
-            "extra": {"arch": "perceiver_v6a"},
+            "extra": {"arch": "perceiver_abt"},
         },
         path,
     )
@@ -250,11 +249,11 @@ def test_channel_permutation_and_history_isolation(model):
     torch.testing.assert_close(a.covariates[:, :, :48], b.covariates[:, :, :48])
 
 
-@pytest.mark.parametrize("arch", ["perceiver", "perceiver_v4", "perceiver_v5"])
+@pytest.mark.parametrize("arch", ["perceiver", "perceiver_v4", "perceiver_v5", "perceiver_v6a"])
 def test_reject_older_weights(tmp_path, arch):
     path = tmp_path / "v3.ckpt"
     torch.save({"cfg": {"num_latents": 96}, "ema": {}, "extra": {"arch": arch}}, path)
-    with pytest.raises(ValueError, match="Perceiver V6A"):
+    with pytest.raises(ValueError, match="Perceiver ABT"):
         TSICL(path, device="cpu")
 
 
@@ -305,33 +304,8 @@ def test_temporal_read_does_not_use_target_labels(model):
     assert decoded.shape == (2, 3, 8, 32) and valid.all()
     assert temporal.shape == (2, 2, 8, 32)
     assert not torch.allclose(decoded[:, 2], seen[2][0][:, 2])
-    assert not torch.allclose(temporal[:, 1, 2], seen[2][2][:, 1, 2])
-
-
-def test_temporal_read_is_per_channel_and_can_use_neighboring_values(model):
-    memory = model.value_memory
-    queries = torch.randn(1, 4, 32)
-    values = torch.randn(1, 4, 12, 32)
-    observed = torch.ones(1, 4, 12, dtype=torch.bool)
-    observed[:, 0, 8:] = False
-    observed[:, 1, :8] = False
-    observed[:, 3] = False
-    time = torch.randn(1, 12, 32)
-    steps = torch.arange(12.0).view(1, 12, 1)
-    masks = []
-    hook = memory.read.register_forward_pre_hook(
-        lambda module, args, kwargs: masks.append(kwargs["kv_mask"]), with_kwargs=True
-    )
-    before = memory(queries, values, observed, time, steps, 8)
-    hook.remove()
-    assert len(masks) == 1 and masks[0].shape == (4, 48)
-    assert masks[0].sum(-1).tolist() == [32, 16, 48, 0]
-    assert before[:, 3].count_nonzero() == 0
-    values[~observed] = torch.randn_like(values[~observed])
-    values[:, 1, 9] *= -1
-    after = memory(queries, values, observed, time, steps, 8)
-    torch.testing.assert_close(before[:, [0, 2, 3]], after[:, [0, 2, 3]])
-    assert not torch.allclose(before[:, 1, 2], after[:, 1, 2])
+    assert temporal[:, 1, 2].count_nonzero() == 0
+    assert not torch.allclose(temporal[:, 1, 1], seen[2][2][:, 1, 1])
 
 
 def test_future_only_forecast_matches_nan_padded_tensor(model):

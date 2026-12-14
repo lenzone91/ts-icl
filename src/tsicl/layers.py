@@ -25,14 +25,14 @@ class ScalarValueEncoding(nn.Module):
     Deliberately avoids LayerNorm so signal amplitude and sign are preserved cleanly.
     """
 
-    def __init__(self, d_model: int, basis: nn.Linear) -> None:
+    def __init__(self, d_model: int) -> None:
         super().__init__()
-        # Only the scalar basis is shared. Each role keeps its own linear path and readout.
+
         self.lin = nn.Linear(1, d_model)
         self.mlp = nn.Sequential(
-            basis,
+            nn.Linear(1, 64),
             nn.GELU(),
-            nn.Linear(basis.out_features, d_model),
+            nn.Linear(64, d_model),
         )
 
     def forward(self, values: torch.Tensor) -> torch.Tensor:
@@ -111,8 +111,6 @@ class MultiheadCrossAttention(nn.Module):
             dt_norm = (q_coords.float() - kv_coords.float().transpose(1, 2)) / span  # (B, Nq, Nkv)
             slopes = self.temporal_log_slope.exp().clamp(max=1e4)  # (1, H, 1, 1)
             distance = dt_norm.square()
-            if hasattr(self, "log_precision"):
-                distance = distance * self.log_precision.clamp(-6, 6).exp()[None, :, None]
             if kv_mask is None:
                 # The nearest anchor can be far outside the queried horizon.
                 # Remove the row constant before rounding logits to BF16.
