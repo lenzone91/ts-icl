@@ -43,8 +43,8 @@ class TSICL:
     ) -> None:
         checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
         arch = (checkpoint.get("extra") or {}).get("arch")
-        if arch != "perceiver_v5":
-            raise ValueError(f"Expected a Perceiver V5 checkpoint, got {arch!r}.")
+        if arch != "perceiver_v6a":
+            raise ValueError(f"Expected a Perceiver V6A checkpoint, got {arch!r}.")
         config = checkpoint["cfg"]
         # The two experimental heads have identical shapes but different semantics.
         if config.get("monotone_quantiles", True) is not True or not config.get("share_scalar_basis", True):
@@ -72,7 +72,7 @@ class TSICL:
         return {
             "cfg": asdict(self.forecaster.cfg),
             "ema": state_dict,
-            "extra": {"arch": "perceiver_v5"},
+            "extra": {"arch": "perceiver_v6a"},
         }
 
     def _init_model(
@@ -166,7 +166,21 @@ class TSICL:
         if covariates is not None:
             covariates = covariates[:, :, first:]
             # Future scenarios must never change historical keys, even through scaling.
-            stats = Standardizer.fit(covariates[:, :, : context - first], dim=2, eps=1e-7)
+            history = covariates[:, :, : context - first]
+            stats = Standardizer.fit(history, dim=2, eps=1e-7)
+            if covariates.size(2) > history.size(2):
+                has_past = torch.isfinite(history).any(dim=2, keepdim=True)
+                scenario = covariates[:, :, history.size(2) :]
+                future = Standardizer.fit(scenario, dim=2, eps=1e-7)
+                # Centering a single observation or a constant scenario would erase its level.
+                low = scenario.nan_to_num(nan=torch.inf).amin(dim=2, keepdim=True)
+                high = scenario.nan_to_num(nan=-torch.inf).amax(dim=2, keepdim=True)
+                varies = high > low
+                use_future = ~has_past & varies
+                stats = Standardizer(
+                    torch.where(use_future, future.mean, stats.mean),
+                    torch.where(use_future, future.std, stats.std),
+                )
             covariates = stats.normalize(covariates)
         if labels is not None:
             labels = scaler.normalize(detrender.transform(labels, future_coords))

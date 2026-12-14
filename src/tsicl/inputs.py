@@ -5,7 +5,6 @@ until the pipeline groups samples that can share a batch without padding.
 """
 
 from collections.abc import Sequence
-from warnings import warn
 
 import numpy as np
 import pandas as pd
@@ -59,16 +58,6 @@ def _seq_lengths(x: torch.Tensor | list[torch.Tensor], dim: int) -> list[int]:
     return [x.shape[dim]] * len(x) if isinstance(x, torch.Tensor) else [t.shape[dim] for t in x]
 
 
-def _stack_sample_covars(cov_tensors: list[torch.Tensor]) -> torch.Tensor:
-    """Stack aligned 1D covariate channels of one sample into `(C, T, 1)`."""
-    try:
-        return torch.stack(cov_tensors, dim=0).unsqueeze(-1)
-    except RuntimeError as err:
-        raise ValueError(
-            "For a given sample, all covariates should be aligned and of the same length. Check `covars` arg."
-        ) from err
-
-
 def _check_input_dim(x: torch.Tensor, has_batch_dim: bool = True) -> tuple[torch.Tensor, int]:
     """Validate a float32 target tensor and reshape it to `(bs * num_var, T, 1)` (channel independence)."""
     _validate_nonempty_finite(x, name="Input")
@@ -103,56 +92,41 @@ def _parse_dict_covariates(
     expected_past_lengths: Sequence[int] | None = None,
     expected_future_length: int | None = None,
 ) -> torch.Tensor | list[torch.Tensor] | None:
-    """Parse and concatenate `'past_covariates'` and optional `'future_covariates'` from dict inputs.
-
-    Preserves all historical covariate channels in the key order of `past_covariates`.
-    When `future_covariates` provides only a subset of those channels (mixed past-only +
-    known-future), missing future channels are padded with `NaN`s over the horizon.
-    """
-
-    def dictionaries(key: str) -> list[dict]:
-        if not any(key in sample for sample in covars):
-            return []
-        if not all(key in sample for sample in covars):
-            raise ValueError(f"Inconsistent covariate keys across samples for '{key}'.")
-        values = [sample[key] for sample in covars]
-        if not all(isinstance(value, dict) for value in values):
-            raise ValueError(f"Expected '{key}' values to be dicts for all samples.")
-        return values
-
-    past = dictionaries("past_covariates")
-    if not past:
-        warn("no past covariates provided, skip all covariates for forecast")
-        return None
-    keys = past[0].keys()
-    if any(sample.keys() != keys for sample in past):
-        raise ValueError("Expected identical historical covariate keys across samples.")
-    if not keys:
-        return None
-
-    future = dictionaries("future_covariates")
-    if any(future) and not all(future):
-        raise ValueError("Future covariates must be non-empty for all samples or none.")
-    if expected_past_lengths is not None and len(past) != len(expected_past_lengths):
+    """Align channel names across both segments. Missing observations stay NaN."""
+    if expected_past_lengths is not None and len(covars) != len(expected_past_lengths):
         raise ValueError("Number of covariate samples does not match number of target samples.")
 
-    samples = []
-    for i, history in enumerate(past):
-        # The first sample fixes channel order, even if later dicts use a different insertion order.
-        values = _stack_sample_covars([_to_1d_covar(history[k], f"past_covariates[{k!r}]") for k in keys])
-        if expected_past_lengths is not None and values.shape[1] != expected_past_lengths[i]:
-            raise ValueError(f"Past covariate length does not match target context length for sample {i}.")
+    def dictionaries(key):
+        rows = [sample.get(key, {}) for sample in covars]
+        if not all(isinstance(row, dict) for row in rows):
+            raise ValueError(f"Expected '{key}' values to be dicts for all samples.")
+        return [{k: _to_1d_covar(v, f"{key}[{k!r}]") for k, v in row.items()} for row in rows]
 
-        if future and future[i]:
-            if not future[i].keys() <= keys:
-                raise ValueError("Future covariate names must be a subset of historical covariate names.")
-            known = {k: _to_1d_covar(v, f"future_covariates[{k!r}]") for k, v in future[i].items()}
-            horizon = next(iter(known.values())).numel()
-            if expected_future_length is not None and horizon != expected_future_length:
-                raise ValueError(f"Future covariate length does not match prediction_length for sample {i}.")
-            missing = values.new_full((horizon,), torch.nan)
-            aligned = _stack_sample_covars([known.get(k, missing) for k in keys])
-            values = torch.cat((values, aligned), dim=1)
+    past = dictionaries("past_covariates")
+    future = dictionaries("future_covariates")
+    keys = list(dict.fromkeys(k for row in past + future for k in row))
+    if not keys:
+        return None
+    prototype = next(v for row in past + future for v in row.values())
+    horizon = next((v.numel() for row in future for v in row.values()), 0)
+    if horizon and expected_future_length is not None and horizon != expected_future_length:
+        raise ValueError("Future covariate length does not match prediction_length.")
+
+    samples = []
+    for i, (history, known) in enumerate(zip(past, future, strict=True)):
+        if expected_past_lengths is None and not history:
+            raise ValueError("Future-only covariates require a target context length.")
+        length = expected_past_lengths[i] if expected_past_lengths is not None else next(iter(history.values())).numel()
+        if any(v.numel() != length for v in history.values()):
+            raise ValueError(f"Past covariate length does not match target context length for sample {i}.")
+        if any(v.numel() != horizon for v in known.values()):
+            raise ValueError(f"Future covariate length does not match prediction_length for sample {i}.")
+        values = prototype.new_full((len(keys), length + horizon, 1), torch.nan)
+        for j, key in enumerate(keys):
+            if key in history:
+                values[j, :length, 0] = history[key]
+            if key in known:
+                values[j, length:, 0] = known[key]
         samples.append(values)
     return _stack_if_uniform(samples)
 

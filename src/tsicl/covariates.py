@@ -1,8 +1,14 @@
 """Attention over aligned channels in latent space and at prediction time."""
 
+import torch
 from torch import nn
 
-from .layers import FeedForward, MultiheadCrossAttention
+from .layers import (
+    FeedForward,
+    MultiheadCrossAttention,
+    PreNormCrossBlock,
+    across_channels,
+)
 
 
 class SelfAttention(nn.Module):
@@ -54,8 +60,65 @@ class ChannelBlock(nn.Module):
         return z + self.ff(self.ff_norm(z))
 
 
+class ValueMemory(nn.Module):
+    """Compress each segment independently, then read both in one attention per covariate."""
+
+    def __init__(self, d_model, nhead, d_ff, dropout):
+        super().__init__()
+        self.past = nn.Parameter(torch.randn(1, 32, d_model) * 0.05)
+        self.future = nn.Parameter(torch.randn(1, 16, d_model) * 0.05)
+        self.segment = nn.Parameter(torch.randn(2, d_model) * 0.2)
+        self.encode = PreNormCrossBlock(d_model, nhead, d_ff, dropout, use_temporal_bias=True)
+        self.norm_q = nn.LayerNorm(d_model)
+        self.norm_memory = nn.LayerNorm(d_model)
+        self.read = MultiheadCrossAttention(d_model, nhead, dropout)
+
+    def _compress(self, values, observed, time, steps, latents, role):
+        # Anchor in physical time, independent of query ordering and padding in other channels.
+        b, c = values.shape[:2]
+        start = steps.amin(dim=1, keepdim=True)
+        span = steps.amax(dim=1, keepdim=True) - start
+        fraction = torch.linspace(0, 1, latents.size(1), device=steps.device)
+        anchors = start + span * fraction.view(1, -1, 1)
+        mask = observed.flatten(0, 1)
+        memory = self.encode(
+            latents.expand(b * c, -1, -1),
+            (values + time[:, None]).flatten(0, 1),
+            kv_mask=mask,
+            q_coords=across_channels(anchors, c),
+            kv_coords=across_channels(steps, c),
+        )
+        return memory + role, mask.any(-1, keepdim=True).expand(-1, latents.size(1))
+
+    def forward(self, target, values, observed, time, steps, length):
+        b, c = values.shape[:2]
+        memory, mask = self._compress(
+            values[:, :, :length],
+            observed[:, :, :length],
+            time[:, :length],
+            steps[:, :length],
+            self.past,
+            self.segment[0],
+        )
+        if values.size(2) > length:
+            future, known = self._compress(
+                values[:, :, length:],
+                observed[:, :, length:],
+                time[:, length:],
+                steps[:, length:],
+                self.future,
+                self.segment[1],
+            )
+            memory = torch.cat((memory, future), dim=1)
+            mask = torch.cat((mask, known), dim=1)
+
+        queries = across_channels(self.norm_q(target), c)
+        read = self.read(queries, self.norm_memory(memory), kv_mask=mask)
+        return read.masked_fill(~mask.any(-1)[:, None, None], 0).unflatten(0, (b, c))
+
+
 class HorizonRead(nn.Module):
-    """At each query time read decoded covariates plus their aligned observations."""
+    """At each query time read decoded covariates and their temporal reads."""
 
     def __init__(self, d_model: int, nhead: int, dropout: float):
         super().__init__()
@@ -63,13 +126,11 @@ class HorizonRead(nn.Module):
         self.norm_kv = nn.LayerNorm(d_model)
         self.attn = MultiheadCrossAttention(d_model, nhead, dropout)
 
-    def forward(self, decoded, valid, local):
+    def forward(self, decoded, valid, temporal):
         target = decoded[:, 0]
         if decoded.size(1) == 1:
             return target
-        cov = decoded[:, 1:]
-        if local is not None:
-            cov = cov + local
+        cov = decoded[:, 1:] + temporal
         b, c, h, d = cov.shape
         # Fold horizon into batch: the only attention axis is the channel axis.
         kv = self.norm_kv(cov.transpose(1, 2).reshape(b * h, c, d))

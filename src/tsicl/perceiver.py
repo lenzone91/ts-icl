@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
-from .covariates import ChannelBlock, HorizonRead
+from .covariates import ChannelBlock, HorizonRead, ValueMemory
 from .layers import (
     PreNormCrossBlock,
     ScalarValueEncoding,
@@ -119,6 +119,7 @@ class Perceiver(nn.Module):
             mid_kappa_scale=(mid_bins / 56) ** 2,
         )
 
+        self.value_memory = ValueMemory(d, cfg.nhead, cfg.d_ff, cfg.dropout)
         self.horizon_read = HorizonRead(d, cfg.nhead, cfg.dropout)
         self.lat_blocks = nn.ModuleList(
             ChannelBlock(d, cfg.nhead, cfg.d_ff, cfg.dropout) for _ in range(cfg.num_latent_layers)
@@ -158,7 +159,7 @@ class Perceiver(nn.Module):
 
         The pipeline supplies normalized target history, a boolean observation
         mask (B, T) and zeros at masked target positions. Aligned covariates
-        have T past-only values or T + H known or mixed values.
+        cover T or T + H steps, with NaN for any unavailable segment.
         """
         batch, length, _ = series.shape
         context, queries = TimeGrid.from_coords(coords, future_coords)
@@ -172,7 +173,7 @@ class Perceiver(nn.Module):
             if total not in (length, length + horizon):
                 raise ValueError("Covariates must cover history or history plus horizon.")
             has_future = total > length
-            valid = torch.cat((valid, torch.isfinite(series_covar[:, :, :length, 0]).any(-1)), dim=1)
+            valid = torch.cat((valid, torch.isfinite(series_covar[..., 0]).any(-1)), dim=1)
             if has_future:
                 channels = nn.functional.pad(channels, (0, 0, 0, horizon), value=torch.nan)
             channels = torch.cat((channels, series_covar), dim=1)
@@ -182,11 +183,6 @@ class Perceiver(nn.Module):
         observed[:, 0, :length] = mask
         x = torch.asinh(channels.masked_fill(~observed.unsqueeze(-1), 0))
         values = self.val_enc(x)
-        local = None
-        if has_future:
-            # A missing value contributes exactly zero, including the embedding bias.
-            local = values[:, 1:, length:].masked_fill(~observed[:, 1:, length:, None], 0)
-
         query_time = self._time_tokens(queries)
         time = self._time_tokens(context)
         steps, logs = context.steps, context.log_steps
@@ -209,7 +205,11 @@ class Perceiver(nn.Module):
         low_grid = log_grid
         if has_future:
             low_grid = torch.cat(
-                (log_grid[:, :length], log_grid[:, length:].masked_fill(~seen[:, length:, None], 0)), dim=1
+                (
+                    log_grid[:, :length],
+                    log_grid[:, length:].masked_fill(~seen[:, length:, None], 0),
+                ),
+                dim=1,
             )
         start = low_grid.amin(dim=1, keepdim=True)
         end = low_grid.amax(dim=1, keepdim=True)
@@ -217,7 +217,11 @@ class Perceiver(nn.Module):
         ema = self.ema_anchor(scalar[:, :length], grid[:, :length], mask=seen[:, :length])
         low_queries = (self.low_latents + role).expand(batch, -1, -1, -1).flatten(0, 1)
         low = self.low_enc(
-            low_queries, tokens + across_channels(time, k), kv_mask=seen, q_coords=anchors, kv_coords=low_grid
+            low_queries,
+            tokens + across_channels(time, k),
+            kv_mask=seen,
+            q_coords=anchors,
+            kv_coords=low_grid,
         )
         low = self.low_enc_ln(low + ema)
         # Query rows may be interleaved or permuted. Only the chronological
@@ -253,7 +257,11 @@ class Perceiver(nn.Module):
             raw_mid,
             raw_high,
         )
-        q = self.horizon_read(decoded.unflatten(0, (batch, k)), valid, local)
+        decoded = decoded.unflatten(0, (batch, k))
+        temporal = None
+        if k > 1:
+            temporal = self.value_memory(decoded[:, 0], values[:, 1:], observed[:, 1:], time, steps, length)
+        q = self.horizon_read(decoded, valid, temporal)
         return ordered_quantiles(self.head(self.out_ln(q)), self.quantile_anchor, self.gap_scale)
 
     def _time_tokens(self, grid):

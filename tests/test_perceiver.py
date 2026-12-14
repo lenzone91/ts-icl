@@ -17,7 +17,7 @@ def test_load_incite_checkpoint_and_forecast(tmp_path, model):
     path = tmp_path / "best.ckpt"
     pipe_payload = TSICL.from_model(model, device="cpu").checkpoint_payload(model.state_dict())
     torch.save(pipe_payload, path)
-    assert pipe_payload["extra"]["arch"] == "perceiver_v5"
+    assert pipe_payload["extra"]["arch"] == "perceiver_v6a"
     pipe = TSICL(path, device="cpu")
     assert (pipe.max_context_length, pipe.max_target_length) == (8192, 720)
     history = torch.sin(torch.arange(96) / 4)
@@ -135,7 +135,7 @@ def test_conditioning_uses_whole_known_trajectory_per_sample(model):
     # A single known time can inform other steps via the shared target memory.
     assert not torch.allclose(actual[1, 1:], baseline[1, 1:])
     cov[1, 1, 32:] += 100
-    torch.testing.assert_close(run(cov), actual)
+    assert not torch.allclose(run(cov)[1], actual[1])
     assert not torch.allclose(actual[1, 0], baseline[1, 0])
 
 
@@ -222,7 +222,7 @@ def test_incompatible_quantile_head_is_rejected(tmp_path, model):
         {
             "cfg": {**vars(model.cfg), "monotone_quantiles": False},
             "ema": model.state_dict(),
-            "extra": {"arch": "perceiver_v5"},
+            "extra": {"arch": "perceiver_v6a"},
         },
         path,
     )
@@ -250,17 +250,23 @@ def test_channel_permutation_and_history_isolation(model):
     torch.testing.assert_close(a.covariates[:, :, :48], b.covariates[:, :, :48])
 
 
-@pytest.mark.parametrize("arch", ["perceiver", "perceiver_v4"])
+@pytest.mark.parametrize("arch", ["perceiver", "perceiver_v4", "perceiver_v5"])
 def test_reject_older_weights(tmp_path, arch):
     path = tmp_path / "v3.ckpt"
     torch.save({"cfg": {"num_latents": 96}, "ema": {}, "extra": {"arch": arch}}, path)
-    with pytest.raises(ValueError, match="Perceiver V5"):
+    with pytest.raises(ValueError, match="Perceiver V6A"):
         TSICL(path, device="cpu")
 
 
 @pytest.mark.parametrize(
     "device",
-    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"))],
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
+        ),
+    ],
 )
 def test_sparse_channels_have_finite_gradients_and_empty_channels_are_neutral(device):
     torch.manual_seed(42)
@@ -280,7 +286,7 @@ def test_sparse_channels_have_finite_gradients_and_empty_channels_are_neutral(de
     torch.testing.assert_close(pred[:1], solo, rtol=tol, atol=tol)
 
 
-def test_same_observations_drive_encoder_and_local_read_without_target_labels(model):
+def test_temporal_read_does_not_use_target_labels(model):
     pipe = TSICL.from_model(model, device="cpu")
     history = torch.randn(2, 40, 1)
     cov = torch.randn(2, 2, 48, 1)
@@ -295,9 +301,59 @@ def test_same_observations_drive_encoder_and_local_read_without_target_labels(mo
     pipe.forward_train(history, torch.zeros(2, 8, 1), changed)
     hook.remove()
     torch.testing.assert_close(pred, other)
-    decoded, valid, local = seen[0]
+    decoded, valid, temporal = seen[0]
     assert decoded.shape == (2, 3, 8, 32) and valid.all()
-    assert local[:, 0].count_nonzero() == local[:, 1, 2].count_nonzero() == 0
+    assert temporal.shape == (2, 2, 8, 32)
     assert not torch.allclose(decoded[:, 2], seen[2][0][:, 2])
-    delta = (local - seen[2][2]).abs().sum(dim=-1)
-    assert (delta[:, 1, 1] > 0).all() and delta.count_nonzero() == 2
+    assert not torch.allclose(temporal[:, 1, 2], seen[2][2][:, 1, 2])
+
+
+def test_temporal_read_is_per_channel_and_can_use_neighboring_values(model):
+    memory = model.value_memory
+    queries = torch.randn(1, 4, 32)
+    values = torch.randn(1, 4, 12, 32)
+    observed = torch.ones(1, 4, 12, dtype=torch.bool)
+    observed[:, 0, 8:] = False
+    observed[:, 1, :8] = False
+    observed[:, 3] = False
+    time = torch.randn(1, 12, 32)
+    steps = torch.arange(12.0).view(1, 12, 1)
+    masks = []
+    hook = memory.read.register_forward_pre_hook(
+        lambda module, args, kwargs: masks.append(kwargs["kv_mask"]), with_kwargs=True
+    )
+    before = memory(queries, values, observed, time, steps, 8)
+    hook.remove()
+    assert len(masks) == 1 and masks[0].shape == (4, 48)
+    assert masks[0].sum(-1).tolist() == [32, 16, 48, 0]
+    assert before[:, 3].count_nonzero() == 0
+    values[~observed] = torch.randn_like(values[~observed])
+    values[:, 1, 9] *= -1
+    after = memory(queries, values, observed, time, steps, 8)
+    torch.testing.assert_close(before[:, [0, 2, 3]], after[:, [0, 2, 3]])
+    assert not torch.allclose(before[:, 1, 2], after[:, 1, 2])
+
+
+def test_future_only_forecast_matches_nan_padded_tensor(model):
+    pipe = TSICL.from_model(model, device="cpu")
+    history = torch.randn(32)
+    future = torch.randn(8)
+    sample = {"target": history, "future_covariates": {"weather": future}}
+    _, actual = pipe.forecast([sample], prediction_length=8)
+    padded = torch.cat((torch.full_like(history, torch.nan), future))
+    _, expected = pipe.forecast(history, covars=padded.view(1, -1, 1), prediction_length=8)
+    torch.testing.assert_close(actual, expected)
+    _, solo = pipe.forecast(history, prediction_length=8)
+    assert not torch.allclose(actual, solo)
+
+
+@pytest.mark.parametrize("horizon", [1, 8])
+def test_constant_future_only_keeps_level(model, horizon):
+    pipe = TSICL.from_model(model, device="cpu")
+    history = torch.randn(32)
+
+    def predict(level):
+        sample = {"target": history, "future_covariates": {"x": torch.full((horizon,), level)}}
+        return pipe.forecast([sample], prediction_length=horizon)[1]
+
+    assert not torch.allclose(predict(0.0), predict(5.0))

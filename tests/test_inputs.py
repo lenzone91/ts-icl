@@ -27,7 +27,10 @@ def test_covariates_follow_first_sample_key_order(length):
         torch.testing.assert_close(torch.stack((a[-1], b[-1])), torch.tensor(expected), equal_nan=True)
 
 
-@pytest.mark.parametrize("key, size, error", [("unknown", 1, "subset"), ("a", 2, "prediction_length")])
+@pytest.mark.parametrize(
+    "key, size, error",
+    [("unknown", 2, "prediction_length"), ("a", 2, "prediction_length")],
+)
 def test_reject_misaligned_future_covariates(key, size, error):
     sample = {
         "target": torch.zeros(3),
@@ -36,3 +39,13 @@ def test_reject_misaligned_future_covariates(key, size, error):
     }
     with pytest.raises(ValueError, match=error):
         adapt_inputs([sample], prediction_length=1)
+
+
+def test_disjoint_channel_names_and_missing_segments():
+    samples = [
+        {"target": torch.zeros(3), "past_covariates": {"x": torch.ones(3)}, "future_covariates": {"y": torch.ones(2)}},
+        {"target": torch.zeros(3), "future_covariates": {"x": torch.ones(2)}},
+    ]
+    _, covars, _ = adapt_inputs(samples, prediction_length=2)
+    assert covars.shape == (2, 2, 5, 1)
+    assert covars.isfinite().sum(2).squeeze(-1).tolist() == [[3, 2], [2, 0]]
