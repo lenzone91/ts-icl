@@ -44,6 +44,8 @@ class PerceiverConfig:
     def __post_init__(self):
         if self.num_latents < 12 or self.num_latent_layers < 1:
             raise ValueError("Expected at least 12 latents and one processing block.")
+        if self.num_latents % 3 != 0:
+            raise ValueError("num_latents must be divisible by 3.")
         if self.nb_quantiles < 1 or not 0 <= self.start_quantile <= self.end_quantile <= 1:
             raise ValueError("Expected a nonempty quantile grid in [0, 1].")
         if self.nb_quantiles > 1 and self.start_quantile == self.end_quantile:
@@ -61,9 +63,7 @@ class Perceiver(nn.Module):
         self.cfg = cfg
         d = cfg.d_model
 
-        self.m_low = cfg.num_latents // 3
-        self.m_mid = (cfg.num_latents - self.m_low) // 2
-        self.m_high = cfg.num_latents - self.m_low - self.m_mid
+        self.m_low = self.m_mid = self.m_high = cfg.num_latents // 3
 
         self.val_enc = ScalarValueEncoding(d)
         self.role_emb = nn.Parameter(torch.randn(3, d) * 0.2)

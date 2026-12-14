@@ -1,8 +1,15 @@
 """Regression tests for the combined ABT run."""
 
+import pytest
 import torch
 
 from tsicl import TSICL, Perceiver, PerceiverConfig
+
+
+@pytest.mark.parametrize("num_latents", [97, 98])
+def test_num_latents_must_be_divisible_by_three(num_latents):
+    with pytest.raises(ValueError, match="num_latents must be divisible by 3"):
+        PerceiverConfig(num_latents=num_latents)
 
 
 def test_abt_capacity_and_branches():
