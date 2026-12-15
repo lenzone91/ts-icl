@@ -125,6 +125,7 @@ class TSICL:
         coords_c: torch.Tensor | None = None,
         query_coords: torch.Tensor | None = None,
         coords_covar: torch.Tensor | None = None,
+        prevalidated: bool = False,
     ) -> _ForecastInputs:
         """Use the same grid, masks and context statistics for training and inference."""
         batch, context, _ = series.shape
@@ -155,13 +156,14 @@ class TSICL:
                 or query_coords.shape != (batch, context + horizon, 1)
             ):
                 raise ValueError("Expected coords_c (B, T, 1) and query_coords (B, T + H, 1).")
-            TimeGrid.validate(coords_c, query_coords, coords_covar, covariates)
+            if not prevalidated:
+                TimeGrid.validate(coords_c, query_coords, coords_covar, covariates)
             coords_c = coords_c[:, first:]
             future_coords = query_coords[:, context:]
 
         series = series[:, first:]
         mask = torch.isfinite(series[..., 0])
-        if not mask.any(dim=1).all():
+        if not prevalidated and not mask.any(dim=1).all():
             raise ValueError("Every forecast lookback must contain an observed target.")
         # Fit on observed history only. Labels use these same statistics.
         detrender = LinearDetrender()
@@ -214,6 +216,13 @@ class TSICL:
             )
         return raw.float()
 
+    @staticmethod
+    def validate_training_grid(series, coords_c, query_coords, coords_covar, covariates, lookback):
+        """Check values on the original CPU tensors before asynchronous transfer."""
+        TimeGrid.validate(coords_c, query_coords, coords_covar, covariates)
+        if not torch.isfinite(series[:, -lookback:, 0]).any(dim=1).all():
+            raise ValueError("Every forecast lookback must contain an observed target.")
+
     def forward_train(
         self,
         series_c: torch.Tensor,
@@ -225,6 +234,7 @@ class TSICL:
         coords_covar: torch.Tensor | None = None,
         setting: Literal["forecasting"] = "forecasting",
         return_asinh: bool = True,
+        _prevalidated: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Train on raw aligned tensors (B,T,1), (B,H,1) and optionally (B,C,T[_+H],1)."""
         if setting != "forecasting":
@@ -247,6 +257,7 @@ class TSICL:
                 horizon,
                 self.max_context_length,
                 labels=target_fut,
+                prevalidated=_prevalidated,
                 coords_c=coords_c,
                 query_coords=query_coords,
                 coords_covar=coords_covar,

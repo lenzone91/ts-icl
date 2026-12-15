@@ -59,3 +59,52 @@ def test_load_legacy_abt_export(tmp_path):
     )
     restored = TSICL(path, device="cpu")
     torch.testing.assert_close(restored.forecaster.state_dict(), model.state_dict())
+
+
+@pytest.mark.parametrize(
+    "device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+)
+def test_cpu_prevalidation_preserves_training(device):
+    torch.manual_seed(42)
+    model = Perceiver(
+        PerceiverConfig(
+            d_model=32, nhead=4, d_ff=64, num_latents=24, num_latent_layers=1
+        )
+    )
+    pipe = TSICL.from_model(model, device=device)
+    x = torch.randn(2, 32, 1)
+    x[0, 2] = torch.nan
+    cov = torch.randn(2, 2, 40, 1)
+    cov[0, 1, 32:] = torch.nan
+    grid = torch.rand(2, 40, 1).cumsum(1)
+    ctx = grid[:, :32]
+    pipe.validate_training_grid(x, ctx, grid, grid, cov, 32)
+    y = torch.randn(2, 8, 1, device=device)
+
+    def run(checked):
+        model.zero_grad(set_to_none=True)
+        pred, target = pipe.forward_train(
+            x.to(device),
+            y,
+            cov.to(device),
+            coords_c=ctx.to(device),
+            query_coords=grid.to(device),
+            coords_covar=grid.to(device),
+            _prevalidated=checked,
+        )
+        (pred - target).square().mean().backward()
+        return (
+            pred.detach(),
+            target,
+            {
+                k: v.grad.clone()
+                for k, v in model.named_parameters()
+                if v.grad is not None
+            },
+        )
+
+    torch.testing.assert_close(run(False), run(True), rtol=0, atol=0)
+    with pytest.raises(ValueError, match="observed target"):
+        pipe.validate_training_grid(x.fill_(torch.nan), ctx, grid, grid, cov, 32)
+    with pytest.raises(ValueError, match="align"):
+        pipe.validate_training_grid(x, ctx, grid, grid + 1, cov, 32)
