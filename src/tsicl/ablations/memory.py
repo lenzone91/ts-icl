@@ -99,7 +99,7 @@ class Retrieval(nn.Module):
             cov = values[:, 1:].masked_fill(~observed[:, 1:, :, None], 0)
             pooled = cov.sum(1) / observed[:, 1:].sum(1).clamp_min(1).unsqueeze(-1)
             key = self.key(time[:, :t] + pooled[:, :t])
-            query = self.query(q + pooled[:, t:])
+            query = self.query(q if pooled.size(1) == t else q + pooled[:, t:])
         v = self.value(values[:, 0, :t])
         z = F.scaled_dot_product_attention(
             query.to(v)[:, None],

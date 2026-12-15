@@ -47,3 +47,48 @@ def test_factorial(experiment, tmp_path):
 def test_unknown_combination():
     with pytest.raises(ValueError):
         FactorialConfig(experiment="ABT+B5")
+
+
+@pytest.mark.parametrize("experiment", ["ABT", "B2+B5", "ABT+keys"])
+@pytest.mark.parametrize("case", ["univariate", "past", "mixed", "missing"])
+def test_execution_options(experiment, case):
+    torch.manual_seed(42)
+    model = FactorialPerceiver(
+        FactorialConfig(
+            experiment=experiment,
+            d_model=32,
+            nhead=4,
+            d_ff=64,
+            num_latents=24,
+            num_latent_layers=1,
+            latent_checkpoint_threshold=1,
+            phase_checkpoint_threshold=1,
+        )
+    )
+    pipe = TSICL.from_model(model, device="cpu")
+    model.train()
+    ctx, future = torch.randn(2, 32, 1), torch.randn(2, 8, 1)
+    ctx[1, 7] = torch.nan
+    cov = (
+        None
+        if case == "univariate"
+        else torch.randn(2, 2, 32 if case == "past" else 40, 1)
+    )
+    if case in ("mixed", "missing"):
+        cov[:, 0, 32:] = torch.nan
+        cov[1, 1, 2] = torch.nan
+    if case == "missing":
+        cov[0] = torch.nan
+
+    def run():
+        model.zero_grad(set_to_none=True)
+        pred, target = pipe.forward_train(ctx, future, cov)
+        (pred - target).square().mean().backward()
+        return pred.detach(), {k: p.grad for k, p in model.named_parameters()}
+
+    ref = run()
+    keys = list(model.state_dict())
+    for mode in ("no_recompute", "copies", "attention", "combined", "baseline"):
+        model.configure_execution(mode)
+        torch.testing.assert_close(run(), ref, atol=2e-6, rtol=2e-5)
+    assert list(model.state_dict()) == keys

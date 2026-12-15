@@ -83,6 +83,9 @@ class FactorialConfig:
             raise ValueError("Checkpoint thresholds must be nonnegative integers.")
 
 
+EXECUTION_MODES = ("baseline", "no_recompute", "copies", "attention", "combined")
+
+
 class FactorialPerceiver(nn.Module):
     """Forecast quantiles from temporal and spectral latents and aligned covariates."""
 
@@ -197,6 +200,25 @@ class FactorialPerceiver(nn.Module):
         if self.compact:
             self.periodic_read = Retrieval(d, periodic=True)
 
+    # Runtime choices only. Never change checkpoint schemas or inference defaults.
+    avoid_copies = False
+    dense_attention = False
+    no_recompute = False
+
+    def configure_execution(self, mode: str):
+        """Choose execution only. Dense SDPA is legal solely for fully valid channels."""
+        if mode not in EXECUTION_MODES:
+            raise ValueError(f"Unknown execution mode {mode}")
+        self.no_recompute = mode in ("no_recompute", "combined")
+        self.avoid_copies = mode in ("copies", "combined")
+        self.dense_attention = mode in ("attention", "combined")
+        if not self.compact:
+            self.phase_bank.checkpoint_threshold = (
+                float("inf")
+                if self.no_recompute
+                else self.cfg.phase_checkpoint_threshold
+            )
+
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
@@ -269,7 +291,9 @@ class FactorialPerceiver(nn.Module):
         scalar = x.flatten(0, 1)
         seen = observed.flatten(0, 1)
         grid = across_channels(steps, k)
-        log_grid = across_channels(logs, k)
+        log_grid = (
+            grid if self.compact and self.avoid_copies else across_channels(logs, k)
+        )
         # Always span the history, even for an empty channel. A collapsed
         # grid makes the Gaussian decoder bias ill-conditioned in BF16.
         if self.compact:
@@ -294,9 +318,18 @@ class FactorialPerceiver(nn.Module):
             )
         )
         low_queries = (self.low_latents + role).expand(batch, -1, -1, -1).flatten(0, 1)
+        if self.avoid_copies:
+            # Compact LOW has no temporal embedding. Otherwise broadcast before flattening.
+            low_tokens = (
+                tokens
+                if self.compact
+                else (tokens.unflatten(0, (batch, k)) + time[:, None]).flatten(0, 1)
+            )
+        else:
+            low_tokens = tokens + across_channels(time, k)
         low = self.low_enc(
             low_queries,
-            tokens + across_channels(time, k),
+            low_tokens,
             kv_mask=seen,
             q_coords=anchors,
             kv_coords=low_grid,
@@ -312,23 +345,33 @@ class FactorialPerceiver(nn.Module):
         high, raw_high = self.high_bank.encode(tokens, grid, weights, scalar)
         z = torch.cat((low, mid, high), dim=1).unflatten(0, (batch, k))
 
+        # One optional scalar read per micro-batch. Only the channel axis can
+        # lose its mask. Keep per-time missingness and all temporal biases.
+        if self.dense_attention and k > 1 and valid.all().item():
+            valid = None
         for block in self.lat_blocks:
             if (
                 self.training
                 and torch.is_grad_enabled()
+                and not self.no_recompute
                 and batch * k * self.m_tot >= self.cfg.latent_checkpoint_threshold
             ):
                 z = checkpoint(block, z, valid, use_reentrant=False)
             else:
                 z = block(z, valid)
 
+        query_steps = across_channels(queries.steps, k)
         decoded = self._decode(
             self.lat_ln(z.flatten(0, 1)),
             scalar,
             seen,
             grid,
-            across_channels(queries.steps, k),
-            across_channels(queries.steps if self.compact else queries.log_steps, k),
+            query_steps,
+            query_steps
+            if self.compact and self.avoid_copies
+            else across_channels(
+                queries.steps if self.compact else queries.log_steps, k
+            ),
             across_channels(query_time, k),
             anchors,
             ema,
@@ -349,10 +392,12 @@ class FactorialPerceiver(nn.Module):
         q = self.horizon_read(decoded, valid, temporal)
         if self.associative:
             if not has_future:
-                time = torch.cat((time, query_time), 1)
-                steps = torch.cat((steps, queries.steps), 1)
-                values = nn.functional.pad(values, (0, 0, 0, horizon))
-                observed = nn.functional.pad(observed, (0, horizon))
+                if not self.avoid_copies:
+                    time = torch.cat((time, query_time), 1)
+                    values = nn.functional.pad(values, (0, 0, 0, horizon))
+                    observed = nn.functional.pad(observed, (0, horizon))
+                if self.compact or not self.avoid_copies:
+                    steps = torch.cat((steps, queries.steps), 1)
             # Restore time only for the associative keys, leaving LOW unchanged.
             key_time = (
                 self.low_time_enc(context.log_steps)
@@ -376,7 +421,9 @@ class FactorialPerceiver(nn.Module):
 
     def _time_tokens(self, grid):
         if self.compact:
-            return grid.steps.new_zeros((*grid.steps.shape[:2], self.cfg.d_model))
+            return grid.steps.new_zeros(
+                (*grid.steps.shape[:2], 1 if self.avoid_copies else self.cfg.d_model)
+            )
         return self.low_time_enc(grid.log_steps) + self.trend_proj(grid.normalized)
 
     def _decode(
