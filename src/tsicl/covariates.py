@@ -49,15 +49,9 @@ class ChannelBlock(nn.Module):
             # Target is always a valid key. A sample with no usable covariates
             # must follow the same path as an individually forecast univariate.
             x = z.transpose(1, 2).reshape(b * m, k, d)
-            keys = (
-                None
-                if valid is None
-                else valid[:, None, :].expand(b, m, k).reshape(b * m, k)
-            )
+            keys = valid[:, None, :].expand(b, m, k).reshape(b * m, k)
             update = self.channel_attn(x, keys).view(b, m, k, d).transpose(1, 2)
-            if valid is not None:
-                update = update * valid[:, 1:].any(dim=1)[:, None, None, None]
-            z = z + update
+            z = z + update * valid[:, 1:].any(dim=1)[:, None, None, None]
         x = z.flatten(0, 1)
         z = z + self.latent_attn(x).view_as(z)
         return z + self.ff(self.ff_norm(z))
@@ -81,8 +75,6 @@ class HorizonRead(nn.Module):
         # Fold horizon into batch: the only attention axis is the channel axis.
         kv = self.norm_kv(cov.transpose(1, 2).reshape(b * h, c, d))
         q = self.norm_q(target).reshape(b * h, 1, d)
-        if valid is None:
-            return target + self.attn(q, kv).view(b, h, d)
         keys = valid[:, 1:]
         mask = keys[:, None, :].expand(b, h, c).reshape(b * h, c)
         update = self.attn(q, kv, kv_mask=mask).view(b, h, d)

@@ -17,10 +17,7 @@ from .layers import (
     ordered_quantiles,
 )
 from .retrieval import CovariateRetrieval, PeriodicRetrieval
-from .temporal import (
-    GatedCausalGaborBank,
-    TimeGrid,
-)
+from .temporal import GatedCausalGaborBank, TimeGrid
 
 
 @dataclass
@@ -75,7 +72,7 @@ class Perceiver(nn.Module):
         self.low_enc_ln = nn.LayerNorm(d)
         self.low_dec = PreNormCrossBlock(d, cfg.nhead, cfg.d_ff, dropout=cfg.dropout, use_temporal_bias=True)
         self.low_dec_ln = nn.LayerNorm(d)
-        # Group 2: Strictly gated Constant-Q Gabor Banks
+        # MID and HIGH share a boundary at 36 steps.
         self.mid_bank = GatedCausalGaborBank(
             d,
             num_latents=self.m_mid,
@@ -130,15 +127,30 @@ class Perceiver(nn.Module):
         mask: torch.Tensor,
         series_covar: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Predict raw asinh quantiles for the prepared future grid (B, H, 1).
+        """Forecast (B, H, Q) quantiles in normalized asinh space.
 
-        The boolean mask (B, T) marks observed target history only. Each
-        covariate has its own finite observations over T or T + H steps.
-        Missing values are zeroed once, before the value embeddings.
+        T is the history length, H the horizon, K the number of channels
+        including the target, M the latent count and D the embedding width.
         """
-        batch, length, _ = series.shape
+        length = series.size(1)
         context, queries = TimeGrid.from_coords(coords, future_coords)
-        horizon = future_coords.shape[1]
+        x, observed = self._align(series, mask, series_covar, queries.size(1))
+        valid = observed.any(dim=-1)  # (B, K), one decision per channel
+        steps = torch.cat((context, queries), dim=1) if x.size(2) > length else context
+
+        values, last_target = self._embed(x, observed, steps, length)
+        latents, anchors, mid, high = self._encode(values, observed, steps, context)
+        latents = self._mix(latents, valid)  # (B, K, M, D)
+        decoded = self._decode(latents, queries, anchors, mid, high)  # (B, K, H, D)
+        forecast = self._read(decoded, values, observed, valid, context, queries)
+        logits = self.head(self.out_ln(forecast))
+        offsets = ordered_quantiles(logits, self.quantile_anchor, self.gap_scale)
+        return last_target + offsets
+
+    @staticmethod
+    def _align(series, mask, series_covar, horizon):
+        """Place the target first and keep a separate observation mask for every channel."""
+        length = series.size(1)
         # Only the target history enters the model. Query labels are never inputs.
         channels = series.unsqueeze(1)
         observed = mask.unsqueeze(1)
@@ -152,12 +164,11 @@ class Perceiver(nn.Module):
             channels = torch.cat((channels, series_covar), dim=1)
             observed = torch.cat((observed, torch.isfinite(series_covar[..., 0])), dim=1)
 
-        k = channels.size(1)
-        has_future = channels.size(2) > length
-        valid = observed.any(dim=-1)
         x = torch.asinh(channels.masked_fill(~observed.unsqueeze(-1), 0))
-        steps = torch.cat((context, queries), dim=1) if has_future else context
+        return x, observed
 
+    def _embed(self, x, observed, steps, length):
+        """Combine value, change and relative time. Retain the last observed target."""
         # Differences use the previous observed history point. Query rows
         # can be permuted, so they never contribute a difference.
         index = torch.arange(1, length + 1, device=x.device)
@@ -166,10 +177,19 @@ class Perceiver(nn.Module):
         history = x[:, :, :length]
         delta = history - history.gather(2, (prev - 1).clamp_min(0).unsqueeze(-1))
         delta = delta.masked_fill(prev[..., None] == 0, 0)
-        if has_future:
-            delta = nn.functional.pad(delta, (0, 0, 0, horizon))
+        if x.size(2) > length:
+            delta = nn.functional.pad(delta, (0, 0, 0, x.size(2) - length))
         features = torch.cat((x, delta, (steps[:, None] / 8192).expand_as(x)), -1)
         values = self.val_enc(x) + self.joint(features)
+        last_index = (last[:, 0, -1] - 1).clamp_min(0)
+        last_target = x[torch.arange(x.size(0), device=x.device), 0, last_index, :]
+        return values, last_target[:, None]
+
+    def _encode(self, values, observed, steps, context):
+        """Compress each channel separately. The three banks share the same observations."""
+        batch, k, total, _ = values.shape
+        length = context.size(1)
+        has_future = total > length
         role = torch.cat((self.role_emb[:1], self.role_emb[1:2].expand(k - 1, -1)))
         role = role[None, :, None, :]
         tokens = (values + role).flatten(0, 1)
@@ -203,12 +223,16 @@ class Perceiver(nn.Module):
         # history has neighbor-based integration weights.
         dt = self.mid_bank._quadrature_dt(context)
         if has_future:
-            dt = torch.cat((dt, torch.ones_like(queries)), dim=1)
+            dt = torch.cat((dt, torch.ones_like(steps[:, length:])), dim=1)
         weights = across_channels(dt, k) * seen.unsqueeze(-1)
         mid, raw_mid = self.mid_bank.encode(tokens, grid, weights)
         high, raw_high = self.high_bank.encode(tokens, grid, weights)
         z = torch.cat((low, mid, high), dim=1).unflatten(0, (batch, k))
+        return z, anchors, raw_mid, raw_high
 
+    def _mix(self, z, valid):
+        """Alternate attention across channels and across latent positions."""
+        batch, k = z.shape[:2]
         checkpoint_blocks = (
             self.training
             and torch.is_grad_enabled()
@@ -219,29 +243,13 @@ class Perceiver(nn.Module):
                 z = checkpoint(block, z, valid, use_reentrant=False)
             else:
                 z = block(z, valid)
+        return z
 
-        decoded = self._decode(
-            self.lat_ln(z.flatten(0, 1)),
-            across_channels(queries, k),
-            anchors,
-            raw_mid,
-            raw_high,
-        )
-        decoded = decoded.unflatten(0, (batch, k))
-        # Zero inputs can still produce nonzero embeddings through learned biases.
-        cov_observed = observed[:, 1:]
-        cov = values[:, 1:].masked_fill(~cov_observed[..., None], 0)
-        direct = cov[:, :, length:] if has_future else 0
-        q = self.horizon_read(decoded, valid, direct)
-        target = values[:, 0, :length]
-        update = self.retrieve(q, target, cov, cov_observed, mask)
-        update = update + self.periodic_read(target, context, queries, mask)
-        q = q + update
-        out = ordered_quantiles(self.head(self.out_ln(q)), self.quantile_anchor, self.gap_scale)
-        last_index = (last[:, 0, -1] - 1).clamp_min(0)
-        return out + x[torch.arange(batch, device=x.device), 0, last_index, :][:, None]
-
-    def _decode(self, zt, query_steps, anchors, raw_mid, raw_high):
+    def _decode(self, z, queries, anchors, raw_mid, raw_high):
+        """Reconstruct each channel at the H query times, summing LOW, MID and HIGH."""
+        batch, k = z.shape[:2]
+        zt = self.lat_ln(z.flatten(0, 1))
+        query_steps = across_channels(queries, k)
         query = self.role_emb[2].expand(*query_steps.shape[:2], -1)
         q_low = self.low_dec_ln(
             self.low_dec(
@@ -253,4 +261,18 @@ class Perceiver(nn.Module):
         )
         q_mid = self.mid_bank.decode(zt[:, self.m_low : self.m_low + self.m_mid], raw_mid, query_steps)
         q_high = self.high_bank.decode(zt[:, self.m_low + self.m_mid :], raw_high, query_steps)
-        return q_low + q_mid + q_high
+        return (q_low + q_mid + q_high).unflatten(0, (batch, k))
+
+    def _read(self, decoded, values, observed, valid, context, queries):
+        """Read covariates at each horizon and retrieve two views of target history."""
+        length = context.size(1)
+        mask = observed[:, 0, :length]
+        # Zero inputs can still produce nonzero embeddings through learned biases.
+        cov_observed = observed[:, 1:]
+        cov = values[:, 1:].masked_fill(~cov_observed[..., None], 0)
+        direct = cov[:, :, length:] if values.size(2) > length else 0
+        q = self.horizon_read(decoded, valid, direct)
+        target = values[:, 0, :length]
+        by_covariates = self.retrieve(q, target, cov, cov_observed, mask)
+        by_period = self.periodic_read(target, context, queries, mask)
+        return q + (by_covariates + by_period)

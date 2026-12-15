@@ -44,19 +44,17 @@ class TSICL:
         checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
         arch = (checkpoint.get("extra") or {}).get("arch")
         config = checkpoint["cfg"]
-        legacy_abt = arch == "perceiver_v6a" and config.get("experiment") == "ABT"
-        config_cls, model_cls = PerceiverConfig, Perceiver
-        if arch == "perceiver_factorial":
-            from .ablations import FactorialConfig, FactorialPerceiver
-
-            config_cls, model_cls = FactorialConfig, FactorialPerceiver
-        elif arch != "perceiver_abt" and not legacy_abt:
+        # The campaign and standalone ABT share the same parameter names.
+        if arch in ("perceiver_v6a", "perceiver_factorial"):
+            if config.get("experiment") != "ABT":
+                raise ValueError("This branch only loads Perceiver ABT. Use exp/dag-v15-ddp for other experiments.")
+        elif arch != "perceiver_abt":
             raise ValueError(f"Expected a Perceiver ABT checkpoint, got {arch!r}.")
         # The two experimental heads have identical shapes but different semantics.
         if config.get("monotone_quantiles", True) is not True or not config.get("share_scalar_basis", True):
             raise ValueError("Incompatible experimental checkpoint. Load it with its original model definition.")
-        cfg = config_cls(**{f.name: config[f.name] for f in fields(config_cls) if f.name in config})
-        model = model_cls(cfg)
+        cfg = PerceiverConfig(**{f.name: config[f.name] for f in fields(PerceiverConfig) if f.name in config})
+        model = Perceiver(cfg)
         model.load_state_dict(checkpoint["ema"], strict=True)
         self._init_model(model.eval(), device, token_budget)
 
@@ -78,7 +76,7 @@ class TSICL:
         return {
             "cfg": asdict(self.forecaster.cfg),
             "ema": state_dict,
-            "extra": {"arch": getattr(self.forecaster, "checkpoint_arch", "perceiver_abt")},
+            "extra": {"arch": "perceiver_abt"},
         }
 
     def _init_model(
