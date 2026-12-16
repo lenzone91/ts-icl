@@ -4,14 +4,15 @@ import pytest
 import torch
 
 from tsicl import TSICL, Perceiver, PerceiverConfig
-from tsicl.layers import FeedForward, ScalarValueEncoding, ordered_quantiles
+from tsicl.layers import FeedForward, ordered_quantiles
 
 
 def test_default_scalar_encoder_and_feed_forward_width():
     model = Perceiver(PerceiverConfig())
-    encoders = [m for m in model.modules() if isinstance(m, ScalarValueEncoding)]
-    assert encoders == [model.val_enc]
-    assert model.val_enc.mlp[0].out_features == 64
+    assert not hasattr(model, "val_enc")
+    assert model.joint[0].in_features == 2
+    assert model.joint[0].out_features == 64
+    assert model.joint[-1].out_features == model.cfg.d_model
     assert all(m.fc1.out_features == 2 * m.fc2.in_features for m in model.modules() if isinstance(m, FeedForward))
 
 
@@ -46,7 +47,7 @@ def test_model_training_and_fusion_gradients():
     assert (pred.diff(dim=-1) >= 0).all()
     (pred - target).square().mean().backward()
     layer = model.lat_blocks[0]
-    weights = [model.val_enc.mlp[0].weight, layer.ff.fc1.weight]
+    weights = [model.joint[0].weight, layer.ff.fc1.weight]
     weights.extend(
         [
             layer.channel_attn.qkv.weight,

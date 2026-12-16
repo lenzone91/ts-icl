@@ -14,9 +14,9 @@ def test_num_latents_must_be_divisible_by_three(num_latents):
 
 def test_abt_capacity_and_branches():
     model = Perceiver(PerceiverConfig())
-    assert model.count_parameters() == 26_795_135
+    assert model.count_parameters() == 26_760_639
     assert (model.m_low, model.m_mid, model.m_high) == (32, 32, 32)
-    for name in ("trend_proj", "low_time_enc", "wave_val_enc", "phase_bank", "ema_anchor", "value_memory"):
+    for name in ("val_enc", "trend_proj", "low_time_enc", "wave_val_enc", "phase_bank", "ema_anchor", "value_memory"):
         assert not hasattr(model, name)
 
 
@@ -116,3 +116,18 @@ def test_cpu_prevalidation_preserves_training(device):
         pipe.validate_training_grid(x.fill_(torch.nan), ctx, grid, grid, cov, 32)
     with pytest.raises(ValueError, match="align"):
         pipe.validate_training_grid(x, ctx, grid, grid + 1, cov, 32)
+
+
+def test_perceiver_forward_handles_raw_scale_and_offset():
+    torch.manual_seed(42)
+    model = Perceiver(PerceiverConfig(d_model=32, nhead=4, d_ff=64, num_latents=12, num_latent_layers=1)).eval()
+    coords = torch.arange(32.0).view(1, -1, 1)
+    future_coords = torch.arange(32.0, 36.0).view(1, -1, 1)
+    raw = 10_000.0 + 50.0 * torch.sin(coords / 3.0)
+    raw[0, 5] = torch.nan
+    out = model(raw, coords, future_coords)
+    assert out.shape == (1, 4, 99)
+    assert torch.isfinite(out).all()
+    assert (out.diff(dim=-1) >= 0).all()
+    # Predictions should be back in raw units around the 10_000 offset.
+    assert out.mean().item() > 5_000.0

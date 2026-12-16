@@ -12,7 +12,7 @@ import numpy as np
 import torch
 
 from .inputs import adapt_inputs
-from .normalization import LinearDetrender, Standardizer
+from .normalization import Standardizer
 from .perceiver import Perceiver, PerceiverConfig
 from .temporal import TimeGrid
 
@@ -25,9 +25,6 @@ class _ForecastInputs:
     coords: torch.Tensor
     future_coords: torch.Tensor
     covariates: torch.Tensor | None
-    mask: torch.Tensor
-    scaler: Standardizer
-    detrender: LinearDetrender
     labels: torch.Tensor | None
 
 
@@ -160,44 +157,15 @@ class TSICL:
             future_coords = query_coords[:, context:]
 
         series = series[:, first:]
-        mask = torch.isfinite(series[..., 0])
-        if not prevalidated and not mask.any(dim=1).all():
+        if not prevalidated and not torch.isfinite(series[..., 0]).any(dim=1).all():
             raise ValueError("Every forecast lookback must contain an observed target.")
-        # Fit on observed history only. Labels use these same statistics.
-        detrender = LinearDetrender()
-        detrender.fit(series, coords_c, valid=mask.unsqueeze(-1))
-        detrended = detrender.transform(series, coords_c)
-        scaler = Standardizer.fit(detrended)
-        normalized = scaler.normalize(detrended)
         if covariates is not None:
             covariates = covariates[:, :, first:]
-            # Future scenarios must never change historical keys, even through scaling.
-            history = covariates[:, :, : context - first]
-            stats = Standardizer.fit(history, dim=2, eps=1e-7)
-            if covariates.size(2) > history.size(2):
-                has_past = torch.isfinite(history).any(dim=2, keepdim=True)
-                scenario = covariates[:, :, history.size(2) :]
-                future = Standardizer.fit(scenario, dim=2, eps=1e-7)
-                # Centering a single observation or a constant scenario would erase its level.
-                low = scenario.nan_to_num(nan=torch.inf).amin(dim=2, keepdim=True)
-                high = scenario.nan_to_num(nan=-torch.inf).amax(dim=2, keepdim=True)
-                varies = high > low
-                use_future = ~has_past & varies
-                stats = Standardizer(
-                    torch.where(use_future, future.mean, stats.mean),
-                    torch.where(use_future, future.std, stats.std),
-                )
-            covariates = stats.normalize(covariates)
-        if labels is not None:
-            labels = scaler.normalize(detrender.transform(labels, future_coords))
         return _ForecastInputs(
-            normalized,
+            series,
             coords_c,
             future_coords,
             covariates,
-            mask,
-            scaler,
-            detrender,
             labels,
         )
 
@@ -210,7 +178,6 @@ class TSICL:
                 data.coords,
                 data.future_coords,
                 series_covar=data.covariates,
-                mask=data.mask,
             )
         return raw.float()
 
@@ -260,11 +227,17 @@ class TSICL:
                 query_coords=query_coords,
                 coords_covar=coords_covar,
             )
-        preds = self._predict(data)
-        assert data.labels is not None
-        if return_asinh:
-            return preds, torch.asinh(data.labels)
-        return torch.sinh(preds.clamp(-10.0, 10.0)), data.labels
+        device = data.series.device
+        use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            return self.forecaster(
+                data.series,
+                data.coords,
+                data.future_coords,
+                series_covar=data.covariates,
+                labels=data.labels,
+                return_asinh=return_asinh,
+            )
 
     def _rollout(
         self,
@@ -289,9 +262,7 @@ class TSICL:
                 current_covars = covariates[:, :, : context + start + length]
 
             data = self._prepare(series, current_covars, length, lookback)
-            asinh = self._predict(data)
-            quantiles = torch.sinh(asinh.clamp(-10.0, 10.0))
-            quantiles = data.detrender.inv_transform(data.scaler.denormalize(quantiles), data.future_coords)
+            quantiles = self._predict(data)
             forecasts.append(quantiles)
             if start + length < horizon:
                 series = torch.cat((series, quantiles[..., self._median : self._median + 1]), dim=1)

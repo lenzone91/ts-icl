@@ -12,10 +12,10 @@ from torch.utils.checkpoint import checkpoint
 from .covariates import ChannelBlock, HorizonRead
 from .layers import (
     PreNormCrossBlock,
-    ScalarValueEncoding,
     across_channels,
     ordered_quantiles,
 )
+from .normalization import LinearDetrender, Standardizer
 from .retrieval import CovariateRetrieval, PeriodicRetrieval
 from .temporal import GatedCausalGaborBank, TimeGrid
 
@@ -62,7 +62,6 @@ class Perceiver(nn.Module):
 
         self.m_low = self.m_mid = self.m_high = cfg.num_latents // 3
 
-        self.val_enc = ScalarValueEncoding(d)
         self.role_emb = nn.Parameter(torch.randn(3, d) * 0.2)
 
         self.low_latents = nn.Parameter(torch.randn(1, self.m_low, d) * 0.05)
@@ -111,7 +110,7 @@ class Perceiver(nn.Module):
         # At zero logits, softplus(0) * spacing gives a slope of 3 in asinh space.
         self.gap_scale = 3.0 * step / math.log(2)
 
-        self.joint = nn.Sequential(nn.Linear(3, 64), nn.GELU(), nn.Linear(64, d))
+        self.joint = nn.Sequential(nn.Linear(2, 64), nn.GELU(), nn.Linear(64, d))
         self.retrieve = CovariateRetrieval(d)
         self.periodic_read = PeriodicRetrieval(d)
 
@@ -124,17 +123,21 @@ class Perceiver(nn.Module):
         coords: torch.Tensor,
         future_coords: torch.Tensor,
         *,
-        mask: torch.Tensor,
         series_covar: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Forecast (B, H, Q) quantiles in normalized asinh space.
+        labels: torch.Tensor | None = None,
+        return_asinh: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Forecast (B, H, Q) quantiles from raw target history and optional covariates.
 
         T is the history length, H the horizon, K the number of channels
         including the target, M the latent count and D the embedding width.
+        When `labels` is supplied, returns `(predictions, transformed_labels)`
+        in normalized space (`asinh` when `return_asinh=True`) for training.
         """
         length = series.size(1)
         context, queries = TimeGrid.from_coords(coords, future_coords)
-        x, observed = self._align(series, mask, series_covar, queries.size(1))
+        normalized, covars, detrender, scaler = self._normalize(series, context, series_covar)
+        x, observed = self._align(normalized, covars, queries.size(1))
         valid = observed.any(dim=-1)  # (B, K), one decision per channel
         steps = torch.cat((context, queries), dim=1) if x.size(2) > length else context
 
@@ -145,43 +148,80 @@ class Perceiver(nn.Module):
         forecast = self._read(decoded, values, observed, valid, context, queries)
         logits = self.head(self.out_ln(forecast))
         offsets = ordered_quantiles(logits, self.quantile_anchor, self.gap_scale)
-        return last_target + offsets
+        preds_asinh = (last_target + offsets).float()
+
+        with torch.amp.autocast(device_type=series.device.type, enabled=False):
+            if labels is not None:
+                with torch.no_grad():
+                    norm_labels = scaler.normalize(detrender.transform(labels.float(), queries.float()))
+                if return_asinh:
+                    return preds_asinh, torch.asinh(norm_labels)
+                return torch.sinh(preds_asinh.clamp(-10.0, 10.0)), norm_labels
+            quantiles = torch.sinh(preds_asinh.clamp(-10.0, 10.0))
+            return detrender.inv_transform(scaler.denormalize(quantiles), queries.float())
 
     @staticmethod
-    def _align(series, mask, series_covar, horizon):
+    def _normalize(
+        series: torch.Tensor,
+        context: torch.Tensor,
+        series_covar: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, LinearDetrender, Standardizer]:
+        """Detrend and standardize target history and covariates in FP32."""
+        with torch.no_grad(), torch.amp.autocast(device_type=series.device.type, enabled=False):
+            series_f = series.float()
+            context_f = context.float()
+            detrender = LinearDetrender()
+            detrender.fit(series_f, context_f)
+            detrended = detrender.transform(series_f, context_f)
+            scaler = Standardizer.fit(detrended)
+            normalized = scaler.normalize(detrended)
+            covars = None
+            if series_covar is not None and series_covar.size(1):
+                covars = series_covar.float()
+                length = series.size(1)
+                # Future scenarios must never change historical keys, even through scaling.
+                history = covars[:, :, :length]
+                stats = Standardizer.fit(history, dim=2, eps=1e-7)
+                if covars.size(2) > length:
+                    has_past = torch.isfinite(history).any(dim=2, keepdim=True)
+                    scenario = covars[:, :, length:]
+                    future = Standardizer.fit(scenario, dim=2, eps=1e-7)
+                    # Centering a single observation or a constant scenario would erase its level.
+                    low = scenario.nan_to_num(nan=torch.inf).amin(dim=2, keepdim=True)
+                    high = scenario.nan_to_num(nan=-torch.inf).amax(dim=2, keepdim=True)
+                    varies = high > low
+                    use_future = ~has_past & varies
+                    stats = Standardizer(
+                        torch.where(use_future, future.mean, stats.mean),
+                        torch.where(use_future, future.std, stats.std),
+                    )
+                covars = stats.normalize(covars)
+        return normalized, covars, detrender, scaler
+
+    @staticmethod
+    def _align(series, series_covar, horizon):
         """Place the target first and keep a separate observation mask for every channel."""
         length = series.size(1)
         # Only the target history enters the model. Query labels are never inputs.
         channels = series.unsqueeze(1)
-        observed = mask.unsqueeze(1)
         if series_covar is not None and series_covar.size(1):
             total = series_covar.size(2)
             if total not in (length, length + horizon):
                 raise ValueError("Covariates must cover history or history plus horizon.")
             if total > length:
-                channels = nn.functional.pad(channels, (0, 0, 0, horizon))
-                observed = nn.functional.pad(observed, (0, horizon), value=False)
+                channels = nn.functional.pad(channels, (0, 0, 0, horizon), value=torch.nan)
             channels = torch.cat((channels, series_covar), dim=1)
-            observed = torch.cat((observed, torch.isfinite(series_covar[..., 0])), dim=1)
 
+        observed = torch.isfinite(channels[..., 0])
         x = torch.asinh(channels.masked_fill(~observed.unsqueeze(-1), 0))
         return x, observed
 
     def _embed(self, x, observed, steps, length):
-        """Combine value, change and relative time. Retain the last observed target."""
-        # Differences use the previous observed history point. Query rows
-        # can be permuted, so they never contribute a difference.
+        """Combine value and relative time. Retain the last observed target."""
+        features = torch.cat((x, (steps[:, None] / 8192).expand_as(x)), -1)
+        values = self.joint(features)
         index = torch.arange(1, length + 1, device=x.device)
-        last = (observed[:, :, :length] * index).cummax(-1).values
-        prev = nn.functional.pad(last[:, :, :-1], (1, 0))
-        history = x[:, :, :length]
-        delta = history - history.gather(2, (prev - 1).clamp_min(0).unsqueeze(-1))
-        delta = delta.masked_fill(prev[..., None] == 0, 0)
-        if x.size(2) > length:
-            delta = nn.functional.pad(delta, (0, 0, 0, x.size(2) - length))
-        features = torch.cat((x, delta, (steps[:, None] / 8192).expand_as(x)), -1)
-        values = self.val_enc(x) + self.joint(features)
-        last_index = (last[:, 0, -1] - 1).clamp_min(0)
+        last_index = (observed[:, 0, :length] * index).amax(dim=-1).sub(1).clamp_min(0)
         last_target = x[torch.arange(x.size(0), device=x.device), 0, last_index, :]
         return values, last_target[:, None]
 

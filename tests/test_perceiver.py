@@ -125,7 +125,6 @@ def test_conditioning_uses_whole_known_trajectory_per_sample(model):
             history,
             coords[:, :32],
             coords[:, 32:],
-            mask=torch.isfinite(history[..., 0]),
             series_covar=values,
         )
 
@@ -246,7 +245,9 @@ def test_channel_permutation_and_history_isolation(model):
     assert not torch.allclose(reference, predict(scenario))
     a = pipe._prepare(history, cov, 8, 48)
     b = pipe._prepare(history, scenario, 8, 48)
-    torch.testing.assert_close(a.covariates[:, :, :48], b.covariates[:, :, :48])
+    _, norm_a, _, _ = model._normalize(a.series, a.coords, a.covariates)
+    _, norm_b, _, _ = model._normalize(b.series, b.coords, b.covariates)
+    torch.testing.assert_close(norm_a[:, :, :48], norm_b[:, :, :48])
 
 
 @pytest.mark.parametrize("arch", ["perceiver", "perceiver_v4", "perceiver_v5", "perceiver_v6a"])
@@ -355,9 +356,9 @@ def test_observation_masks_are_independent_across_channels(model):
     ]
     assert masks[1].tolist() == [[True, True, True, False]]
 
-    # Direct callers may supply a finite placeholder at a masked target position.
+    # Direct callers pass raw tensors with NaN at missing positions (no separate mask).
     actual = model(
-        data.series.nan_to_num(nan=42.0), data.coords, data.future_coords,
-        mask=data.mask, series_covar=data.covariates,
+        data.series, data.coords, data.future_coords,
+        series_covar=data.covariates,
     )
     torch.testing.assert_close(actual, pred)
