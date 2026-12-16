@@ -14,7 +14,7 @@ def test_num_latents_must_be_divisible_by_three(num_latents):
 
 def test_abt_capacity_and_branches():
     model = Perceiver(PerceiverConfig())
-    assert model.count_parameters() == 26_760_639
+    assert model.count_parameters() == 26_766_783
     assert (model.m_low, model.m_mid, model.m_high) == (32, 32, 32)
     for name in ("val_enc", "trend_proj", "low_time_enc", "wave_val_enc", "phase_bank", "ema_anchor", "value_memory"):
         assert not hasattr(model, name)

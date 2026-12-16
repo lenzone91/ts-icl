@@ -109,7 +109,7 @@ class GatedCausalGaborBank(nn.Module):
         self.in_norm = nn.LayerNorm(d_model)
         self.in_proj = nn.Linear(d_model, d_model, bias=False)
         self.pair_proj = nn.Linear(2 * d_model, d_model, bias=False)
-        self.amp_proj = nn.Linear(2, d_model, bias=False)
+        self.amp_proj = nn.Linear(8, d_model, bias=False)
         self.freq_emb = nn.Parameter(torch.randn(1, num_latents, d_model) * 0.05)
 
         self.gate_head = nn.Linear(d_model, 1)
@@ -133,40 +133,53 @@ class GatedCausalGaborBank(nn.Module):
         t_step: torch.Tensor,
         dt_w: torch.Tensor,
     ) -> tuple[torch.Tensor, SpectralState]:
-        """One projection over all observations, with phase fixed at the target origin."""
+        """Rolling Gabor projection over 4 windows, with phase fixed at the target origin."""
         h = self.in_norm(val_tokens)
         t_f = t_step.float()
+        bk, length, _ = t_f.shape
         omega = self.omega.float().view(1, 1, self.M)
         period = (2.0 * math.pi) / omega
         q_cycles = self.raw_q.exp().clamp(2.0, 24.0).view(1, 1, self.M)
         tau = (q_cycles * period).clamp(min=1.0)
 
-        # Decay into history and keep all known horizon points at unit envelope.
-        win = (t_f / tau).clamp(min=-30.0, max=0.0).exp() * dt_w
-        denom = win.sum(dim=1, keepdim=True).clamp(min=1e-6).transpose(1, 2)
-        win_t = win.transpose(1, 2)
+        t_start = t_f.amin(dim=1, keepdim=True).clamp_max(0.0)
+        wins = [
+            (-((t_f - t_start * frac).abs() / tau).clamp(max=30.0)).exp() * dt_w
+            for frac in (0.75, 0.50, 0.25)
+        ]
+        # Most recent window (t = 0) decays into history and keeps known horizon points at unit envelope.
+        wins.append((t_f / tau).clamp(min=-30.0, max=0.0).exp() * dt_w)
+        w_count = len(wins)
+        win_all = torch.stack(wins, dim=1).permute(0, 1, 3, 2).reshape(bk, w_count * self.M, length)
+        denom = win_all.sum(dim=2, keepdim=True).clamp(min=1e-6)
 
         angles = t_f * omega
-        cos_w = (angles.cos() * win).transpose(1, 2)
-        sin_w = (angles.sin() * win).transpose(1, 2)
+        cos_rep = angles.cos().transpose(1, 2).repeat(1, w_count, 1)
+        sin_rep = angles.sin().transpose(1, 2).repeat(1, w_count, 1)
+        cos_w = cos_rep * win_all
+        sin_w = sin_rep * win_all
         cos_mean = cos_w.sum(dim=2, keepdim=True) / denom
         sin_mean = sin_w.sum(dim=2, keepdim=True) / denom
 
         # The bias-free projection commutes with the weighted sum. Project
-        # 2*M coefficients rather than every timestamp, including in backward.
+        # 2*W*M coefficients rather than every timestamp, including in backward.
         weights = torch.cat(
             (
-                2 * (cos_w - cos_mean * win_t) / denom,
-                2 * (sin_w - sin_mean * win_t) / denom,
+                2 * (cos_w - cos_mean * win_all) / denom,
+                2 * (sin_w - sin_mean * win_all) / denom,
             ),
             dim=1,
         )
         projected = self.in_proj(torch.bmm(weights, h)).float()
-        c_raw, s_raw = projected.chunk(2, dim=1)
+        c_all, s_all = projected.chunk(2, dim=1)
+        c_all = c_all.view(bk, w_count, self.M, self.d_model)
+        s_all = s_all.view(bk, w_count, self.M, self.d_model)
+        c_raw, s_raw = c_all[:, -1], s_all[:, -1]
 
-        amp = (c_raw.pow(2).mean(dim=-1, keepdim=True) + s_raw.pow(2).mean(dim=-1, keepdim=True) + 1e-8).sqrt()
-        snr = amp / amp.mean(dim=1, keepdim=True).clamp(min=1e-4)
-        amp_feats = torch.cat([torch.log1p(amp), torch.log1p(snr)], dim=-1)
+        amp_w = (c_all.pow(2).mean(dim=-1, keepdim=True) + s_all.pow(2).mean(dim=-1, keepdim=True) + 1e-8).sqrt()
+        snr_w = amp_w / amp_w.mean(dim=2, keepdim=True).clamp(min=1e-4)
+        amp_feats = torch.cat([torch.log1p(amp_w), torch.log1p(snr_w)], dim=-1)
+        amp_feats = amp_feats.permute(0, 2, 1, 3).reshape(bk, self.M, 2 * w_count)
         z_spec = (
             self.pair_proj(torch.cat([c_raw, s_raw], dim=-1).to(val_tokens.dtype))
             + self.amp_proj(amp_feats.to(val_tokens.dtype))
