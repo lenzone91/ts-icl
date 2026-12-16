@@ -133,7 +133,8 @@ def test_conditioning_uses_whole_known_trajectory_per_sample(model):
     torch.testing.assert_close(actual[0], baseline[0])
     # A single known time can inform other steps via the shared latents.
     assert not torch.allclose(actual[1, 1:], baseline[1, 1:])
-    cov[1, 1, 32:] += 100
+    # Varying future-only channels are standardized, so alter the profile rather than adding a constant.
+    cov[1, 1, 32] += 100
     assert not torch.allclose(run(cov)[1], actual[1])
     assert not torch.allclose(actual[1, 0], baseline[1, 0])
 

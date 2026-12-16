@@ -249,7 +249,7 @@ class Perceiver(nn.Module):
         start = low_grid.amin(dim=1, keepdim=True)
         end = low_grid.amax(dim=1, keepdim=True)
         anchors = start + self.low_anchors * (end - start).clamp_min(0.1)
-        low_queries = (self.low_latents + role).expand(batch, -1, -1, -1).flatten(0, 1)
+        low_queries = self.low_latents.expand(batch * k, -1, -1)
         low = self.low_enc(
             low_queries,
             tokens,
