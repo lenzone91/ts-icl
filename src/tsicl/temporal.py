@@ -88,7 +88,7 @@ SpectralState = tuple[torch.Tensor, torch.Tensor]
 
 
 class GatedCausalGaborBank(nn.Module):
-    """Unified causal time-frequency Gabor encoder with axial attention and harmonic decoder."""
+    """Unified causal time-frequency Gabor encoder with multi-scale anchors, future slots and harmonic decoder."""
 
     def __init__(
         self,
@@ -101,6 +101,7 @@ class GatedCausalGaborBank(nn.Module):
         init_q_low: float = 5.0,
         include_max: bool = True,
         num_blocks: int = 32,
+        recent_window: int = 256,
         grid_dim: int = 128,
         axial_heads: int = 4,
     ) -> None:
@@ -108,6 +109,11 @@ class GatedCausalGaborBank(nn.Module):
         self.M = num_latents
         self.d_model = d_model
         self.num_blocks = num_blocks
+        self.n_fut = max(1, num_blocks // 4) if num_blocks >= 4 else 0
+        self.n_hist = num_blocks - self.n_fut
+        self.n_global = self.n_hist // 2
+        self.n_recent = self.n_hist - self.n_global
+        self.recent_window = recent_window
         self.d_grid = min(d_model, grid_dim)
         self.axial_heads = axial_heads if self.d_grid % axial_heads == 0 else 1
 
@@ -148,8 +154,13 @@ class GatedCausalGaborBank(nn.Module):
         self.time_emb = nn.Linear(2, self.d_grid)
         self.freq_emb = nn.Linear(1, self.d_grid)
         self.kv = nn.Linear(self.d_grid, 2 * self.d_grid, bias=False)
-        self.q_time = nn.Parameter(torch.randn(num_blocks, self.d_grid) * 0.1)
+        self.q_time = nn.Parameter(torch.randn(self.n_hist, self.d_grid) * 0.1)
         self.q_freq = nn.Parameter(torch.randn(num_latents, self.d_grid) * 0.1)
+        # Non-decaying uniform block statistics (mean + peak) for historical blocks (D2) and future bins (A1).
+        self.box_proj = nn.Linear(2 * self.d_grid, self.d_grid)
+        if self.n_fut > 0:
+            self.q_fut = nn.Parameter(torch.randn(self.n_fut, self.d_grid) * 0.1)
+            self.fut_box_proj = nn.Linear(2 * self.d_grid, self.d_grid)
         self.out_proj = nn.Linear(self.d_grid, d_model)
 
         # Full-rank cutoff spectral projection for harmonic decoding and spectral latents.
@@ -177,6 +188,12 @@ class GatedCausalGaborBank(nn.Module):
         left = torch.cat([diffs[:, :1], diffs], dim=1)
         right = torch.cat([diffs, diffs[:, -1:]], dim=1)
         return (0.5 * (left + right)).clamp(0.1, 10.0)
+
+    @staticmethod
+    def _time_features(anchors: torch.Tensor) -> torch.Tensor:
+        """Signed linear + log-compressed coordinates supporting both past (<= 0) and future (> 0)."""
+        a = anchors.float()
+        return torch.cat((a / 8192.0, a.sign() * torch.log1p(a.abs()) / 9.0), dim=-1)
 
     @staticmethod
     def _recenter_phase(
@@ -220,58 +237,51 @@ class GatedCausalGaborBank(nn.Module):
 
         return torch.stack((torch.log1p(amp), torch.log1p(snr), coh_cos, coh_sin), dim=-1)
 
-    def _causal_block_projections(
+    def _segment_blocks(
         self,
-        h: torch.Tensor,
-        t_f: torch.Tensor,
-        dt_w: torch.Tensor,
+        h_seg: torch.Tensor,
+        t_seg: torch.Tensor,
+        dt_seg: torch.Tensor,
         omega: torch.Tensor,
         tau: torch.Tensor,
-        history_length: int | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Exact causal exponential Gabor projections at B block anchors via semigroup scan.
+        n_blk: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute local exponential Gabor block sums, anchors, and uniform block mean/peak."""
+        bk, seg_total, d_model = h_seg.shape
+        seg = math.ceil(seg_total / n_blk)
+        pad = n_blk * seg - seg_total
 
-        Historical observations `[:history_length]` are partitioned into `B` equal segments so
-        block boundaries depend only on history (invariant to appended NaN future slots). Any
-        known future observations `[history_length:]` fold into the cutoff window `B - 1` (`t = 0`).
-        Returns `(c_all, s_all, mu_all, t_anchors, valid)`.
-        """
-        bk, total_len, d_model = h.shape
-        hist_len = total_len if history_length is None else min(history_length, total_len)
-        has_future = total_len > hist_len
-
-        h_hist = h[:, :hist_len]
-        t_hist = t_f[:, :hist_len]
-        dt_hist = dt_w[:, :hist_len]
-
-        n_blk = self.num_blocks
-        seg = math.ceil(hist_len / n_blk)
-        pad = n_blk * seg - hist_len
-
-        t_eff = t_hist.clamp_max(0.0)
+        t_eff = t_seg.clamp_max(0.0)
         if pad > 0:
-            t_hist = torch.cat([t_hist[:, :1].expand(bk, pad, 1), t_hist], dim=1)
+            t_seg = torch.cat([t_seg[:, :1].expand(bk, pad, 1), t_seg], dim=1)
             t_eff = torch.cat([t_eff[:, :1].expand(bk, pad, 1), t_eff], dim=1)
-            dt_hist = torch.nn.functional.pad(dt_hist, (0, 0, pad, 0))
-            h_hist = torch.nn.functional.pad(h_hist, (0, 0, pad, 0))
+            dt_seg = torch.nn.functional.pad(dt_seg, (0, 0, pad, 0))
+            h_seg = torch.nn.functional.pad(h_seg, (0, 0, pad, 0))
 
-        # Partition history into B contiguous segments of length S.
-        t_blk = t_hist.reshape(bk, n_blk, seg, 1)
+        t_blk = t_seg.reshape(bk, n_blk, seg, 1)
         t_eff_blk = t_eff.reshape(bk, n_blk, seg, 1)
-        dt_blk = dt_hist.reshape(bk, n_blk, seg, 1)
-        h_blk = h_hist.reshape(bk * n_blk, seg, d_model)
+        dt_blk = dt_seg.reshape(bk, n_blk, seg, 1)
+        h_blk_4d = h_seg.reshape(bk, n_blk, seg, d_model)
+        h_blk = h_blk_4d.reshape(bk * n_blk, seg, d_model)
+
+        # Non-decaying uniform block statistics (D2): every observation in the block gets weight 1.
+        obs_blk = (dt_blk > 0).to(h_seg.dtype)
+        obs_sum = obs_blk.sum(dim=2)
+        masked_h = h_blk_4d * obs_blk
+        box_mean = (masked_h.sum(dim=2) / obs_sum.clamp(min=1.0)).float()
+        box_peak = masked_h.abs().amax(dim=2).float()
+        box_valid = obs_sum.squeeze(-1) > 0
 
         # Local reference per block (<= 0); guarantees non-positive exponent inside each block.
-        t_end = t_eff_blk.amax(dim=2, keepdim=True)  # (BK, B, 1, 1)
+        t_end = t_eff_blk.amax(dim=2, keepdim=True)  # (BK, n_blk, 1, 1)
         tau_b = tau.view(1, 1, 1, self.M)
         omega_b = omega.view(1, 1, 1, self.M)
 
-        w_loc = ((t_eff_blk - t_end) / tau_b).clamp(min=-30.0, max=0.0).exp() * dt_blk  # (BK, B, S, M)
+        w_loc = ((t_eff_blk - t_end) / tau_b).clamp(min=-30.0, max=0.0).exp() * dt_blk
         angles = t_blk * omega_b
         cos_loc = angles.cos() * w_loc
         sin_loc = angles.sin() * w_loc
 
-        # Single batched GEMM over all B blocks: same MACs as 1.5x a single window, independent of B.
         weights_blk = torch.cat(
             (
                 cos_loc.transpose(2, 3),
@@ -280,46 +290,73 @@ class GatedCausalGaborBank(nn.Module):
             ),
             dim=2,
         ).reshape(bk * n_blk, 3 * self.M, seg)
-        proj_blk = torch.bmm(weights_blk.to(h.dtype), h_blk).float().view(bk, n_blk, 3, self.M, d_model)
+        proj_blk = torch.bmm(weights_blk.to(h_seg.dtype), h_blk).float().view(bk, n_blk, 3, self.M, d_model)
+        stats_blk = torch.stack((w_loc.sum(dim=2), cos_loc.sum(dim=2), sin_loc.sum(dim=2)), dim=2)
+        return proj_blk, stats_blk, t_end, box_mean, box_peak, box_valid
 
-        # Scalar block statistics for exact DC centering after semigroup composition.
-        stats_blk = torch.stack(
-            (
-                w_loc.sum(dim=2),
-                cos_loc.sum(dim=2),
-                sin_loc.sum(dim=2),
-            ),
-            dim=2,
-        )  # (BK, B, 3, M)
+    def _causal_block_projections(
+        self,
+        h: torch.Tensor,
+        t_f: torch.Tensor,
+        dt_w: torch.Tensor,
+        omega: torch.Tensor,
+        tau: torch.Tensor,
+        history_length: int | None = None,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        """Exact causal exponential Gabor projections at `n_hist` multi-scale anchors via semigroup scan.
 
-        # Fold any known horizon observations into the final cutoff block (t = 0).
-        if has_future:
-            h_fut = h[:, hist_len:]
-            t_fut = t_f[:, hist_len:]
-            dt_fut = dt_w[:, hist_len:]
-            t_end_last = t_end[:, -1, :, :]  # (BK, 1, 1), equals 0 at the cutoff
-            w_fut = ((t_fut.clamp_max(0.0) - t_end_last) / tau).clamp(min=-30.0, max=0.0).exp() * dt_fut
-            ang_fut = t_fut * omega
-            cos_fut = ang_fut.cos() * w_fut
-            sin_fut = ang_fut.sin() * w_fut
-            weights_fut = torch.cat(
-                (cos_fut.transpose(1, 2), sin_fut.transpose(1, 2), w_fut.transpose(1, 2)),
-                dim=1,
-            )  # (BK, 3*M, H)
-            proj_fut = torch.bmm(weights_fut.to(h.dtype), h_fut).float().view(bk, 3, self.M, d_model)
-            stats_fut = torch.stack((w_fut.sum(dim=1), cos_fut.sum(dim=1), sin_fut.sum(dim=1)), dim=1)
-            proj_blk = torch.cat((proj_blk[:, :-1], (proj_blk[:, -1] + proj_fut).unsqueeze(1)), dim=1)
-            stats_blk = torch.cat((stats_blk[:, :-1], (stats_blk[:, -1] + stats_fut).unsqueeze(1)), dim=1)
+        Historical observations `[:history_length]` are partitioned into `n_hist` disjoint, contiguous
+        segments: for long histories (`hist_len * n_recent > recent_window * n_hist`), `n_global` blocks
+        cover `[:hist_len - recent_window]` and `n_recent` fine blocks cover the recent tail so high
+        frequencies have dense anchor coverage near `t = 0` without double-counting any observation.
+        Future observations `[history_length:]` are never folded into the historical anchors.
+        """
+        bk, total_len, d_model = h.shape
+        hist_len = total_len if history_length is None else min(history_length, total_len)
+
+        h_hist = h[:, :hist_len]
+        t_hist = t_f[:, :hist_len]
+        dt_hist = dt_w[:, :hist_len]
+
+        n_blk = self.n_hist
+        use_multiscale = (
+            self.n_global > 0
+            and self.n_recent > 0
+            and hist_len * self.n_recent > self.recent_window * n_blk
+        )
+        if use_multiscale:
+            split = hist_len - self.recent_window
+            g_parts = self._segment_blocks(
+                h_hist[:, :split], t_hist[:, :split], dt_hist[:, :split], omega, tau, self.n_global
+            )
+            r_parts = self._segment_blocks(
+                h_hist[:, split:], t_hist[:, split:], dt_hist[:, split:], omega, tau, self.n_recent
+            )
+            proj_blk, stats_blk, t_end, box_mean, box_peak, box_valid = (
+                torch.cat((g, r), dim=1) for g, r in zip(g_parts, r_parts)
+            )
+        else:
+            proj_blk, stats_blk, t_end, box_mean, box_peak, box_valid = self._segment_blocks(
+                h_hist, t_hist, dt_hist, omega, tau, n_blk
+            )
 
         # Semigroup transition matrix A[k, b] = exp((t_end[b] - t_end[k]) / tau) for b <= k, else 0.
-        t_anchors = t_end.squeeze(2)  # (BK, B, 1)
+        t_anchors = t_end.squeeze(2)  # (BK, n_hist, 1)
         dt_anchors = t_anchors[:, None, :, :] - t_anchors[:, :, None, :]  # (BK, B_k, B_b, 1)
         causal_mask = torch.tril(torch.ones(n_blk, n_blk, device=h.device, dtype=torch.bool))
-        # Clamp dt_anchors <= 0 to stay bounded even if interleaved timestamps occur.
         decay = (dt_anchors.clamp_max(0.0) / tau.view(1, 1, 1, self.M)).clamp(min=-30.0).exp()
-        decay = decay * causal_mask.view(1, n_blk, n_blk, 1)  # (BK, B_k, B_b, M)
+        decay = decay * causal_mask.view(1, n_blk, n_blk, 1)
 
-        # Compose block sums to exact causal windows at all B anchors.
+        # Compose disjoint block sums into exact causal windows across all n_hist anchors.
         decay_m = decay.permute(0, 3, 1, 2).reshape(bk * self.M, n_blk, n_blk)
         proj_m = proj_blk.permute(0, 3, 1, 2, 4).reshape(bk * self.M, n_blk, 3 * d_model)
         comp_proj = torch.bmm(decay_m, proj_m).view(bk, self.M, n_blk, 3, d_model).permute(0, 2, 1, 3, 4)
@@ -327,7 +364,7 @@ class GatedCausalGaborBank(nn.Module):
         stats_m = stats_blk.permute(0, 3, 1, 2).reshape(bk * self.M, n_blk, 3)
         comp_stats = torch.bmm(decay_m, stats_m).view(bk, self.M, n_blk, 3).permute(0, 2, 1, 3)
 
-        denom = comp_stats[..., 0:1].clamp(min=1e-6)  # (BK, B, M, 1)
+        denom = comp_stats[..., 0:1].clamp(min=1e-6)
         cos_mean = comp_stats[..., 1:2] / denom
         sin_mean = comp_stats[..., 2:3] / denom
 
@@ -339,35 +376,96 @@ class GatedCausalGaborBank(nn.Module):
         s_all = 2.0 * (s_sum - sin_mean * h_sum) / denom
         mu_all = h_sum / denom
         valid = comp_stats[..., 0] > 0
-        return c_all, s_all, mu_all, t_anchors, valid
+        return c_all, s_all, mu_all, t_anchors, valid, box_mean, box_peak, box_valid
 
     def _cutoff_projection(
         self,
-        h_full: torch.Tensor,
-        t_f: torch.Tensor,
-        dt_w: torch.Tensor,
+        h_hist: torch.Tensor,
+        t_hist: torch.Tensor,
+        dt_hist: torch.Tensor,
         omega: torch.Tensor,
         tau: torch.Tensor,
         t_end_last: torch.Tensor,
     ) -> SpectralState:
-        """Exact full-rank (d_model) causal Gabor projection at the cutoff anchor (t = 0)."""
-        bk, _, d_model = h_full.shape
-        w = ((t_f.clamp_max(0.0) - t_end_last) / tau).clamp(min=-30.0, max=0.0).exp() * dt_w
-        angles = t_f * omega
+        """Exact full-rank (d_model) causal Gabor projection at the historical cutoff anchor (t = 0)."""
+        bk, _, d_model = h_hist.shape
+        w = ((t_hist.clamp_max(0.0) - t_end_last) / tau).clamp(min=-30.0, max=0.0).exp() * dt_hist
+        angles = t_hist * omega
         cos_w = angles.cos() * w
         sin_w = angles.sin() * w
         weights = torch.cat(
             (cos_w.transpose(1, 2), sin_w.transpose(1, 2), w.transpose(1, 2)),
             dim=1,
-        )  # (BK, 3*M, T_total)
-        proj = torch.bmm(weights.to(h_full.dtype), h_full).float().view(bk, 3, self.M, d_model)
+        )  # (BK, 3*M, T_hist)
+        proj = torch.bmm(weights.to(h_hist.dtype), h_hist).float().view(bk, 3, self.M, d_model)
         denom = w.sum(dim=1).clamp(min=1e-6).unsqueeze(-1)
         cos_mean = cos_w.sum(dim=1).unsqueeze(-1) / denom
         sin_mean = sin_w.sum(dim=1).unsqueeze(-1) / denom
         c_0 = 2.0 * (proj[:, 0] - cos_mean * proj[:, 2]) / denom
         s_0 = 2.0 * (proj[:, 1] - sin_mean * proj[:, 2]) / denom
-        c_raw, s_raw = self.in_proj(torch.cat((c_0, s_0), dim=1).to(h_full.dtype)).float().chunk(2, dim=1)
+        c_raw, s_raw = self.in_proj(torch.cat((c_0, s_0), dim=1).to(h_hist.dtype)).float().chunk(2, dim=1)
         return c_raw, s_raw
+
+    def _encode_future_anchors(
+        self,
+        h_grid: torch.Tensor,
+        t_f: torch.Tensor,
+        w_f: torch.Tensor,
+        hist_len: int,
+        query_steps: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Encode `n_fut` aligned future anchor tokens on `[q_min, q_max]` (A1).
+
+        Bin coordinates and memberships depend solely on query timestamps, keeping future
+        encoding invariant to query permutation and identical between past-only and NaN-padded
+        future inputs.
+        """
+        bk, total_len, d_grid = h_grid.shape
+        dtype = h_grid.dtype
+        device = h_grid.device
+        has_future = total_len > hist_len
+
+        if query_steps is not None:
+            q_coords = query_steps.float()
+        elif has_future:
+            q_coords = t_f[:, hist_len:]
+        else:
+            q_coords = (
+                torch.arange(1, self.n_fut + 1, device=device, dtype=torch.float32)
+                .view(1, self.n_fut, 1)
+                .expand(bk, -1, -1)
+            )
+
+        q_min = q_coords.amin(dim=1, keepdim=True)  # (BK, 1, 1)
+        q_max = q_coords.amax(dim=1, keepdim=True)  # (BK, 1, 1)
+        centers = (torch.arange(self.n_fut, device=device, dtype=torch.float32) + 0.5) / self.n_fut
+        fut_anchors = q_min + centers.view(1, self.n_fut, 1) * (q_max - q_min)  # (BK, n_fut, 1)
+
+        fut_time = self.time_emb(self._time_features(fut_anchors).to(dtype))
+        fut_tokens = fut_time + self.q_fut.to(dtype)
+
+        if has_future:
+            h_fut = h_grid[:, hist_len:]
+            t_fut = t_f[:, hist_len:]
+            obs_fut = (w_f[:, hist_len:] > 0).to(dtype)  # (BK, H, 1)
+            span = (q_max - q_min).clamp(min=1e-4)
+            pos = ((t_fut - q_min) / span).clamp(0.0, 1.0)
+            bin_idx = (pos * self.n_fut).long().clamp(max=self.n_fut - 1)  # (BK, H, 1)
+
+            one_hot = torch.nn.functional.one_hot(bin_idx.squeeze(-1), self.n_fut).to(dtype)  # (BK, H, n_fut)
+            weights_bin = one_hot * obs_fut  # (BK, H, n_fut)
+            counts = weights_bin.sum(dim=1)  # (BK, n_fut)
+            fut_valid = counts > 0
+
+            fut_mean = torch.bmm(weights_bin.transpose(1, 2), h_fut).float() / counts.clamp(min=1.0).unsqueeze(-1)
+            masked_abs = h_fut.abs() * obs_fut
+            fut_peak = torch.zeros(bk, self.n_fut, d_grid, device=device, dtype=dtype)
+            fut_peak = fut_peak.scatter_reduce(1, bin_idx.expand(-1, -1, d_grid), masked_abs, reduce="amax").float()
+
+            fut_box = self.fut_box_proj(torch.cat((fut_mean, fut_peak), dim=-1).to(dtype))
+            fut_tokens = fut_tokens + fut_box.masked_fill(~fut_valid.unsqueeze(-1), 0.0)
+
+        return fut_tokens, fut_anchors
 
     def _axial_read(
         self,
@@ -398,30 +496,30 @@ class GatedCausalGaborBank(nn.Module):
         t_step: torch.Tensor,
         dt_w: torch.Tensor,
         history_length: int | None = None,
+        query_steps: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, SpectralState]:
-        """Encode temporal and spectral latents via axial attention over a causal Gabor grid."""
+        """Encode multi-scale historical, future, and spectral latents from a unified Gabor grid."""
         h_full = self.in_norm(val_tokens)
         h_grid = self.compress(h_full)
         t_f = t_step.float()
         w_f = dt_w.float()
+        hist_len = val_tokens.size(1) if history_length is None else min(history_length, val_tokens.size(1))
         omega = self.omega.float().view(1, 1, self.M)
         period = (2.0 * math.pi) / omega
         tau = (self.raw_q.exp().clamp(2.0, 24.0).view(1, 1, self.M) * period).clamp(min=1.0)
 
-        c_all, s_all, mu_all, anchors, valid = self._causal_block_projections(
-            h_grid, t_f, w_f, omega, tau, history_length
+        c_all, s_all, mu_all, hist_anchors, valid, box_mean, box_peak, box_valid = self._causal_block_projections(
+            h_grid, t_f, w_f, omega, tau, hist_len
         )
-        c_raw, s_raw = self._cutoff_projection(h_full, t_f, w_f, omega, tau, anchors[:, -1:, :])
+        c_raw, s_raw = self._cutoff_projection(
+            h_full[:, :hist_len], t_f[:, :hist_len], w_f[:, :hist_len], omega, tau, hist_anchors[:, -1:, :]
+        )
 
-        c_loc, s_loc = self._recenter_phase(c_all, s_all, anchors, omega)
+        c_loc, s_loc = self._recenter_phase(c_all, s_all, hist_anchors, omega)
         invariants = self._cell_invariants(c_all, s_all, valid)
 
         dtype = val_tokens.dtype
-        time_coords = torch.cat(
-            (anchors / 8192.0, -torch.log1p(-anchors.clamp_max(0.0)) / 9.0),
-            dim=-1,
-        ).to(dtype)
-        time = self.time_emb(time_coords)  # (BK, B, d_grid)
+        time = self.time_emb(self._time_features(hist_anchors).to(dtype))  # (BK, n_hist, d_grid)
         freq_coords = (torch.log(2.0 * math.pi / self.omega.float()[:, None]) / 8.0).to(dtype)
         freq = self.freq_emb(freq_coords)  # (M, d_grid)
 
@@ -429,15 +527,27 @@ class GatedCausalGaborBank(nn.Module):
         cells = self.cell(cell_in)
         keys, values = self.kv(cells + time[:, :, None, :] + freq).chunk(2, dim=-1)
 
-        temporal = self._axial_read((time + self.q_time).to(dtype), keys, values, valid)
+        # Non-decaying block context (D2) informs both the temporal query and direct residual.
+        box_ctx = self.box_proj(torch.cat((box_mean, box_peak), dim=-1).to(dtype))
+        box_ctx = box_ctx.masked_fill(~box_valid.unsqueeze(-1), 0.0)
+        temporal = self._axial_read((time + self.q_time.to(dtype) + box_ctx).to(dtype), keys, values, valid) + box_ctx
+
         spectral = self._axial_read(
-            (freq + self.q_freq).to(dtype).expand(h_full.size(0), -1, -1),
+            (freq + self.q_freq.to(dtype)).expand(h_full.size(0), -1, -1),
             keys.transpose(1, 2),
             values.transpose(1, 2),
             valid.transpose(1, 2),
         )
 
-        z = self.out_proj(torch.cat((temporal, spectral), dim=1))
+        if self.n_fut > 0:
+            fut_tokens, fut_anchors = self._encode_future_anchors(h_grid, t_f, w_f, hist_len, query_steps)
+            temporal_all = torch.cat((temporal, fut_tokens), dim=1)
+            anchors = torch.cat((hist_anchors, fut_anchors), dim=1)
+        else:
+            temporal_all = temporal
+            anchors = hist_anchors
+
+        z = self.out_proj(torch.cat((temporal_all, spectral), dim=1))
         z_cutoff = self.pair_proj(torch.cat((c_raw, s_raw), dim=-1).to(dtype))
         z = torch.cat((z[:, : self.num_blocks], z[:, self.num_blocks :] + z_cutoff), dim=1)
         z = self.out_norm(z)
@@ -449,8 +559,9 @@ class GatedCausalGaborBank(nn.Module):
         t_step: torch.Tensor,
         dt_w: torch.Tensor,
         history_length: int | None = None,
+        query_steps: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, SpectralState]:
-        return self.encode(val_tokens, t_step, dt_w, history_length=history_length)
+        return self.encode(val_tokens, t_step, dt_w, history_length=history_length, query_steps=query_steps)
 
     def decode(
         self,

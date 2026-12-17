@@ -127,7 +127,7 @@ class Perceiver(nn.Module):
         steps = torch.cat((context, queries), dim=1) if x.size(2) > length else context
 
         values, last_target = self._embed(x, observed, steps, length)
-        latents, anchors, state = self._encode(values, observed, steps, context)
+        latents, anchors, state = self._encode(values, observed, steps, context, queries)
         latents = self._mix(latents, valid)  # (B, K, M, D)
         decoded = self._decode(latents, queries, anchors, state)  # (B, K, H, D)
         forecast = self._read(decoded, values, observed, valid, context, queries)
@@ -210,7 +210,7 @@ class Perceiver(nn.Module):
         last_target = x[torch.arange(x.size(0), device=x.device), 0, last_index, :]
         return values, last_target[:, None]
 
-    def _encode(self, values, observed, steps, context):
+    def _encode(self, values, observed, steps, context, queries):
         """Compress each channel separately via a shared causal time-frequency Gabor grid."""
         batch, k, total, _ = values.shape
         length = context.size(1)
@@ -220,6 +220,7 @@ class Perceiver(nn.Module):
         tokens = (values + role).flatten(0, 1)
         seen = observed.flatten(0, 1)
         grid = across_channels(steps, k)
+        query_grid = across_channels(queries, k)
 
         # Query rows may be interleaved or permuted. Only the chronological
         # history has neighbor-based integration weights.
@@ -228,8 +229,8 @@ class Perceiver(nn.Module):
             dt = torch.cat((dt, torch.ones_like(steps[:, length:])), dim=1)
         weights = across_channels(dt, k) * seen.unsqueeze(-1)
 
-        def encode(x, t, w):
-            z_chunk, anc_chunk, (c_chunk, s_chunk) = self.bank(x, t, w, history_length=length)
+        def encode(x, t, w, q):
+            z_chunk, anc_chunk, (c_chunk, s_chunk) = self.bank(x, t, w, history_length=length, query_steps=q)
             return z_chunk, anc_chunk, c_chunk, s_chunk
 
         # Bound time-frequency grid memory by processing channel groups sequentially.
@@ -237,14 +238,16 @@ class Perceiver(nn.Module):
         use_ckpt = self.training and torch.is_grad_enabled()
         if use_ckpt or tokens.size(0) > chunk:
             parts = [
-                checkpoint(encode, x, t, w, use_reentrant=False, preserve_rng_state=False)
+                checkpoint(encode, x, t, w, q, use_reentrant=False, preserve_rng_state=False)
                 if use_ckpt
-                else encode(x, t, w)
-                for x, t, w in zip(tokens.split(chunk), grid.split(chunk), weights.split(chunk))
+                else encode(x, t, w, q)
+                for x, t, w, q in zip(
+                    tokens.split(chunk), grid.split(chunk), weights.split(chunk), query_grid.split(chunk)
+                )
             ]
             z, anchors, c_raw, s_raw = (torch.cat(rows) for rows in zip(*parts))
         else:
-            z, anchors, c_raw, s_raw = encode(tokens, grid, weights)
+            z, anchors, c_raw, s_raw = encode(tokens, grid, weights, query_grid)
         return z.unflatten(0, (batch, k)), anchors, (c_raw, s_raw)
 
     def _mix(self, z, valid):
