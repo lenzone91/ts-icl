@@ -14,9 +14,21 @@ def test_num_latents_must_be_divisible_by_three(num_latents):
 
 def test_abt_capacity_and_branches():
     model = Perceiver(PerceiverConfig())
-    assert model.count_parameters() == 26_766_783
-    assert (model.m_low, model.m_mid, model.m_high) == (32, 32, 32)
-    for name in ("val_enc", "trend_proj", "low_time_enc", "wave_val_enc", "phase_bank", "ema_anchor", "value_memory"):
+    assert model.count_parameters() == 22_604_727
+    assert (model.m_low, model.m_spec) == (32, 64)
+    for name in (
+        "val_enc",
+        "trend_proj",
+        "low_time_enc",
+        "wave_val_enc",
+        "phase_bank",
+        "ema_anchor",
+        "value_memory",
+        "low_enc",
+        "low_latents",
+        "mid_bank",
+        "high_bank",
+    ):
         assert not hasattr(model, name)
 
 
@@ -33,7 +45,7 @@ def test_abt_mixed_channels_and_checkpoint(tmp_path):
     pred, target = pipe.forward_train(history, labels, cov)
     assert torch.isfinite(pred).all() and (pred.diff(dim=-1) >= 0).all()
     (pred - target).square().mean().backward()
-    for block in (model.joint, model.retrieve, model.periodic_read, model.mid_bank, model.high_bank):
+    for block in (model.joint, model.retrieve, model.periodic_read, model.bank):
         grads = [p.grad for p in block.parameters() if p.grad is not None]
         assert all(g.isfinite().all() for g in grads)
         assert any(g.abs().max() > 0 for g in grads)

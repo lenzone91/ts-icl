@@ -7,6 +7,8 @@ import math
 import torch
 import torch.nn as nn
 
+from .layers import safe_key_mask
+
 
 class TimeGrid:
     @staticmethod
@@ -86,36 +88,85 @@ SpectralState = tuple[torch.Tensor, torch.Tensor]
 
 
 class GatedCausalGaborBank(nn.Module):
-    """Encode and decode causal spectral features with a gated constant-Q Gabor bank."""
+    """Unified causal time-frequency Gabor encoder with axial attention and harmonic decoder."""
 
     def __init__(
         self,
         d_model: int,
-        num_latents: int = 32,
+        num_latents: int = 64,
         min_period: float = 2.0,
         max_period: float = 2048.0,
-        init_q_cycles: float = 6.0,
+        split_period: float = 36.0,
+        init_q_high: float = 8.0,
+        init_q_low: float = 5.0,
         include_max: bool = True,
+        num_blocks: int = 32,
+        grid_dim: int = 128,
+        axial_heads: int = 4,
     ) -> None:
         super().__init__()
         self.M = num_latents
         self.d_model = d_model
+        self.num_blocks = num_blocks
+        self.d_grid = min(d_model, grid_dim)
+        self.axial_heads = axial_heads if self.d_grid % axial_heads == 0 else 1
 
-        periods = _gabor_periods(num_latents, min_period, max_period, include_max)
+        if min_period < split_period < max_period and num_latents >= 4:
+            half = num_latents // 2
+            periods = torch.cat(
+                (
+                    _gabor_periods(half, min_period, split_period, False),
+                    _gabor_periods(num_latents - half, split_period, max_period, include_max),
+                )
+            )
+            init_q = torch.where(periods < split_period, init_q_high, init_q_low)
+        else:
+            periods = _gabor_periods(num_latents, min_period, max_period, include_max)
+            init_q = torch.full((num_latents,), init_q_high)
+
         omega = (2.0 * math.pi) / periods
         self.register_buffer("omega", omega, persistent=True)
-        self.raw_q = nn.Parameter(torch.full((num_latents,), math.log(init_q_cycles)))
+        if num_latents > 1:
+            gaps = (omega[:-1] - omega[1:]).abs()
+            left = torch.cat([gaps[:1], gaps])
+            right = torch.cat([gaps, gaps[-1:]])
+            max_dw = 0.5 * torch.minimum(left, right)
+        else:
+            max_dw = 0.05 * omega
+        self.register_buffer("max_dw", max_dw, persistent=True)
+        self.raw_q = nn.Parameter(init_q.log())
 
         self.in_norm = nn.LayerNorm(d_model)
+
+        # Time-frequency grid encoder (anchor-recentered quadratures + local means + invariants).
+        self.compress = nn.Linear(d_model, self.d_grid, bias=False)
+        self.cell = nn.Sequential(
+            nn.Linear(3 * self.d_grid + 4, self.d_grid),
+            nn.LayerNorm(self.d_grid),
+            nn.GELU(),
+        )
+        self.time_emb = nn.Linear(2, self.d_grid)
+        self.freq_emb = nn.Linear(1, self.d_grid)
+        self.kv = nn.Linear(self.d_grid, 2 * self.d_grid, bias=False)
+        self.q_time = nn.Parameter(torch.randn(num_blocks, self.d_grid) * 0.1)
+        self.q_freq = nn.Parameter(torch.randn(num_latents, self.d_grid) * 0.1)
+        self.out_proj = nn.Linear(self.d_grid, d_model)
+
+        # Full-rank cutoff spectral projection for harmonic decoding and spectral latents.
         self.in_proj = nn.Linear(d_model, d_model, bias=False)
         self.pair_proj = nn.Linear(2 * d_model, d_model, bias=False)
-        self.amp_proj = nn.Linear(8, d_model, bias=False)
-        self.freq_emb = nn.Parameter(torch.randn(1, num_latents, d_model) * 0.05)
+        self.out_norm = nn.LayerNorm(d_model)
 
         self.gate_head = nn.Linear(d_model, 1)
         nn.init.constant_(self.gate_head.bias, -2.5)
         self.delta_pair = nn.Linear(d_model, 2 * d_model, bias=False)
         nn.init.normal_(self.delta_pair.weight, std=0.01)
+        self.freq_shift_head = nn.Linear(d_model, 1)
+        nn.init.zeros_(self.freq_shift_head.weight)
+        nn.init.zeros_(self.freq_shift_head.bias)
+        self.decay_head = nn.Linear(d_model, 1)
+        nn.init.zeros_(self.decay_head.weight)
+        nn.init.constant_(self.decay_head.bias, -4.0)
         self.dec_scale = nn.Parameter(torch.tensor(1.0))
 
     @staticmethod
@@ -127,65 +178,279 @@ class GatedCausalGaborBank(nn.Module):
         right = torch.cat([diffs, diffs[:, -1:]], dim=1)
         return (0.5 * (left + right)).clamp(0.1, 10.0)
 
+    @staticmethod
+    def _recenter_phase(
+        c_global: torch.Tensor,
+        s_global: torch.Tensor,
+        t_anchors: torch.Tensor,
+        omega: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Rotate global (t = 0) quadratures into each anchor's local frame (t - t_anchor)."""
+        phase = t_anchors.unsqueeze(2) * omega.view(1, 1, -1, 1)
+        cos_a = phase.cos()
+        sin_a = phase.sin()
+        c_loc = c_global * cos_a + s_global * sin_a
+        s_loc = s_global * cos_a - c_global * sin_a
+        return c_loc, s_loc
+
+    @staticmethod
+    def _cell_invariants(
+        c_global: torch.Tensor,
+        s_global: torch.Tensor,
+        valid: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute causal phase-invariant amplitude, SNR and consecutive phase coherence."""
+        amp = (c_global.pow(2).mean(dim=-1) + s_global.pow(2).mean(dim=-1) + 1e-8).sqrt()
+        amp = amp.masked_fill(~valid, 0.0)
+        snr = (amp / amp.mean(dim=2, keepdim=True).clamp(min=1e-4)).masked_fill(~valid, 0.0)
+
+        if c_global.size(1) > 1:
+            re_dot = (c_global[:, 1:] * c_global[:, :-1] + s_global[:, 1:] * s_global[:, :-1]).mean(dim=-1)
+            im_dot = (s_global[:, 1:] * c_global[:, :-1] - c_global[:, 1:] * s_global[:, :-1]).mean(dim=-1)
+            coh_denom = (amp[:, 1:] * amp[:, :-1]).clamp(min=1e-6)
+            pair_valid = valid[:, 1:] & valid[:, :-1]
+            coh_cos = (re_dot / coh_denom).clamp(-1.0, 1.0).masked_fill(~pair_valid, 0.0)
+            coh_sin = (im_dot / coh_denom).clamp(-1.0, 1.0).masked_fill(~pair_valid, 0.0)
+            zeros = torch.zeros_like(amp[:, :1])
+            coh_cos = torch.cat((zeros, coh_cos), dim=1)
+            coh_sin = torch.cat((zeros, coh_sin), dim=1)
+        else:
+            coh_cos = torch.zeros_like(amp)
+            coh_sin = torch.zeros_like(amp)
+
+        return torch.stack((torch.log1p(amp), torch.log1p(snr), coh_cos, coh_sin), dim=-1)
+
+    def _causal_block_projections(
+        self,
+        h: torch.Tensor,
+        t_f: torch.Tensor,
+        dt_w: torch.Tensor,
+        omega: torch.Tensor,
+        tau: torch.Tensor,
+        history_length: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Exact causal exponential Gabor projections at B block anchors via semigroup scan.
+
+        Historical observations `[:history_length]` are partitioned into `B` equal segments so
+        block boundaries depend only on history (invariant to appended NaN future slots). Any
+        known future observations `[history_length:]` fold into the cutoff window `B - 1` (`t = 0`).
+        Returns `(c_all, s_all, mu_all, t_anchors, valid)`.
+        """
+        bk, total_len, d_model = h.shape
+        hist_len = total_len if history_length is None else min(history_length, total_len)
+        has_future = total_len > hist_len
+
+        h_hist = h[:, :hist_len]
+        t_hist = t_f[:, :hist_len]
+        dt_hist = dt_w[:, :hist_len]
+
+        n_blk = self.num_blocks
+        seg = math.ceil(hist_len / n_blk)
+        pad = n_blk * seg - hist_len
+
+        t_eff = t_hist.clamp_max(0.0)
+        if pad > 0:
+            t_hist = torch.cat([t_hist[:, :1].expand(bk, pad, 1), t_hist], dim=1)
+            t_eff = torch.cat([t_eff[:, :1].expand(bk, pad, 1), t_eff], dim=1)
+            dt_hist = torch.nn.functional.pad(dt_hist, (0, 0, pad, 0))
+            h_hist = torch.nn.functional.pad(h_hist, (0, 0, pad, 0))
+
+        # Partition history into B contiguous segments of length S.
+        t_blk = t_hist.reshape(bk, n_blk, seg, 1)
+        t_eff_blk = t_eff.reshape(bk, n_blk, seg, 1)
+        dt_blk = dt_hist.reshape(bk, n_blk, seg, 1)
+        h_blk = h_hist.reshape(bk * n_blk, seg, d_model)
+
+        # Local reference per block (<= 0); guarantees non-positive exponent inside each block.
+        t_end = t_eff_blk.amax(dim=2, keepdim=True)  # (BK, B, 1, 1)
+        tau_b = tau.view(1, 1, 1, self.M)
+        omega_b = omega.view(1, 1, 1, self.M)
+
+        w_loc = ((t_eff_blk - t_end) / tau_b).clamp(min=-30.0, max=0.0).exp() * dt_blk  # (BK, B, S, M)
+        angles = t_blk * omega_b
+        cos_loc = angles.cos() * w_loc
+        sin_loc = angles.sin() * w_loc
+
+        # Single batched GEMM over all B blocks: same MACs as 1.5x a single window, independent of B.
+        weights_blk = torch.cat(
+            (
+                cos_loc.transpose(2, 3),
+                sin_loc.transpose(2, 3),
+                w_loc.transpose(2, 3),
+            ),
+            dim=2,
+        ).reshape(bk * n_blk, 3 * self.M, seg)
+        proj_blk = torch.bmm(weights_blk.to(h.dtype), h_blk).float().view(bk, n_blk, 3, self.M, d_model)
+
+        # Scalar block statistics for exact DC centering after semigroup composition.
+        stats_blk = torch.stack(
+            (
+                w_loc.sum(dim=2),
+                cos_loc.sum(dim=2),
+                sin_loc.sum(dim=2),
+            ),
+            dim=2,
+        )  # (BK, B, 3, M)
+
+        # Fold any known horizon observations into the final cutoff block (t = 0).
+        if has_future:
+            h_fut = h[:, hist_len:]
+            t_fut = t_f[:, hist_len:]
+            dt_fut = dt_w[:, hist_len:]
+            t_end_last = t_end[:, -1, :, :]  # (BK, 1, 1), equals 0 at the cutoff
+            w_fut = ((t_fut.clamp_max(0.0) - t_end_last) / tau).clamp(min=-30.0, max=0.0).exp() * dt_fut
+            ang_fut = t_fut * omega
+            cos_fut = ang_fut.cos() * w_fut
+            sin_fut = ang_fut.sin() * w_fut
+            weights_fut = torch.cat(
+                (cos_fut.transpose(1, 2), sin_fut.transpose(1, 2), w_fut.transpose(1, 2)),
+                dim=1,
+            )  # (BK, 3*M, H)
+            proj_fut = torch.bmm(weights_fut.to(h.dtype), h_fut).float().view(bk, 3, self.M, d_model)
+            stats_fut = torch.stack((w_fut.sum(dim=1), cos_fut.sum(dim=1), sin_fut.sum(dim=1)), dim=1)
+            proj_blk = torch.cat((proj_blk[:, :-1], (proj_blk[:, -1] + proj_fut).unsqueeze(1)), dim=1)
+            stats_blk = torch.cat((stats_blk[:, :-1], (stats_blk[:, -1] + stats_fut).unsqueeze(1)), dim=1)
+
+        # Semigroup transition matrix A[k, b] = exp((t_end[b] - t_end[k]) / tau) for b <= k, else 0.
+        t_anchors = t_end.squeeze(2)  # (BK, B, 1)
+        dt_anchors = t_anchors[:, None, :, :] - t_anchors[:, :, None, :]  # (BK, B_k, B_b, 1)
+        causal_mask = torch.tril(torch.ones(n_blk, n_blk, device=h.device, dtype=torch.bool))
+        # Clamp dt_anchors <= 0 to stay bounded even if interleaved timestamps occur.
+        decay = (dt_anchors.clamp_max(0.0) / tau.view(1, 1, 1, self.M)).clamp(min=-30.0).exp()
+        decay = decay * causal_mask.view(1, n_blk, n_blk, 1)  # (BK, B_k, B_b, M)
+
+        # Compose block sums to exact causal windows at all B anchors.
+        decay_m = decay.permute(0, 3, 1, 2).reshape(bk * self.M, n_blk, n_blk)
+        proj_m = proj_blk.permute(0, 3, 1, 2, 4).reshape(bk * self.M, n_blk, 3 * d_model)
+        comp_proj = torch.bmm(decay_m, proj_m).view(bk, self.M, n_blk, 3, d_model).permute(0, 2, 1, 3, 4)
+
+        stats_m = stats_blk.permute(0, 3, 1, 2).reshape(bk * self.M, n_blk, 3)
+        comp_stats = torch.bmm(decay_m, stats_m).view(bk, self.M, n_blk, 3).permute(0, 2, 1, 3)
+
+        denom = comp_stats[..., 0:1].clamp(min=1e-6)  # (BK, B, M, 1)
+        cos_mean = comp_stats[..., 1:2] / denom
+        sin_mean = comp_stats[..., 2:3] / denom
+
+        c_sum = comp_proj[:, :, :, 0, :]
+        s_sum = comp_proj[:, :, :, 1, :]
+        h_sum = comp_proj[:, :, :, 2, :]
+
+        c_all = 2.0 * (c_sum - cos_mean * h_sum) / denom
+        s_all = 2.0 * (s_sum - sin_mean * h_sum) / denom
+        mu_all = h_sum / denom
+        valid = comp_stats[..., 0] > 0
+        return c_all, s_all, mu_all, t_anchors, valid
+
+    def _cutoff_projection(
+        self,
+        h_full: torch.Tensor,
+        t_f: torch.Tensor,
+        dt_w: torch.Tensor,
+        omega: torch.Tensor,
+        tau: torch.Tensor,
+        t_end_last: torch.Tensor,
+    ) -> SpectralState:
+        """Exact full-rank (d_model) causal Gabor projection at the cutoff anchor (t = 0)."""
+        bk, _, d_model = h_full.shape
+        w = ((t_f.clamp_max(0.0) - t_end_last) / tau).clamp(min=-30.0, max=0.0).exp() * dt_w
+        angles = t_f * omega
+        cos_w = angles.cos() * w
+        sin_w = angles.sin() * w
+        weights = torch.cat(
+            (cos_w.transpose(1, 2), sin_w.transpose(1, 2), w.transpose(1, 2)),
+            dim=1,
+        )  # (BK, 3*M, T_total)
+        proj = torch.bmm(weights.to(h_full.dtype), h_full).float().view(bk, 3, self.M, d_model)
+        denom = w.sum(dim=1).clamp(min=1e-6).unsqueeze(-1)
+        cos_mean = cos_w.sum(dim=1).unsqueeze(-1) / denom
+        sin_mean = sin_w.sum(dim=1).unsqueeze(-1) / denom
+        c_0 = 2.0 * (proj[:, 0] - cos_mean * proj[:, 2]) / denom
+        s_0 = 2.0 * (proj[:, 1] - sin_mean * proj[:, 2]) / denom
+        c_raw, s_raw = self.in_proj(torch.cat((c_0, s_0), dim=1).to(h_full.dtype)).float().chunk(2, dim=1)
+        return c_raw, s_raw
+
+    def _axial_read(
+        self,
+        query: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Multi-head cross-attention along one grid axis with safe all-empty row masking."""
+        b, n, m, d = k.shape
+        has_key = mask.any(dim=-1, keepdim=True)
+        safe = safe_key_mask(mask)
+        head_dim = d // self.axial_heads
+        qh = query.reshape(b * n, 1, self.axial_heads, head_dim).transpose(1, 2).contiguous()
+        kh = k.reshape(b * n, m, self.axial_heads, head_dim).transpose(1, 2)
+        vh = v.reshape(b * n, m, self.axial_heads, head_dim).transpose(1, 2)
+        out = torch.nn.functional.scaled_dot_product_attention(
+            qh,
+            kh,
+            vh,
+            attn_mask=safe.reshape(b * n, 1, 1, m),
+        )
+        return out.transpose(1, 2).reshape(b, n, d).masked_fill(~has_key, 0.0)
+
     def encode(
         self,
         val_tokens: torch.Tensor,
         t_step: torch.Tensor,
         dt_w: torch.Tensor,
-    ) -> tuple[torch.Tensor, SpectralState]:
-        """Rolling Gabor projection over 4 windows, with phase fixed at the target origin."""
-        h = self.in_norm(val_tokens)
+        history_length: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, SpectralState]:
+        """Encode temporal and spectral latents via axial attention over a causal Gabor grid."""
+        h_full = self.in_norm(val_tokens)
+        h_grid = self.compress(h_full)
         t_f = t_step.float()
-        bk, length, _ = t_f.shape
+        w_f = dt_w.float()
         omega = self.omega.float().view(1, 1, self.M)
         period = (2.0 * math.pi) / omega
-        q_cycles = self.raw_q.exp().clamp(2.0, 24.0).view(1, 1, self.M)
-        tau = (q_cycles * period).clamp(min=1.0)
+        tau = (self.raw_q.exp().clamp(2.0, 24.0).view(1, 1, self.M) * period).clamp(min=1.0)
 
-        t_start = t_f.amin(dim=1, keepdim=True).clamp_max(0.0)
-        wins = [
-            (-((t_f - t_start * frac).abs() / tau).clamp(max=30.0)).exp() * dt_w
-            for frac in (0.75, 0.50, 0.25)
-        ]
-        # Most recent window (t = 0) decays into history and keeps known horizon points at unit envelope.
-        wins.append((t_f / tau).clamp(min=-30.0, max=0.0).exp() * dt_w)
-        w_count = len(wins)
-        win_all = torch.stack(wins, dim=1).permute(0, 1, 3, 2).reshape(bk, w_count * self.M, length)
-        denom = win_all.sum(dim=2, keepdim=True).clamp(min=1e-6)
-
-        angles = t_f * omega
-        cos_rep = angles.cos().transpose(1, 2).repeat(1, w_count, 1)
-        sin_rep = angles.sin().transpose(1, 2).repeat(1, w_count, 1)
-        cos_w = cos_rep * win_all
-        sin_w = sin_rep * win_all
-        cos_mean = cos_w.sum(dim=2, keepdim=True) / denom
-        sin_mean = sin_w.sum(dim=2, keepdim=True) / denom
-
-        # The bias-free projection commutes with the weighted sum. Project
-        # 2*W*M coefficients rather than every timestamp, including in backward.
-        weights = torch.cat(
-            (
-                2 * (cos_w - cos_mean * win_all) / denom,
-                2 * (sin_w - sin_mean * win_all) / denom,
-            ),
-            dim=1,
+        c_all, s_all, mu_all, anchors, valid = self._causal_block_projections(
+            h_grid, t_f, w_f, omega, tau, history_length
         )
-        projected = self.in_proj(torch.bmm(weights, h)).float()
-        c_all, s_all = projected.chunk(2, dim=1)
-        c_all = c_all.view(bk, w_count, self.M, self.d_model)
-        s_all = s_all.view(bk, w_count, self.M, self.d_model)
-        c_raw, s_raw = c_all[:, -1], s_all[:, -1]
+        c_raw, s_raw = self._cutoff_projection(h_full, t_f, w_f, omega, tau, anchors[:, -1:, :])
 
-        amp_w = (c_all.pow(2).mean(dim=-1, keepdim=True) + s_all.pow(2).mean(dim=-1, keepdim=True) + 1e-8).sqrt()
-        snr_w = amp_w / amp_w.mean(dim=2, keepdim=True).clamp(min=1e-4)
-        amp_feats = torch.cat([torch.log1p(amp_w), torch.log1p(snr_w)], dim=-1)
-        amp_feats = amp_feats.permute(0, 2, 1, 3).reshape(bk, self.M, 2 * w_count)
-        z_spec = (
-            self.pair_proj(torch.cat([c_raw, s_raw], dim=-1).to(val_tokens.dtype))
-            + self.amp_proj(amp_feats.to(val_tokens.dtype))
-            + self.freq_emb.to(val_tokens.dtype)
+        c_loc, s_loc = self._recenter_phase(c_all, s_all, anchors, omega)
+        invariants = self._cell_invariants(c_all, s_all, valid)
+
+        dtype = val_tokens.dtype
+        time_coords = torch.cat(
+            (anchors / 8192.0, -torch.log1p(-anchors.clamp_max(0.0)) / 9.0),
+            dim=-1,
+        ).to(dtype)
+        time = self.time_emb(time_coords)  # (BK, B, d_grid)
+        freq_coords = (torch.log(2.0 * math.pi / self.omega.float()[:, None]) / 8.0).to(dtype)
+        freq = self.freq_emb(freq_coords)  # (M, d_grid)
+
+        cell_in = torch.cat((mu_all, c_loc, s_loc, invariants), dim=-1).to(dtype)
+        cells = self.cell(cell_in)
+        keys, values = self.kv(cells + time[:, :, None, :] + freq).chunk(2, dim=-1)
+
+        temporal = self._axial_read((time + self.q_time).to(dtype), keys, values, valid)
+        spectral = self._axial_read(
+            (freq + self.q_freq).to(dtype).expand(h_full.size(0), -1, -1),
+            keys.transpose(1, 2),
+            values.transpose(1, 2),
+            valid.transpose(1, 2),
         )
-        return z_spec, (c_raw, s_raw)
+
+        z = self.out_proj(torch.cat((temporal, spectral), dim=1))
+        z_cutoff = self.pair_proj(torch.cat((c_raw, s_raw), dim=-1).to(dtype))
+        z = torch.cat((z[:, : self.num_blocks], z[:, self.num_blocks :] + z_cutoff), dim=1)
+        z = self.out_norm(z)
+        return z, anchors, (c_raw, s_raw)
+
+    def forward(
+        self,
+        val_tokens: torch.Tensor,
+        t_step: torch.Tensor,
+        dt_w: torch.Tensor,
+        history_length: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, SpectralState]:
+        return self.encode(val_tokens, t_step, dt_w, history_length=history_length)
 
     def decode(
         self,
@@ -193,7 +458,7 @@ class GatedCausalGaborBank(nn.Module):
         raw_state: SpectralState,
         t_step_query: torch.Tensor,
     ) -> torch.Tensor:
-        """Synthesize gated vector features at the requested phases."""
+        """Synthesize gated vector features with frequency detuning and causal damping."""
         _, M, D = z_spectral.shape
         c_raw, s_raw = raw_state
 
@@ -204,9 +469,21 @@ class GatedCausalGaborBank(nn.Module):
         c_eff = gate * (c_raw + dc)
         s_eff = gate * (s_raw + ds)
 
-        omega = self.omega.float().view(1, 1, M)
-        angles = t_step_query.float() * omega
-        cos_q, sin_q = angles.cos(), angles.sin()
+        # Bounded micro-adjustment of frequency within the local grid half-spacing.
+        dw = torch.tanh(self.freq_shift_head(z_spectral)).float() * self.max_dw.float().view(1, M, 1)
+        omega_base = self.omega.float().view(1, 1, M)
+        omega_eff = omega_base + dw.transpose(1, 2)
+
+        # Dimensionless damping rate per coherence time tau, initialized near zero.
+        decay_rate = 2.0 * torch.sigmoid(self.decay_head(z_spectral)).float()
+        period = (2.0 * math.pi) / omega_base
+        tau = (self.raw_q.exp().clamp(2.0, 24.0).view(1, 1, M) * period).clamp(min=1.0)
+        t_q = t_step_query.float()
+        env = (-(t_q.clamp(min=0.0) / tau) * decay_rate.transpose(1, 2)).clamp(min=-30.0).exp()
+
+        angles = t_q * omega_eff
+        cos_q = angles.cos() * env
+        sin_q = angles.sin() * env
         out_feat = torch.bmm(cos_q, c_eff) + torch.bmm(sin_q, s_eff)
         out_feat = (out_feat * (self.dec_scale.float() / math.sqrt(M))).to(z_spectral.dtype)
         return out_feat

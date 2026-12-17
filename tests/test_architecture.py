@@ -64,7 +64,7 @@ def test_model_training_and_fusion_gradients():
 @pytest.mark.parametrize("size", [4, 8, 32])
 def test_gabor_banks_have_distinct_periods(size):
     model = Perceiver(PerceiverConfig(d_model=16, nhead=4, d_ff=32, num_latents=3 * size))
-    periods = 2 * torch.pi / torch.cat((model.high_bank.omega, model.mid_bank.omega))
+    periods = 2 * torch.pi / model.bank.omega
     assert periods.shape == (2 * size,)
     assert (periods.diff() > 0).all()
     for period in (7.0, 24.0, 36.0, 168.0, 365.0):

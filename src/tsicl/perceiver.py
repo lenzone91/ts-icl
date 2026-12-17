@@ -60,32 +60,17 @@ class Perceiver(nn.Module):
         self.cfg = cfg
         d = cfg.d_model
 
-        self.m_low = self.m_mid = self.m_high = cfg.num_latents // 3
+        self.m_low = cfg.num_latents // 3
+        self.m_spec = cfg.num_latents - self.m_low
 
         self.role_emb = nn.Parameter(torch.randn(3, d) * 0.2)
 
-        self.low_latents = nn.Parameter(torch.randn(1, self.m_low, d) * 0.05)
-        anchors = torch.linspace(0.0, 1.0, self.m_low, dtype=torch.float32).view(1, self.m_low, 1)
-        self.register_buffer("low_anchors", anchors, persistent=False)
-        self.low_enc = PreNormCrossBlock(d, cfg.nhead, cfg.d_ff, dropout=cfg.dropout, use_temporal_bias=True)
-        self.low_enc_ln = nn.LayerNorm(d)
         self.low_dec = PreNormCrossBlock(d, cfg.nhead, cfg.d_ff, dropout=cfg.dropout, use_temporal_bias=True)
         self.low_dec_ln = nn.LayerNorm(d)
-        # MID and HIGH share a boundary at 36 steps.
-        self.mid_bank = GatedCausalGaborBank(
+        self.bank = GatedCausalGaborBank(
             d,
-            num_latents=self.m_mid,
-            min_period=36.0,
-            max_period=2048.0,
-            init_q_cycles=5.0,
-        )
-        self.high_bank = GatedCausalGaborBank(
-            d,
-            num_latents=self.m_high,
-            min_period=2.0,
-            max_period=36.0,
-            init_q_cycles=8.0,
-            include_max=False,
+            num_latents=self.m_spec,
+            num_blocks=self.m_low,
         )
         self.horizon_read = HorizonRead(d, cfg.nhead, cfg.dropout)
         self.lat_blocks = nn.ModuleList(
@@ -142,9 +127,9 @@ class Perceiver(nn.Module):
         steps = torch.cat((context, queries), dim=1) if x.size(2) > length else context
 
         values, last_target = self._embed(x, observed, steps, length)
-        latents, anchors, mid, high = self._encode(values, observed, steps, context)
+        latents, anchors, state = self._encode(values, observed, steps, context)
         latents = self._mix(latents, valid)  # (B, K, M, D)
-        decoded = self._decode(latents, queries, anchors, mid, high)  # (B, K, H, D)
+        decoded = self._decode(latents, queries, anchors, state)  # (B, K, H, D)
         forecast = self._read(decoded, values, observed, valid, context, queries)
         logits = self.head(self.out_ln(forecast))
         offsets = ordered_quantiles(logits, self.quantile_anchor, self.gap_scale)
@@ -226,7 +211,7 @@ class Perceiver(nn.Module):
         return values, last_target[:, None]
 
     def _encode(self, values, observed, steps, context):
-        """Compress each channel separately. The three banks share the same observations."""
+        """Compress each channel separately via a shared causal time-frequency Gabor grid."""
         batch, k, total, _ = values.shape
         length = context.size(1)
         has_future = total > length
@@ -235,40 +220,32 @@ class Perceiver(nn.Module):
         tokens = (values + role).flatten(0, 1)
         seen = observed.flatten(0, 1)
         grid = across_channels(steps, k)
-        # Always span the history, even for an empty channel. A collapsed
-        # grid makes the Gaussian decoder bias ill-conditioned in BF16.
-        low_grid = grid
-        if has_future:
-            low_grid = torch.cat(
-                (
-                    grid[:, :length],
-                    grid[:, length:].masked_fill(~seen[:, length:, None], 0),
-                ),
-                dim=1,
-            )
-        start = low_grid.amin(dim=1, keepdim=True)
-        end = low_grid.amax(dim=1, keepdim=True)
-        anchors = start + self.low_anchors * (end - start).clamp_min(0.1)
-        low_queries = self.low_latents.expand(batch * k, -1, -1)
-        low = self.low_enc(
-            low_queries,
-            tokens,
-            kv_mask=seen,
-            q_coords=anchors,
-            kv_coords=low_grid,
-        )
-        low = self.low_enc_ln(low)
 
         # Query rows may be interleaved or permuted. Only the chronological
         # history has neighbor-based integration weights.
-        dt = self.mid_bank._quadrature_dt(context)
+        dt = self.bank._quadrature_dt(context)
         if has_future:
             dt = torch.cat((dt, torch.ones_like(steps[:, length:])), dim=1)
         weights = across_channels(dt, k) * seen.unsqueeze(-1)
-        mid, raw_mid = self.mid_bank.encode(tokens, grid, weights)
-        high, raw_high = self.high_bank.encode(tokens, grid, weights)
-        z = torch.cat((low, mid, high), dim=1).unflatten(0, (batch, k))
-        return z, anchors, raw_mid, raw_high
+
+        def encode(x, t, w):
+            z_chunk, anc_chunk, (c_chunk, s_chunk) = self.bank(x, t, w, history_length=length)
+            return z_chunk, anc_chunk, c_chunk, s_chunk
+
+        # Bound time-frequency grid memory by processing channel groups sequentially.
+        chunk = 12
+        use_ckpt = self.training and torch.is_grad_enabled()
+        if use_ckpt or tokens.size(0) > chunk:
+            parts = [
+                checkpoint(encode, x, t, w, use_reentrant=False, preserve_rng_state=False)
+                if use_ckpt
+                else encode(x, t, w)
+                for x, t, w in zip(tokens.split(chunk), grid.split(chunk), weights.split(chunk))
+            ]
+            z, anchors, c_raw, s_raw = (torch.cat(rows) for rows in zip(*parts))
+        else:
+            z, anchors, c_raw, s_raw = encode(tokens, grid, weights)
+        return z.unflatten(0, (batch, k)), anchors, (c_raw, s_raw)
 
     def _mix(self, z, valid):
         """Alternate attention across channels and across latent positions."""
@@ -285,8 +262,8 @@ class Perceiver(nn.Module):
                 z = block(z, valid)
         return z
 
-    def _decode(self, z, queries, anchors, raw_mid, raw_high):
-        """Reconstruct each channel at the H query times, summing LOW, MID and HIGH."""
+    def _decode(self, z, queries, anchors, state):
+        """Reconstruct each channel at the H query times, summing temporal and harmonic reads."""
         batch, k = z.shape[:2]
         zt = self.lat_ln(z.flatten(0, 1))
         query_steps = across_channels(queries, k)
@@ -299,9 +276,8 @@ class Perceiver(nn.Module):
                 kv_coords=anchors,
             )
         )
-        q_mid = self.mid_bank.decode(zt[:, self.m_low : self.m_low + self.m_mid], raw_mid, query_steps)
-        q_high = self.high_bank.decode(zt[:, self.m_low + self.m_mid :], raw_high, query_steps)
-        return (q_low + q_mid + q_high).unflatten(0, (batch, k))
+        q_spec = self.bank.decode(zt[:, self.m_low :], state, query_steps)
+        return (q_low + q_spec).unflatten(0, (batch, k))
 
     def _read(self, decoded, values, observed, valid, context, queries):
         """Read covariates at each horizon and retrieve two views of target history."""

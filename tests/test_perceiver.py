@@ -344,8 +344,8 @@ def test_observation_masks_are_independent_across_channels(model):
     data = pipe._prepare(history, cov, 2, 4)
     assert data.series[0, 1].isnan().all()
     masks = []
-    with model.low_enc.register_forward_pre_hook(
-        lambda _, args, kwargs: masks.append(kwargs["kv_mask"]), with_kwargs=True
+    with model.bank.register_forward_pre_hook(
+        lambda _, args: masks.append(args[2].squeeze(-1) > 0)
     ), model.lat_blocks[0].register_forward_pre_hook(lambda _, args: masks.append(args[1])):
         pred = pipe._predict(data)
     assert pred.isfinite().all()
