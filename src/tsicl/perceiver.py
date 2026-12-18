@@ -15,7 +15,7 @@ from .layers import (
     across_channels,
     ordered_quantiles,
 )
-from .normalization import LinearDetrender, Standardizer
+from .normalization import Standardizer
 from .retrieval import CovariateRetrieval
 from .temporal import GatedCausalGaborBank, TimeGrid
 
@@ -99,6 +99,9 @@ class Perceiver(nn.Module):
 
         self.joint = nn.Sequential(nn.Linear(2, 64), nn.GELU(), nn.Linear(64, d))
         self.retrieve = CovariateRetrieval(d)
+        self.slope_gate = nn.Linear(d, 1)
+        nn.init.zeros_(self.slope_gate.weight)
+        nn.init.constant_(self.slope_gate.bias, -2.0)
 
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
@@ -122,12 +125,12 @@ class Perceiver(nn.Module):
         """
         length = series.size(1)
         context, queries = TimeGrid.from_coords(coords, future_coords)
-        normalized, covars, detrender, scaler = self._normalize(series, context, series_covar)
+        normalized, covars, scaler, slope_std = self._normalize(series, context, series_covar)
         x, observed = self._align(normalized, covars, queries.size(1))
         valid = observed.any(dim=-1)  # (B, K), one decision per channel
         steps = torch.cat((context, queries), dim=1) if x.size(2) > length else context
 
-        values, last_target = self._embed(x, observed, steps, length)
+        values, last_target, t_last = self._embed(x, observed, steps, length)
         latents, anchors, state = self._encode(values, observed, steps, context, queries)
         latents = self._mix(latents, valid)  # (B, K, M, D)
         decoded = self._decode(latents, queries, anchors, state)  # (B, K, H, D)
@@ -137,30 +140,41 @@ class Perceiver(nn.Module):
         preds_asinh = (last_target + offsets).float()
 
         with torch.amp.autocast(device_type=series.device.type, enabled=False):
+            alpha = torch.sigmoid(self.slope_gate(latents[:, 0].mean(dim=1).float())).unsqueeze(-1)
+            trend_lin = alpha * slope_std * (queries.float() - t_last)
+            quantiles_lin = torch.sinh(preds_asinh.clamp(-10.0, 10.0)) + trend_lin
             if labels is not None:
                 with torch.no_grad():
-                    norm_labels = scaler.normalize(detrender.transform(labels.float(), queries.float()))
+                    norm_labels = scaler.normalize(labels.float())
                 if return_asinh:
-                    return preds_asinh, torch.asinh(norm_labels)
-                return torch.sinh(preds_asinh.clamp(-10.0, 10.0)), norm_labels
-            quantiles = torch.sinh(preds_asinh.clamp(-10.0, 10.0))
-            return detrender.inv_transform(scaler.denormalize(quantiles), queries.float())
+                    return torch.asinh(quantiles_lin), torch.asinh(norm_labels)
+                return quantiles_lin, norm_labels
+            return scaler.denormalize(quantiles_lin)
 
     @staticmethod
     def _normalize(
         series: torch.Tensor,
         context: torch.Tensor,
         series_covar: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, LinearDetrender, Standardizer]:
-        """Detrend and standardize target history and covariates in FP32."""
+    ) -> tuple[torch.Tensor, torch.Tensor | None, Standardizer, torch.Tensor]:
+        """Standardize target history and covariates in FP32 and compute context OLS slope."""
         with torch.no_grad(), torch.amp.autocast(device_type=series.device.type, enabled=False):
             series_f = series.float()
             context_f = context.float()
-            detrender = LinearDetrender()
-            detrender.fit(series_f, context_f)
-            detrended = detrender.transform(series_f, context_f)
-            scaler = Standardizer.fit(detrended)
-            normalized = scaler.normalize(detrended)
+            scaler = Standardizer.fit(series_f)
+            normalized = scaler.normalize(series_f)
+            valid = torch.isfinite(normalized)
+            n = valid.sum(dim=1, keepdim=True).float()
+            count = n.clamp_min(1.0)
+            x_v = torch.where(valid, normalized, 0.0)
+            t_v = torch.where(valid, context_f, 0.0)
+            t_mean = t_v.sum(dim=1, keepdim=True) / count
+            x_mean = x_v.sum(dim=1, keepdim=True) / count
+            dt = torch.where(valid, t_v - t_mean, 0.0)
+            dx = torch.where(valid, x_v - x_mean, 0.0)
+            var_t = dt.square().sum(dim=1, keepdim=True) / count
+            cov = (dt * dx).sum(dim=1, keepdim=True) / count
+            slope_std = torch.where((var_t > 1e-12) & (n >= 2), cov / var_t.clamp_min(1e-12), 0.0)
             covars = None
             if series_covar is not None and series_covar.size(1):
                 covars = series_covar.float()
@@ -182,7 +196,7 @@ class Perceiver(nn.Module):
                         torch.where(use_future, future.std, stats.std),
                     )
                 covars = stats.normalize(covars)
-        return normalized, covars, detrender, scaler
+        return normalized, covars, scaler, slope_std
 
     @staticmethod
     def _align(series, series_covar, horizon):
@@ -208,8 +222,10 @@ class Perceiver(nn.Module):
         values = self.joint(features)
         index = torch.arange(1, length + 1, device=x.device)
         last_index = (observed[:, 0, :length] * index).amax(dim=-1).sub(1).clamp_min(0)
-        last_target = x[torch.arange(x.size(0), device=x.device), 0, last_index, :]
-        return values, last_target[:, None]
+        batch_idx = torch.arange(x.size(0), device=x.device)
+        last_target = x[batch_idx, 0, last_index, :]
+        t_last = steps[batch_idx, last_index, :].float()[:, None]
+        return values, last_target[:, None], t_last
 
     def _encode(self, values, observed, steps, context, queries):
         """Compress each channel separately via a shared causal time-frequency Gabor grid."""
