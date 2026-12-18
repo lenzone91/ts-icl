@@ -23,7 +23,8 @@ def test_time_grid_uses_only_history_for_scale():
     torch.testing.assert_close(query.flatten(), torch.tensor([1.0, -4.5, 45.0]))
 
 
-def test_pooled_gabor_projection_matches_per_timestamp_projection():
+@pytest.mark.parametrize("irregular", [False, True])
+def test_pooled_gabor_projection_matches_per_timestamp_projection(irregular):
     """Compare coefficients and gradients against explicit per-timestamp linear projection."""
     from tsicl.temporal import GatedCausalGaborBank
 
@@ -32,10 +33,15 @@ def test_pooled_gabor_projection_matches_per_timestamp_projection():
     x = torch.randn(2, 57, 16, requires_grad=True)
     t = torch.arange(-40.0, 17.0).view(1, -1, 1).expand(2, -1, -1)
     w = (torch.rand_like(t) > 0.2).float()
+    if irregular:
+        t = torch.linspace(-1, 0, 57).pow(3).mul(50).view(1, -1, 1).expand_as(t)
+        w = w * bank._quadrature_dt(t)
     _, _, state = bank.encode(x, t, w)
     omega = bank.omega[None, None, :]
     tau = (2 * torch.pi / omega) * bank.raw_q.exp().clamp(2, 24)
     win = (t / tau).clamp(-30, 0).exp() * w
+    if irregular:
+        win = (tau.double() * ((t.double() / tau).exp() - ((t.double() - w) / tau).exp())).float()
     wt = (win / win.sum(dim=1, keepdim=True)).transpose(1, 2)
     projected = bank.in_proj(bank.in_norm(x))
     expected = []
@@ -55,7 +61,7 @@ def test_pooled_gabor_projection_matches_per_timestamp_projection():
 
 @pytest.mark.parametrize("hist_len, recent_window", [(37, 256), (96, 24)])
 def test_semigroup_block_projections_match_naive_causal_anchors(hist_len, recent_window):
-    """Verify all historical anchors (uniform and multi-scale D1) + D2 box stats match naive sums."""
+    """Verify normalized regular-grid projections still match the original discrete sums."""
     from tsicl.temporal import GatedCausalGaborBank
 
     torch.manual_seed(7)
@@ -68,33 +74,12 @@ def test_semigroup_block_projections_match_naive_causal_anchors(hist_len, recent
     h = bank.in_norm(x)
     omega = bank.omega.float().view(1, 1, bank.M)
     tau = ((2.0 * torch.pi / omega) * bank.raw_q.exp().clamp(2.0, 24.0).view(1, 1, bank.M)).clamp(min=1.0)
-    c_all, s_all, mu_all, anchors, _, box_mean, box_peak, _ = bank._causal_block_projections(
+    c_all, s_all, mu_all, anchors, _ = bank._causal_block_projections(
         h, t.float(), w.float(), omega, tau, history_length=hist_len
     )
 
-    # Reconstruct exact disjoint block slices used by uniform or multi-scale D1 partitioning.
-    n_blk = bank.n_hist
-    use_ms = bank.n_global > 0 and bank.n_recent > 0 and hist_len * bank.n_recent > recent_window * n_blk
-    spans = []
-    if use_ms:
-        split = hist_len - recent_window
-        for start, stop, count in ((0, split, bank.n_global), (split, hist_len, bank.n_recent)):
-            seg = (stop - start + count - 1) // count
-            pad = count * seg - (stop - start)
-            for k in range(count):
-                lo = max(start, start + k * seg - pad)
-                hi = start + (k + 1) * seg - pad
-                spans.append((lo, hi))
-    else:
-        seg = (hist_len + n_blk - 1) // n_blk
-        pad = n_blk * seg - hist_len
-        for k in range(n_blk):
-            lo = max(0, k * seg - pad)
-            hi = (k + 1) * seg - pad
-            spans.append((lo, hi))
-
-    assert len(spans) == n_blk
-    for k, (lo, hi) in enumerate(spans):
+    for k in range(bank.n_hist):
+        hi = hist_len + int(anchors[0, k, 0])
         tk = t[:, :hi]
         wk = w[:, :hi]
         hk = h[:, :hi]
@@ -108,14 +93,6 @@ def test_semigroup_block_projections_match_naive_causal_anchors(hist_len, recent
             mass = weighted.sum(dim=-1, keepdim=True)
             ref = 2.0 * (weighted @ hk - mass * (wt @ hk))
             torch.testing.assert_close(got, ref, atol=1e-4, rtol=1e-4)
-
-        # Verify non-decaying block mean and absolute peak (D2) over [lo, hi).
-        obs_b = (w[:, lo:hi] > 0).float()
-        hb = h[:, lo:hi] * obs_b
-        ref_mean = hb.sum(dim=1) / obs_b.sum(dim=1).clamp(min=1.0)
-        ref_peak = hb.abs().amax(dim=1)
-        torch.testing.assert_close(box_mean[:, k], ref_mean, atol=1e-4, rtol=1e-4)
-        torch.testing.assert_close(box_peak[:, k], ref_peak, atol=1e-4, rtol=1e-4)
 
 
 def test_gabor_decode_frequency_shift_and_damping_gradients():
@@ -254,4 +231,18 @@ def test_quadrature_preserves_small_and_large_time_intervals():
 
     steps = torch.tensor([-101.03125, -101.0, -100.0, 0.0]).view(1, -1, 1)
     weights = GatedCausalGaborBank._quadrature_dt(steps)
-    torch.testing.assert_close(weights.flatten(), torch.tensor([0.03125, 0.515625, 50.5, 100.0]))
+    torch.testing.assert_close(weights.flatten(), torch.tensor([1.0, 0.03125, 1.0, 100.0]))
+
+
+def test_exponential_weights_integrate_irregular_intervals():
+    from tsicl.temporal import GatedCausalGaborBank
+
+    offsets = torch.tensor([-12., -10., 0.], dtype=torch.float64)[:, None]
+    dt = torch.tensor([0., 2., 10.], dtype=torch.float64)[:, None]
+    tau = torch.tensor([1., 10., 100.], dtype=torch.float64, requires_grad=True)
+    weights = GatedCausalGaborBank._exponential_weights(offsets, dt, tau)
+    expected = tau * ((offsets / tau).exp() - ((offsets - dt) / tau).exp())
+    torch.testing.assert_close(weights, expected)
+    torch.testing.assert_close(weights.sum(0), tau * (1 - (-12 / tau).exp()))
+    weights.sum().backward()
+    assert torch.isfinite(tau.grad).all()

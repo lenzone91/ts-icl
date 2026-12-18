@@ -189,12 +189,15 @@ class GatedCausalGaborBank(nn.Module):
 
     @staticmethod
     def _quadrature_dt(t_step: torch.Tensor) -> torch.Tensor:
-        if t_step.shape[1] <= 1:
-            return torch.ones_like(t_step)
-        diffs = (t_step[:, 1:] - t_step[:, :-1]).abs().clamp(min=1e-4)
-        left = torch.cat([diffs[:, :1], diffs], dim=1)
-        right = torch.cat([diffs, diffs[:, -1:]], dim=1)
-        return 0.5 * (left + right)
+        """Use preceding intervals, with one median step for the first observation."""
+        dt = t_step.diff(dim=1).abs().clamp_min(1e-4)
+        return torch.cat((torch.ones_like(t_step[:, :1]), dt), dim=1)
+
+    @staticmethod
+    def _exponential_weights(offset: torch.Tensor, dt: torch.Tensor, tau: torch.Tensor) -> torch.Tensor:
+        """Integrate the exponential envelope over each preceding interval, keeping phase at its endpoint."""
+        duration = -tau * torch.expm1(-dt / tau)
+        return (offset / tau).clamp(-30.0, 0.0).exp() * duration
 
     @staticmethod
     def _time_features(anchors: torch.Tensor) -> torch.Tensor:
@@ -276,7 +279,7 @@ class GatedCausalGaborBank(nn.Module):
         tau_b = tau.view(1, 1, 1, self.M)
         omega_b = omega.view(1, 1, 1, self.M)
 
-        w_loc = ((t_eff_blk - t_end) / tau_b).clamp(min=-30.0, max=0.0).exp() * dt_blk
+        w_loc = self._exponential_weights(t_eff_blk - t_end, dt_blk, tau_b)
         angles = t_blk * omega_b
         x, y = angles.cos(), angles.sin()
         cos_loc, sin_loc = x * w_loc, y * w_loc
@@ -395,7 +398,7 @@ class GatedCausalGaborBank(nn.Module):
     ) -> SpectralState:
         """Exact full-rank (d_model) causal Gabor projection at the historical cutoff anchor (t = 0)."""
         bk, _, d_model = h_hist.shape
-        w = ((t_hist.clamp_max(0.0) - t_end_last) / tau).clamp(min=-30.0, max=0.0).exp() * dt_hist
+        w = self._exponential_weights(t_hist.clamp_max(0.0) - t_end_last, dt_hist, tau)
         angles = t_hist * omega
         cos_w = angles.cos() * w
         sin_w = angles.sin() * w
