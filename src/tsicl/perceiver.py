@@ -16,7 +16,7 @@ from .layers import (
     ordered_quantiles,
 )
 from .normalization import LinearDetrender, Standardizer
-from .retrieval import CovariateRetrieval, PeriodicRetrieval
+from .retrieval import CovariateRetrieval
 from .temporal import GatedCausalGaborBank, TimeGrid
 
 
@@ -37,6 +37,7 @@ class PerceiverConfig:
     max_target_length: int = 720
 
     latent_checkpoint_threshold: int = 4096
+    v4: str = "A"
 
     def __post_init__(self):
         if self.num_latents < 12 or self.num_latent_layers < 1:
@@ -71,6 +72,7 @@ class Perceiver(nn.Module):
             d,
             num_latents=self.m_spec,
             num_blocks=self.m_low,
+            v4=cfg.v4,
         )
         self.horizon_read = HorizonRead(d, cfg.nhead, cfg.dropout)
         self.lat_blocks = nn.ModuleList(
@@ -97,7 +99,6 @@ class Perceiver(nn.Module):
 
         self.joint = nn.Sequential(nn.Linear(2, 64), nn.GELU(), nn.Linear(64, d))
         self.retrieve = CovariateRetrieval(d)
-        self.periodic_read = PeriodicRetrieval(d)
 
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
@@ -283,7 +284,7 @@ class Perceiver(nn.Module):
         return (q_low + q_spec).unflatten(0, (batch, k))
 
     def _read(self, decoded, values, observed, valid, context, queries):
-        """Read covariates at each horizon and retrieve two views of target history."""
+        """Read covariates at each horizon and retrieve target history by covariate similarity."""
         length = context.size(1)
         mask = observed[:, 0, :length]
         # Zero inputs can still produce nonzero embeddings through learned biases.
@@ -293,5 +294,4 @@ class Perceiver(nn.Module):
         q = self.horizon_read(decoded, valid, direct)
         target = values[:, 0, :length]
         by_covariates = self.retrieve(q, target, cov, cov_observed, mask)
-        by_period = self.periodic_read(target, context, queries, mask)
-        return q + (by_covariates + by_period)
+        return q + by_covariates

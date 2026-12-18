@@ -104,8 +104,13 @@ class GatedCausalGaborBank(nn.Module):
         recent_window: int = 256,
         grid_dim: int = 128,
         axial_heads: int = 4,
+        v4: str = "A",
     ) -> None:
         super().__init__()
+        if v4 not in ("A", "B", "C", "D"):
+            raise ValueError(v4)
+        self.v4 = v4
+        self.shared = v4 in ("B", "D")
         self.M = num_latents
         self.d_model = d_model
         self.num_blocks = num_blocks
@@ -156,8 +161,6 @@ class GatedCausalGaborBank(nn.Module):
         self.kv = nn.Linear(self.d_grid, 2 * self.d_grid, bias=False)
         self.q_time = nn.Parameter(torch.randn(self.n_hist, self.d_grid) * 0.1)
         self.q_freq = nn.Parameter(torch.randn(num_latents, self.d_grid) * 0.1)
-        # Non-decaying uniform block statistics (mean + peak) for historical blocks (D2) and future bins (A1).
-        self.box_proj = nn.Linear(2 * self.d_grid, self.d_grid)
         if self.n_fut > 0:
             self.q_fut = nn.Parameter(torch.randn(self.n_fut, self.d_grid) * 0.1)
             self.fut_box_proj = nn.Linear(2 * self.d_grid, self.d_grid)
@@ -165,6 +168,10 @@ class GatedCausalGaborBank(nn.Module):
 
         # Full-rank cutoff spectral projection for harmonic decoding and spectral latents.
         self.in_proj = nn.Linear(d_model, d_model, bias=False)
+        if self.shared:
+            # Keep subsequent CPU initializations aligned across the four runs.
+            with torch.random.fork_rng(devices=[]):
+                self.in_proj = nn.Linear(self.d_grid, d_model, bias=False)
         self.pair_proj = nn.Linear(2 * d_model, d_model, bias=False)
         self.out_norm = nn.LayerNorm(d_model)
 
@@ -245,8 +252,8 @@ class GatedCausalGaborBank(nn.Module):
         omega: torch.Tensor,
         tau: torch.Tensor,
         n_blk: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Compute local exponential Gabor block sums, anchors, and uniform block mean/peak."""
+    ):
+        """Local causal block sums for the historical grid."""
         bk, seg_total, d_model = h_seg.shape
         seg = math.ceil(seg_total / n_blk)
         pad = n_blk * seg - seg_total
@@ -264,14 +271,6 @@ class GatedCausalGaborBank(nn.Module):
         h_blk_4d = h_seg.reshape(bk, n_blk, seg, d_model)
         h_blk = h_blk_4d.reshape(bk * n_blk, seg, d_model)
 
-        # Non-decaying uniform block statistics (D2): every observation in the block gets weight 1.
-        obs_blk = (dt_blk > 0).to(h_seg.dtype)
-        obs_sum = obs_blk.sum(dim=2)
-        masked_h = h_blk_4d * obs_blk
-        box_mean = (masked_h.sum(dim=2) / obs_sum.clamp(min=1.0)).float()
-        box_peak = masked_h.abs().amax(dim=2).float()
-        box_valid = obs_sum.squeeze(-1) > 0
-
         # Local reference per block (<= 0); guarantees non-positive exponent inside each block.
         t_end = t_eff_blk.amax(dim=2, keepdim=True)  # (BK, n_blk, 1, 1)
         tau_b = tau.view(1, 1, 1, self.M)
@@ -279,8 +278,8 @@ class GatedCausalGaborBank(nn.Module):
 
         w_loc = ((t_eff_blk - t_end) / tau_b).clamp(min=-30.0, max=0.0).exp() * dt_blk
         angles = t_blk * omega_b
-        cos_loc = angles.cos() * w_loc
-        sin_loc = angles.sin() * w_loc
+        x, y = angles.cos(), angles.sin()
+        cos_loc, sin_loc = x * w_loc, y * w_loc
 
         weights_blk = torch.cat(
             (
@@ -291,8 +290,11 @@ class GatedCausalGaborBank(nn.Module):
             dim=2,
         ).reshape(bk * n_blk, 3 * self.M, seg)
         proj_blk = torch.bmm(weights_blk.to(h_seg.dtype), h_blk).float().view(bk, n_blk, 3, self.M, d_model)
-        stats_blk = torch.stack((w_loc.sum(dim=2), cos_loc.sum(dim=2), sin_loc.sum(dim=2)), dim=2)
-        return proj_blk, stats_blk, t_end, box_mean, box_peak, box_valid
+        moments = (w_loc, cos_loc, sin_loc)
+        if self.v4 == "D":
+            moments += (cos_loc * x, cos_loc * y, sin_loc * y)
+        stats_blk = torch.stack([z.sum(dim=2) for z in moments], dim=2)
+        return proj_blk, stats_blk, t_end
 
     def _causal_block_projections(
         self,
@@ -302,16 +304,7 @@ class GatedCausalGaborBank(nn.Module):
         omega: torch.Tensor,
         tau: torch.Tensor,
         history_length: int | None = None,
-    ) -> tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-    ]:
+    ):
         """Exact causal exponential Gabor projections at `n_hist` multi-scale anchors via semigroup scan.
 
         Historical observations `[:history_length]` are partitioned into `n_hist` disjoint, contiguous
@@ -341,11 +334,11 @@ class GatedCausalGaborBank(nn.Module):
             r_parts = self._segment_blocks(
                 h_hist[:, split:], t_hist[:, split:], dt_hist[:, split:], omega, tau, self.n_recent
             )
-            proj_blk, stats_blk, t_end, box_mean, box_peak, box_valid = (
+            proj_blk, stats_blk, t_end = (
                 torch.cat((g, r), dim=1) for g, r in zip(g_parts, r_parts)
             )
         else:
-            proj_blk, stats_blk, t_end, box_mean, box_peak, box_valid = self._segment_blocks(
+            proj_blk, stats_blk, t_end = self._segment_blocks(
                 h_hist, t_hist, dt_hist, omega, tau, n_blk
             )
 
@@ -359,10 +352,11 @@ class GatedCausalGaborBank(nn.Module):
         # Compose disjoint block sums into exact causal windows across all n_hist anchors.
         decay_m = decay.permute(0, 3, 1, 2).reshape(bk * self.M, n_blk, n_blk)
         proj_m = proj_blk.permute(0, 3, 1, 2, 4).reshape(bk * self.M, n_blk, 3 * d_model)
-        comp_proj = torch.bmm(decay_m, proj_m).view(bk, self.M, n_blk, 3, d_model).permute(0, 2, 1, 3, 4)
-
-        stats_m = stats_blk.permute(0, 3, 1, 2).reshape(bk * self.M, n_blk, 3)
-        comp_stats = torch.bmm(decay_m, stats_m).view(bk, self.M, n_blk, 3).permute(0, 2, 1, 3)
+        stats_m = stats_blk.permute(0, 3, 1, 2).reshape(bk * self.M, n_blk, -1)
+        # Keep centered moments stable under mixed precision.
+        with torch.autocast(device_type=h.device.type, enabled=False):
+            comp_proj = torch.bmm(decay_m.float(), proj_m.float()).view(bk, self.M, n_blk, 3, d_model).permute(0, 2, 1, 3, 4)
+            comp_stats = torch.bmm(decay_m.float(), stats_m.float()).view(bk, self.M, n_blk, -1).permute(0, 2, 1, 3)
 
         denom = comp_stats[..., 0:1].clamp(min=1e-6)
         cos_mean = comp_stats[..., 1:2] / denom
@@ -374,9 +368,21 @@ class GatedCausalGaborBank(nn.Module):
 
         c_all = 2.0 * (c_sum - cos_mean * h_sum) / denom
         s_all = 2.0 * (s_sum - sin_mean * h_sum) / denom
+        if self.v4 == "D":
+            c_all, s_all = self._ridge(c_all, s_all, cos_mean, sin_mean, comp_stats[..., 3:] / denom)
         mu_all = h_sum / denom
         valid = comp_stats[..., 0] > 0
-        return c_all, s_all, mu_all, t_anchors, valid, box_mean, box_peak, box_valid
+        return c_all, s_all, mu_all, t_anchors, valid
+
+    @staticmethod
+    def _ridge(c, s, mx, my, moments):
+        """Weighted fit with free intercept. Plain Gabor returns twice the cross-covariance."""
+        x2, xy, y2 = moments.split(1, dim=-1)
+        xx = (x2 - mx.square()).clamp_min(0) + 0.05
+        yy = (y2 - my.square()).clamp_min(0) + 0.05
+        xy = xy - mx * my
+        det = (xx * yy - xy.square()).clamp_min(0.05**2)
+        return (yy * c - xy * s) / (2 * det), (xx * s - xy * c) / (2 * det)
 
     def _cutoff_projection(
         self,
@@ -403,6 +409,10 @@ class GatedCausalGaborBank(nn.Module):
         sin_mean = sin_w.sum(dim=1).unsqueeze(-1) / denom
         c_0 = 2.0 * (proj[:, 0] - cos_mean * proj[:, 2]) / denom
         s_0 = 2.0 * (proj[:, 1] - sin_mean * proj[:, 2]) / denom
+        if self.v4 == "C":
+            x, y = angles.cos(), angles.sin()
+            moments = torch.stack([z.sum(1) for z in (cos_w * x, cos_w * y, sin_w * y)], dim=-1)
+            c_0, s_0 = self._ridge(c_0, s_0, cos_mean, sin_mean, moments / denom)
         c_raw, s_raw = self.in_proj(torch.cat((c_0, s_0), dim=1).to(h_hist.dtype)).float().chunk(2, dim=1)
         return c_raw, s_raw
 
@@ -508,12 +518,16 @@ class GatedCausalGaborBank(nn.Module):
         period = (2.0 * math.pi) / omega
         tau = (self.raw_q.exp().clamp(2.0, 24.0).view(1, 1, self.M) * period).clamp(min=1.0)
 
-        c_all, s_all, mu_all, hist_anchors, valid, box_mean, box_peak, box_valid = self._causal_block_projections(
+        c_all, s_all, mu_all, hist_anchors, valid = self._causal_block_projections(
             h_grid, t_f, w_f, omega, tau, hist_len
         )
-        c_raw, s_raw = self._cutoff_projection(
-            h_full[:, :hist_len], t_f[:, :hist_len], w_f[:, :hist_len], omega, tau, hist_anchors[:, -1:, :]
-        )
+        if self.shared:
+            cutoff = torch.cat((c_all[:, -1], s_all[:, -1]), dim=1)
+            c_raw, s_raw = self.in_proj(cutoff.to(val_tokens.dtype)).float().chunk(2, dim=1)
+        else:
+            c_raw, s_raw = self._cutoff_projection(
+                h_full[:, :hist_len], t_f[:, :hist_len], w_f[:, :hist_len], omega, tau, hist_anchors[:, -1:, :]
+            )
 
         c_loc, s_loc = self._recenter_phase(c_all, s_all, hist_anchors, omega)
         invariants = self._cell_invariants(c_all, s_all, valid)
@@ -527,10 +541,7 @@ class GatedCausalGaborBank(nn.Module):
         cells = self.cell(cell_in)
         keys, values = self.kv(cells + time[:, :, None, :] + freq).chunk(2, dim=-1)
 
-        # Non-decaying block context (D2) informs both the temporal query and direct residual.
-        box_ctx = self.box_proj(torch.cat((box_mean, box_peak), dim=-1).to(dtype))
-        box_ctx = box_ctx.masked_fill(~box_valid.unsqueeze(-1), 0.0)
-        temporal = self._axial_read((time + self.q_time.to(dtype) + box_ctx).to(dtype), keys, values, valid) + box_ctx
+        temporal = self._axial_read((time + self.q_time.to(dtype)).to(dtype), keys, values, valid)
 
         spectral = self._axial_read(
             (freq + self.q_freq.to(dtype)).expand(h_full.size(0), -1, -1),
