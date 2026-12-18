@@ -22,7 +22,7 @@ def main():
 
     # Entrer dans Perceiver.forward avec le débogueur sur cet appel.
     pred, target = pipe.forward_train(history, labels, covariates)
-    print("Quantiles bruts", tuple(pred.shape))
+    print("Quantiles transformés", tuple(pred.shape))
     print("Cible transformée", tuple(target.shape))
 
     # Les observations futures servent au calcul de la perte uniquement.

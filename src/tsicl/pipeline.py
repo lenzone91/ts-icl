@@ -41,15 +41,10 @@ class TSICL:
         checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
         arch = (checkpoint.get("extra") or {}).get("arch")
         config = checkpoint["cfg"]
-        # The campaign and standalone ABT share the same parameter names.
-        if arch in ("perceiver_v6a", "perceiver_factorial"):
-            if config.get("experiment") != "ABT":
-                raise ValueError("This branch only loads Perceiver ABT. Use exp/dag-v15-ddp for other experiments.")
-        elif arch != "perceiver_abt":
-            raise ValueError(f"Expected a Perceiver ABT checkpoint, got {arch!r}.")
-        # The two experimental heads have identical shapes but different semantics.
-        if config.get("monotone_quantiles", True) is not True or not config.get("share_scalar_basis", True):
-            raise ValueError("Incompatible experimental checkpoint. Load it with its original model definition.")
+        if arch != "gabor_icl_v1":
+            raise ValueError(f"Expected a Gabor ICL v1 checkpoint, got {arch!r}. Use the original branch for ABT.")
+        if config.get("monotone_quantiles", True) is not True:
+            raise ValueError("Incompatible experimental quantile head.")
         cfg = PerceiverConfig(**{f.name: config[f.name] for f in fields(PerceiverConfig) if f.name in config})
         model = Perceiver(cfg)
         model.load_state_dict(checkpoint["ema"], strict=True)
@@ -73,7 +68,7 @@ class TSICL:
         return {
             "cfg": asdict(self.forecaster.cfg),
             "ema": state_dict,
-            "extra": {"arch": "perceiver_abt"},
+            "extra": {"arch": "gabor_icl_v1"},
         }
 
     def _init_model(
@@ -129,21 +124,11 @@ class TSICL:
         if coords_c is None:
             if query_coords is not None or coords_covar is not None:
                 raise ValueError("Custom query and covariate coordinates require coords_c.")
-            # Anchor shorter histories at the same forecast origin as full windows.
-            origin = self.max_context_length
-            grid = (
-                torch.linspace(
-                    0.0,
-                    1.0,
-                    origin + self.max_target_length,
-                    dtype=torch.float32,
-                    device=series.device,
-                )
-                .view(1, -1, 1)
-                .expand(batch, -1, -1)
-            )
-            coords_c = grid[:, origin - min(context, lookback) : origin]
-            future_coords = grid[:, origin : origin + horizon]
+            # Integer steps preserve high-frequency phase even on long histories.
+            size = min(context, lookback)
+            grid = torch.arange(-size + 1, horizon + 1, device=series.device, dtype=torch.float32)
+            grid = grid.view(1, -1, 1).expand(batch, -1, -1)
+            coords_c, future_coords = grid[:, :size], grid[:, size:]
         else:
             if (
                 coords_c.shape != series.shape

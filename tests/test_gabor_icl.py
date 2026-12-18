@@ -1,4 +1,4 @@
-"""Regression tests for the combined ABT run."""
+"""End-to-end tests for Gabor ICL."""
 
 import pytest
 import torch
@@ -6,36 +6,13 @@ import torch
 from tsicl import TSICL, Perceiver, PerceiverConfig
 
 
-@pytest.mark.parametrize("num_latents", [97, 98])
-def test_num_latents_must_be_divisible_by_three(num_latents):
-    with pytest.raises(ValueError, match="num_latents must be divisible by 3"):
-        PerceiverConfig(num_latents=num_latents)
-
-
-def test_abt_capacity_and_branches():
-    model = Perceiver(PerceiverConfig())
-    assert model.count_parameters() == 22_621_664
-    assert (model.m_low, model.m_spec) == (32, 64)
-    assert (model.bank.n_global, model.bank.n_recent, model.bank.n_fut) == (12, 12, 8)
-    for name in (
-        "val_enc",
-        "trend_proj",
-        "low_time_enc",
-        "wave_val_enc",
-        "phase_bank",
-        "ema_anchor",
-        "value_memory",
-        "low_enc",
-        "low_latents",
-        "mid_bank",
-        "high_bank",
-    ):
-        assert not hasattr(model, name)
-
-
-def test_abt_mixed_channels_and_checkpoint(tmp_path):
+def test_mixed_channels_and_checkpoint(tmp_path):
     torch.manual_seed(42)
-    model = Perceiver(PerceiverConfig(d_model=32, nhead=4, d_ff=64, num_latents=24, num_latent_layers=1))
+    model = Perceiver(
+        PerceiverConfig(
+            d_model=32, nhead=4, d_ff=64, num_latents=24, num_latent_layers=1
+        )
+    )
     pipe = TSICL.from_model(model, device="cpu")
     history = torch.randn(2, 48, 1)
     history[0, -2:] = torch.nan
@@ -46,40 +23,17 @@ def test_abt_mixed_channels_and_checkpoint(tmp_path):
     pred, target = pipe.forward_train(history, labels, cov)
     assert torch.isfinite(pred).all() and (pred.diff(dim=-1) >= 0).all()
     (pred - target).square().mean().backward()
-    for block in (model.joint, model.retrieve, model.periodic_read, model.bank):
+    for block in (model.raw, model.gabor, model.signature, model.kv, model.time):
         grads = [p.grad for p in block.parameters() if p.grad is not None]
         assert all(g.isfinite().all() for g in grads)
         assert any(g.abs().max() > 0 for g in grads)
 
-    path = tmp_path / "abt.ckpt"
+    path = tmp_path / "gabor.ckpt"
     torch.save(pipe.checkpoint_payload(model.state_dict()), path)
     restored = TSICL(path, device="cpu")
     assert restored.forecaster.cfg == model.cfg
     actual, _ = restored.forward_train(history, labels + 10, cov[:, [2, 0, 1]])
     torch.testing.assert_close(actual, pred)
-
-
-@pytest.mark.parametrize("arch", ["perceiver_v6a", "perceiver_factorial"])
-def test_load_campaign_abt_export(tmp_path, arch):
-    model = Perceiver(PerceiverConfig(d_model=16, nhead=4, d_ff=32, num_latents=12, num_latent_layers=1))
-    path = tmp_path / "legacy.ckpt"
-    torch.save(
-        {
-            "extra": {"arch": arch},
-            "cfg": {**vars(model.cfg), "experiment": "ABT", "phase_checkpoint_threshold": 4096},
-            "ema": model.state_dict(),
-        },
-        path,
-    )
-    restored = TSICL(path, device="cpu")
-    torch.testing.assert_close(restored.forecaster.state_dict(), model.state_dict())
-
-
-def test_reject_other_campaign_architectures(tmp_path):
-    path = tmp_path / "other.ckpt"
-    torch.save({"extra": {"arch": "perceiver_factorial"}, "cfg": {"experiment": "B2+B5"}}, path)
-    with pytest.raises(ValueError, match="exp/dag-v15-ddp"):
-        TSICL(path, device="cpu")
 
 
 @pytest.mark.parametrize(
@@ -133,7 +87,11 @@ def test_cpu_prevalidation_preserves_training(device):
 
 def test_perceiver_forward_handles_raw_scale_and_offset():
     torch.manual_seed(42)
-    model = Perceiver(PerceiverConfig(d_model=32, nhead=4, d_ff=64, num_latents=12, num_latent_layers=1)).eval()
+    model = Perceiver(
+        PerceiverConfig(
+            d_model=32, nhead=4, d_ff=64, num_latents=12, num_latent_layers=1
+        )
+    ).eval()
     coords = torch.arange(32.0).view(1, -1, 1)
     future_coords = torch.arange(32.0, 36.0).view(1, -1, 1)
     raw = 10_000.0 + 50.0 * torch.sin(coords / 3.0)

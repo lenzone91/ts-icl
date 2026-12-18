@@ -1,32 +1,55 @@
-"""Variable masks and timestamp alignment in the shared decoder."""
+"""Attention isolation and cache lifetime."""
 
 import torch
 
-from tsicl.covariates import ChannelBlock, HorizonRead
+from tsicl import Perceiver, PerceiverConfig
 
 
-def test_local_read_only_uses_the_matching_timestamp():
+def test_cache_shared_across_blocks_and_query_permutation():
     torch.manual_seed(42)
-    layer = HorizonRead(16, 4, 0)
-    decoded = torch.randn(2, 4, 7, 16, requires_grad=True)
-    local = torch.randn(2, 3, 7, 16, requires_grad=True)
-    valid = torch.tensor([[True, False, False, False], [True, True, True, False]])
-    result = layer(decoded, valid, local)
-    torch.testing.assert_close(result[0], decoded[0, 0])
-    result[1, 3].square().sum().backward()
-    assert local.grad[1, :2, 3].abs().sum() > 0
-    assert local.grad[1, 2].count_nonzero() == 0
-    assert local.grad[:, :, :3].count_nonzero() == local.grad[:, :, 4:].count_nonzero() == 0
-    assert local.grad[0].count_nonzero() == 0
+    model = Perceiver(
+        PerceiverConfig(
+            d_model=32, nhead=4, d_ff=64, num_latents=7, num_latent_layers=3
+        )
+    ).eval()
+    x = torch.randn(2, 23, 1)
+    t = torch.arange(23.0).view(1, -1, 1).expand(2, -1, -1)
+    q = torch.tensor([27.0, 24.0, 32.0]).view(1, -1, 1).expand(2, -1, -1)
+    cov = torch.randn(2, 2, 26, 1)
+    calls = []
+    with model.kv.register_forward_hook(lambda _, args, out: calls.append(out.shape)):
+        out = model(x, t, q, series_covar=cov)
+    assert len(calls) == 2  # one history cache and one compact future cache
+    shuffled = torch.cat((cov[:, :, :23], cov[:, :, 23:].flip(2)), 2)
+    torch.testing.assert_close(
+        out, model(x, t, q.flip(1), series_covar=shuffled).flip(1)
+    )
+    torch.testing.assert_close(
+        out[:, :1], model(x, t, q[:, :1], series_covar=cov[:, :, :24])
+    )
 
 
-def test_channel_block_masks_invalid_variables_in_mixed_batch():
+def test_checkpointing_preserves_gradients_and_cache():
     torch.manual_seed(42)
-    block = ChannelBlock(16, 4, 32, 0)
-    z = torch.randn(2, 3, 12, 16, requires_grad=True)
-    valid = torch.tensor([[True, False, False], [True, True, False]])
-    out = block(z, valid)
-    torch.testing.assert_close(out[0, 0], block(z[:1, :1], valid[:1, :1])[0, 0])
-    out[:, 0].square().mean().backward()
-    assert z.grad[~valid].count_nonzero() == 0
-    assert z.grad[1, 1].abs().max() > 0
+    model = Perceiver(
+        PerceiverConfig(
+            d_model=32, nhead=4, d_ff=64, num_latents=8, num_latent_layers=2
+        )
+    )
+    t = torch.arange(35.0).view(1, -1, 1)
+    x = torch.randn(1, 32, 1)
+    cov = torch.randn(1, 2, 35, 1)
+
+    def run(threshold):
+        model.cfg.latent_checkpoint_threshold = threshold
+        model.zero_grad(set_to_none=True)
+        calls = []
+        with model.kv.register_forward_hook(
+            lambda _, args, out: calls.append(out.shape)
+        ):
+            pred = model(x, t[:, :32], t[:, 32:], series_covar=cov)
+            pred.square().mean().backward()
+        assert len(calls) == 2
+        return [p.grad.clone() for p in model.parameters()]
+
+    torch.testing.assert_close(run(0), run(4096))

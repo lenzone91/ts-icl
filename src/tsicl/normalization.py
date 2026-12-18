@@ -32,39 +32,12 @@ class Standardizer:
         return x * self.std + self.mean
 
 
-def ols_trend(x: torch.Tensor, t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return OLS slope and R² on paired finite points, each shaped (B, 1, 1)."""
-    valid = torch.isfinite(x) & torch.isfinite(t)
-    t_v = t.where(valid, torch.nan)
-    x_v = x.where(valid, torch.nan)
-    dt = t_v - t_v.nanmean(dim=1, keepdim=True)
-    dx = x_v - x_v.nanmean(dim=1, keepdim=True)
-    var_t = dt.square().nanmean(dim=1, keepdim=True)
-    cov = (dt * dx).nanmean(dim=1, keepdim=True)
-    var_x = dx.square().nanmean(dim=1, keepdim=True)
-    slope = torch.where(var_t > 1e-12, cov / var_t.clamp_min(1e-12), 0.0)
-    r2 = torch.where(var_x > 0, slope * cov / var_x, 0.0)
-    return slope, r2.clamp(0.0, 1.0)
-
-
 def normalize_covariates(covars: torch.Tensor, history_length: int) -> torch.Tensor:
-    """Standardize covariates using past stats, falling back to future stats for varying future-only channels."""
-    # Future scenarios must never change historical keys, even through scaling.
+    """Use history alone. With no history, compress each known value independently."""
     history = covars[:, :, :history_length]
     stats = Standardizer.fit(history, dim=2, eps=1e-7)
-    if covars.size(2) > history_length:
-        has_past = torch.isfinite(history).any(dim=2, keepdim=True)
-        scenario = covars[:, :, history_length:]
-        future = Standardizer.fit(scenario, dim=2, eps=1e-7)
-        # Centering a single observation or a constant scenario would erase its level.
-        low = scenario.nan_to_num(nan=torch.inf).amin(dim=2, keepdim=True)
-        high = scenario.nan_to_num(nan=-torch.inf).amax(dim=2, keepdim=True)
-        use_future = ~has_past & (high > low)
-        stats = Standardizer(
-            torch.where(use_future, future.mean, stats.mean),
-            torch.where(use_future, future.std, stats.std),
-        )
-    return stats.normalize(covars)
+    has_past = torch.isfinite(history).any(dim=2, keepdim=True)
+    return torch.where(has_past, stats.normalize(covars), covars.asinh())
 
 
 class LinearDetrender:
