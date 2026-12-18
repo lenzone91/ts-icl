@@ -15,7 +15,7 @@ from .layers import (
     across_channels,
     ordered_quantiles,
 )
-from .normalization import Standardizer
+from .normalization import Standardizer, normalize_covariates, ols_slope
 from .retrieval import CovariateRetrieval
 from .temporal import GatedCausalGaborBank, TimeGrid
 
@@ -160,42 +160,14 @@ class Perceiver(nn.Module):
         """Standardize target history and covariates in FP32 and compute context OLS slope."""
         with torch.no_grad(), torch.amp.autocast(device_type=series.device.type, enabled=False):
             series_f = series.float()
-            context_f = context.float()
             scaler = Standardizer.fit(series_f)
             normalized = scaler.normalize(series_f)
-            valid = torch.isfinite(normalized)
-            n = valid.sum(dim=1, keepdim=True).float()
-            count = n.clamp_min(1.0)
-            x_v = torch.where(valid, normalized, 0.0)
-            t_v = torch.where(valid, context_f, 0.0)
-            t_mean = t_v.sum(dim=1, keepdim=True) / count
-            x_mean = x_v.sum(dim=1, keepdim=True) / count
-            dt = torch.where(valid, t_v - t_mean, 0.0)
-            dx = torch.where(valid, x_v - x_mean, 0.0)
-            var_t = dt.square().sum(dim=1, keepdim=True) / count
-            cov = (dt * dx).sum(dim=1, keepdim=True) / count
-            slope_std = torch.where((var_t > 1e-12) & (n >= 2), cov / var_t.clamp_min(1e-12), 0.0)
-            covars = None
-            if series_covar is not None and series_covar.size(1):
-                covars = series_covar.float()
-                length = series.size(1)
-                # Future scenarios must never change historical keys, even through scaling.
-                history = covars[:, :, :length]
-                stats = Standardizer.fit(history, dim=2, eps=1e-7)
-                if covars.size(2) > length:
-                    has_past = torch.isfinite(history).any(dim=2, keepdim=True)
-                    scenario = covars[:, :, length:]
-                    future = Standardizer.fit(scenario, dim=2, eps=1e-7)
-                    # Centering a single observation or a constant scenario would erase its level.
-                    low = scenario.nan_to_num(nan=torch.inf).amin(dim=2, keepdim=True)
-                    high = scenario.nan_to_num(nan=-torch.inf).amax(dim=2, keepdim=True)
-                    varies = high > low
-                    use_future = ~has_past & varies
-                    stats = Standardizer(
-                        torch.where(use_future, future.mean, stats.mean),
-                        torch.where(use_future, future.std, stats.std),
-                    )
-                covars = stats.normalize(covars)
+            slope_std = ols_slope(normalized, context.float())
+            covars = (
+                normalize_covariates(series_covar.float(), series.size(1))
+                if series_covar is not None and series_covar.size(1)
+                else None
+            )
         return normalized, covars, scaler, slope_std
 
     @staticmethod
