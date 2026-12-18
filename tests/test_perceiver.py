@@ -416,3 +416,18 @@ def test_long_default_grid_has_exact_unit_steps(model):
     torch.testing.assert_close(
         batch.future_coords.flatten(), torch.arange(1.0, 721.0), atol=0, rtol=0
     )
+
+
+@pytest.mark.parametrize("step", [1, 60])
+@pytest.mark.parametrize("dtype", [torch.float64, torch.int64])
+def test_unix_grid_matches_relative_forecast(model, step, dtype):
+    from tsicl.temporal import TimeGrid
+
+    grid = torch.arange(36, dtype=dtype).view(1, -1, 1)
+    unix = 1_700_000_000 + grid * step
+    context, queries = TimeGrid.from_coords(unix[:, :32], unix[:, 32:])
+    torch.testing.assert_close(torch.cat((context, queries), 1), grid.float() - 31)
+    x = torch.randn(1, 32, 1)
+    expected = model(x, grid[:, :32].float(), grid[:, 32:].float())
+    actual = model(x, unix[:, :32], unix[:, 32:])
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

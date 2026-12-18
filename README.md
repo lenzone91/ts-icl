@@ -52,7 +52,7 @@ Une cellule ● représente un token de mémoire. Une croix × indique une entr�
 
 ### 1. Normaliser et aligner
 
-[La pipeline](src/tsicl/pipeline.py) accepte une cible de forme `[B,T,1]`, des covariables `[B,K-1,T,1]` ou `[B,K-1,T+H,1]` et des coordonnées facultatives. La grille par défaut utilise des pas entiers pour préserver la phase. Sur grille personnalisée, le dernier timestamp historique vaut zéro et le pas médian vaut un.
+[La pipeline](src/tsicl/pipeline.py) accepte une cible de forme `[B,T,1]`, des covariables `[B,K-1,T,1]` ou `[B,K-1,T+H,1]` et des coordonnées facultatives. La grille par défaut utilise des pas entiers pour préserver la phase. Sur grille personnalisée, le dernier timestamp historique vaut zéro et le pas médian vaut un. Pour des timestamps Unix en secondes, fournir des coordonnées int64 ou float64. Le recentrage et la division se font en FP64 avant conversion en FP32. Les écarts déjà perdus en entrée FP32 sont irrécupérables.
 
 [La normalisation](src/tsicl/normalization.py) estime moyenne et écart-type sur l’historique de chaque série. Un canal constant utilise une échelle unitaire. Pour une covariable sans historique, on applique asinh point par point afin qu’une modification à un horizon ne change pas les autres. Chaque variable dispose de son propre masque. Les étiquettes futures de la cible servent uniquement à calculer la perte.
 
@@ -122,7 +122,8 @@ La tête directe produit des quantiles ordonnés par cumul d’écarts positifs 
 
 | Date | Contrôle | Résultat |
 |---|---|---|
-| 18/12/2026 | Suite pytest CPU et CUDA | 54 tests réussis |
+| 18/12/2026 | Suite pytest CPU et CUDA | 58 tests réussis |
+| 18/12/2026 | Timestamps Unix int64 et float64, pas de 1 et 60 secondes | Coordonnées normalisées et prévisions identiques à la grille relative |
 | 18/12/2026 | [Projection scalaire](tests/test_transforms.py) contre sommes directes en double précision | Accord sur séries irrégulières, blocs inégaux, masques et historique de longueur 1 |
 | 18/12/2026 | [Cache et attention](tests/test_layers.py) | Deux projections pour trois blocs avec futur, gradients identiques avec et sans recalcul, permutation des queries |
 | 18/12/2026 | [Pipeline](tests/test_perceiver.py) et [chargement](tests/test_gabor_icl.py) | Masques indépendants, permutation des covariables, isolation des labels et du futur, rechargement strict, prévision par blocs |

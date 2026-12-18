@@ -130,7 +130,7 @@ class Perceiver(nn.Module):
         When `labels` is supplied, returns `(predictions, transformed_labels)`
         in normalized space (`asinh` when `return_asinh=True`) for training.
         """
-        context, queries = TimeGrid.from_coords(coords.float(), future_coords.float())
+        context, queries = TimeGrid.from_coords(coords, future_coords)
         length = series.size(1)
         with torch.autocast(series.device.type, enabled=False):
             scaler = Standardizer.fit(series.float())

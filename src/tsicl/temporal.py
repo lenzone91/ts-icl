@@ -39,13 +39,15 @@ class TimeGrid:
         context: torch.Tensor, queries: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Measure both grids in median history steps from the cutoff."""
+        # Preserve small intervals at Unix-scale offsets until after normalization.
+        context, queries = context.double(), queries.double()
         end = context.amax(dim=1, keepdim=True)
         if context.shape[1] > 1:
             gaps = context.diff(dim=1).abs().clamp_min(1e-7)
             step = gaps.median(dim=1, keepdim=True).values
         else:
             step = torch.ones_like(end)
-        return (context - end) / step, (queries - end) / step
+        return ((context - end) / step).float(), ((queries - end) / step).float()
 
 
 # Priority matters for small banks. Daily, weekly and annual cycles come first.
