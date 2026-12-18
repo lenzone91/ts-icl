@@ -345,17 +345,21 @@ def test_observation_masks_are_independent_across_channels(model):
     assert data.series[0, 1].isnan().all()
     masks = []
     with model.bank.register_forward_pre_hook(
-        lambda _, args: masks.append(args[2].squeeze(-1) > 0)
+        lambda _, args, kwargs: masks.extend((args[2].squeeze(-1) > 0, kwargs["obs_fut"].squeeze(-1))),
+        with_kwargs=True,
     ), model.lat_blocks[0].register_forward_pre_hook(lambda _, args: masks.append(args[1])):
         pred = pipe._predict(data)
     assert pred.isfinite().all()
-    assert masks[0].tolist() == [
-        [True, False, True, True, False, False],
-        [False, True, False, False, False, False],
-        [False, False, False, False, False, True],
-        [False, False, False, False, False, False],
+    history_mask, future_mask, valid = masks
+    assert history_mask.tolist() == [
+        [True, False, True, True],
+        [False, True, False, False],
+        [False, False, False, False],
+        [False, False, False, False],
     ]
-    assert masks[1].tolist() == [[True, True, True, False]]
+    assert future_mask.dtype == torch.bool
+    assert future_mask.tolist() == [[False, False], [False, False], [False, True], [False, False]]
+    assert valid.tolist() == [[True, True, True, False]]
 
     # Direct callers pass raw tensors with NaN at missing positions (no separate mask).
     actual = model(

@@ -423,7 +423,7 @@ class GatedCausalGaborBank(nn.Module):
         self,
         h_grid: torch.Tensor,
         t_f: torch.Tensor,
-        w_f: torch.Tensor,
+        obs_fut: torch.Tensor | None,
         hist_len: int,
         query_steps: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -460,7 +460,9 @@ class GatedCausalGaborBank(nn.Module):
         if has_future:
             h_fut = h_grid[:, hist_len:]
             t_fut = t_f[:, hist_len:]
-            obs_fut = (w_f[:, hist_len:] > 0).to(dtype)  # (BK, H, 1)
+            if obs_fut is None:
+                raise ValueError("Future observations require a presence mask.")
+            obs_fut = obs_fut.to(dtype)  # (BK, H, 1)
             span = (q_max - q_min).clamp(min=1e-4)
             pos = ((t_fut - q_min) / span).clamp(0.0, 1.0)
             bin_idx = (pos * self.n_fut).long().clamp(max=self.n_fut - 1)  # (BK, H, 1)
@@ -507,29 +509,30 @@ class GatedCausalGaborBank(nn.Module):
         self,
         val_tokens: torch.Tensor,
         t_step: torch.Tensor,
-        dt_w: torch.Tensor,
-        history_length: int | None = None,
+        dt_hist: torch.Tensor,
+        *,
+        obs_fut: torch.Tensor | None = None,
         query_steps: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, SpectralState]:
         """Encode multi-scale historical, future, and spectral latents from a unified Gabor grid."""
         h_full = self.in_norm(val_tokens)
         h_grid = self.compress(h_full)
         t_f = t_step.float()
-        w_f = dt_w.float()
-        hist_len = val_tokens.size(1) if history_length is None else min(history_length, val_tokens.size(1))
+        dt_hist = dt_hist.float()
+        hist_len = dt_hist.size(1)
         omega = self.omega.float().view(1, 1, self.M)
         period = (2.0 * math.pi) / omega
         tau = (self.raw_q.exp().clamp(2.0, 24.0).view(1, 1, self.M) * period).clamp(min=1.0)
 
         c_all, s_all, mu_all, hist_anchors, valid = self._causal_block_projections(
-            h_grid, t_f, w_f, omega, tau, hist_len
+            h_grid, t_f, dt_hist, omega, tau, hist_len
         )
         if self.shared:
             cutoff = torch.cat((c_all[:, -1], s_all[:, -1]), dim=1)
             c_raw, s_raw = self.in_proj(cutoff.to(val_tokens.dtype)).float().chunk(2, dim=1)
         else:
             c_raw, s_raw = self._cutoff_projection(
-                h_full[:, :hist_len], t_f[:, :hist_len], w_f[:, :hist_len], omega, tau, hist_anchors[:, -1:, :]
+                h_full[:, :hist_len], t_f[:, :hist_len], dt_hist, omega, tau, hist_anchors[:, -1:, :]
             )
 
         c_loc, s_loc = self._recenter_phase(c_all, s_all, hist_anchors, omega)
@@ -554,7 +557,7 @@ class GatedCausalGaborBank(nn.Module):
         )
 
         if self.n_fut > 0:
-            fut_tokens, fut_anchors = self._encode_future_anchors(h_grid, t_f, w_f, hist_len, query_steps)
+            fut_tokens, fut_anchors = self._encode_future_anchors(h_grid, t_f, obs_fut, hist_len, query_steps)
             temporal_all = torch.cat((temporal, fut_tokens), dim=1)
             anchors = torch.cat((hist_anchors, fut_anchors), dim=1)
         else:
@@ -571,11 +574,12 @@ class GatedCausalGaborBank(nn.Module):
         self,
         val_tokens: torch.Tensor,
         t_step: torch.Tensor,
-        dt_w: torch.Tensor,
-        history_length: int | None = None,
+        dt_hist: torch.Tensor,
+        *,
+        obs_fut: torch.Tensor | None = None,
         query_steps: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, SpectralState]:
-        return self.encode(val_tokens, t_step, dt_w, history_length=history_length, query_steps=query_steps)
+        return self.encode(val_tokens, t_step, dt_hist, obs_fut=obs_fut, query_steps=query_steps)
 
     def decode(
         self,

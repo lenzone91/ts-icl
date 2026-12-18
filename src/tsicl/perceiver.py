@@ -205,9 +205,8 @@ class Perceiver(nn.Module):
 
     def _encode(self, values, observed, steps, context, queries):
         """Compress each channel separately via a shared causal time-frequency Gabor grid."""
-        batch, k, total, _ = values.shape
+        batch, k, _, _ = values.shape
         length = context.size(1)
-        has_future = total > length
         role = torch.cat((self.role_emb[:1], self.role_emb[1:2].expand(k - 1, -1)))
         role = role[None, :, None, :]
         tokens = (values + role).flatten(0, 1)
@@ -215,32 +214,25 @@ class Perceiver(nn.Module):
         grid = across_channels(steps, k)
         query_grid = across_channels(queries, k)
 
-        # Query rows may be interleaved or permuted. Only the chronological
-        # history has neighbor-based integration weights.
-        dt = self.bank._quadrature_dt(context)
-        if has_future:
-            dt = torch.cat((dt, torch.ones_like(steps[:, length:])), dim=1)
-        weights = across_channels(dt, k) * seen.unsqueeze(-1)
+        dt_hist = across_channels(self.bank._quadrature_dt(context), k) * seen[:, :length, None]
+        obs_fut = seen[:, length:, None]
 
-        def encode(x, t, w, q):
-            z_chunk, anc_chunk, (c_chunk, s_chunk) = self.bank(x, t, w, history_length=length, query_steps=q)
+        def encode(x, t, dt, mask, q):
+            z_chunk, anc_chunk, (c_chunk, s_chunk) = self.bank(x, t, dt, obs_fut=mask, query_steps=q)
             return z_chunk, anc_chunk, c_chunk, s_chunk
 
+        inputs = (tokens, grid, dt_hist, obs_fut, query_grid)
         # Bound time-frequency grid memory by processing channel groups sequentially.
         chunk = 12
         use_ckpt = self.training and torch.is_grad_enabled()
         if use_ckpt or tokens.size(0) > chunk:
             parts = [
-                checkpoint(encode, x, t, w, q, use_reentrant=False, preserve_rng_state=False)
-                if use_ckpt
-                else encode(x, t, w, q)
-                for x, t, w, q in zip(
-                    tokens.split(chunk), grid.split(chunk), weights.split(chunk), query_grid.split(chunk)
-                )
+                checkpoint(encode, *args, use_reentrant=False, preserve_rng_state=False) if use_ckpt else encode(*args)
+                for args in zip(*(tensor.split(chunk) for tensor in inputs))
             ]
             z, anchors, c_raw, s_raw = (torch.cat(rows) for rows in zip(*parts))
         else:
-            z, anchors, c_raw, s_raw = encode(tokens, grid, weights, query_grid)
+            z, anchors, c_raw, s_raw = encode(*inputs)
         return z.unflatten(0, (batch, k)), anchors, (c_raw, s_raw)
 
     def _mix(self, z, valid):

@@ -106,7 +106,7 @@ def test_gabor_decode_frequency_shift_and_damping_gradients():
     t_q = torch.arange(1.0, 9.0).view(1, -1, 1).expand(2, -1, -1)
     w = torch.ones_like(t_all)
 
-    z_all, anchors, state = bank.encode(x, t_all, w, history_length=64, query_steps=t_q)
+    z_all, anchors, state = bank.encode(x, t_all, w[:, :64], obs_fut=w[:, 64:].bool(), query_steps=t_q)
     assert anchors.shape == (2, 8, 1)
     z_spec = z_all[:, bank.num_blocks :]
     out = bank.decode(z_spec, state, t_q)
@@ -119,7 +119,6 @@ def test_gabor_decode_frequency_shift_and_damping_gradients():
         "decay_head",
         "compress",
         "kv",
-        "box_proj",
         "fut_box_proj",
         "out_proj",
         "pair_proj",
@@ -184,11 +183,14 @@ def test_axial_gabor_causality_future_isolation_and_empty_channel_safety():
     x = torch.randn(3, hist_len + fut_len, 32, requires_grad=True)
     t = torch.arange(-float(hist_len - 1), float(fut_len + 1)).view(1, -1, 1).expand(3, -1, -1)
     q = t[:, hist_len:]
-    w = torch.ones_like(t)
-    w[1] = 0.0  # Completely empty channel.
-    w[2, :48] = 0.0  # Channel observed only in the last quarter of history + future.
+    dt_hist = torch.ones_like(t[:, :hist_len])
+    dt_hist[1] = 0
+    dt_hist[2, :48] = 0
+    obs_fut = torch.ones_like(q, dtype=torch.bool)
+    obs_fut[1] = False
+    obs_fut[2, ::2] = False
 
-    z, anchors, state = bank.encode(x, t, w, history_length=hist_len, query_steps=q)
+    z, anchors, state = bank.encode(x, t, dt_hist, obs_fut=obs_fut, query_steps=q)
     assert z.shape == (3, 24, 32)
     assert anchors.shape == (3, 8, 1)
     assert (anchors[0, : bank.n_hist, 0] <= 0.0).all()
@@ -200,27 +202,27 @@ def test_axial_gabor_causality_future_isolation_and_empty_channel_safety():
     with torch.no_grad():
         # Changing future observations leaves historical latents, spectral latents and cutoff state untouched.
         x_fut_changed = x.detach().clone()
-        x_fut_changed[:, hist_len:] += 10.0
-        z_fc, anc_fc, state_fc = bank.encode(x_fut_changed, t, w, history_length=hist_len, query_steps=q)
+        x_fut_changed[:, hist_len:, 0] += 10.0
+        z_fc, anc_fc, state_fc = bank.encode(x_fut_changed, t, dt_hist, obs_fut=obs_fut, query_steps=q)
         torch.testing.assert_close(anc_fc, anchors)
         torch.testing.assert_close(z_fc[:, : bank.n_hist], z[:, : bank.n_hist])
         torch.testing.assert_close(z_fc[:, bank.num_blocks :], z[:, bank.num_blocks :])
         torch.testing.assert_close(state_fc, state)
+        torch.testing.assert_close(z_fc[1], z[1])
         assert not torch.allclose(z_fc[0, bank.n_hist : bank.num_blocks], z[0, bank.n_hist : bank.num_blocks])
 
         # Permuting future observations and queries leaves future latents and anchors identical.
         perm = torch.tensor([5, 0, 11, 3, 8, 1, 9, 4, 10, 2, 7, 6])
         x_perm = torch.cat((x.detach()[:, :hist_len], x.detach()[:, hist_len:][:, perm]), dim=1)
         t_perm = torch.cat((t[:, :hist_len], q[:, perm]), dim=1)
-        w_perm = torch.cat((w[:, :hist_len], w[:, hist_len:][:, perm]), dim=1)
-        z_p, anc_p, _ = bank.encode(x_perm, t_perm, w_perm, history_length=hist_len, query_steps=q[:, perm])
+        z_p, anc_p, _ = bank.encode(x_perm, t_perm, dt_hist, obs_fut=obs_fut[:, perm], query_steps=q[:, perm])
         torch.testing.assert_close(anc_p, anchors)
         torch.testing.assert_close(z_p, z, atol=1e-5, rtol=1e-5)
 
         # Perturbing the recent tail of history leaves early historical latents strictly unchanged.
         x_pert = x.detach().clone()
-        x_pert[:, 48:hist_len] += 5.0
-        z_pert, _, _ = bank.encode(x_pert, t, w, history_length=hist_len, query_steps=q)
+        x_pert[:, 48:hist_len, 0] += 5.0
+        z_pert, _, _ = bank.encode(x_pert, t, dt_hist, obs_fut=obs_fut, query_steps=q)
         early = anchors[0, : bank.n_hist, 0] < -15.5
         assert early.any()
         torch.testing.assert_close(z[:, : bank.n_hist][:, early], z_pert[:, : bank.n_hist][:, early])
