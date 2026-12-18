@@ -10,7 +10,7 @@ from tsicl.layers import FeedForward, ordered_quantiles
 def test_default_scalar_encoder_and_feed_forward_width():
     model = Perceiver(PerceiverConfig())
     assert not hasattr(model, "val_enc")
-    assert model.joint[0].in_features == 2
+    assert model.joint[0].in_features == 1
     assert model.joint[0].out_features == 64
     assert model.joint[-1].out_features == model.cfg.d_model
     assert all(m.fc1.out_features == 2 * m.fc2.in_features for m in model.modules() if isinstance(m, FeedForward))
