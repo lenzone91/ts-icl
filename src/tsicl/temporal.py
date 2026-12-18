@@ -194,7 +194,7 @@ class GatedCausalGaborBank(nn.Module):
         diffs = (t_step[:, 1:] - t_step[:, :-1]).abs().clamp(min=1e-4)
         left = torch.cat([diffs[:, :1], diffs], dim=1)
         right = torch.cat([diffs, diffs[:, -1:]], dim=1)
-        return (0.5 * (left + right)).clamp(0.1, 10.0)
+        return 0.5 * (left + right)
 
     @staticmethod
     def _time_features(anchors: torch.Tensor) -> torch.Tensor:

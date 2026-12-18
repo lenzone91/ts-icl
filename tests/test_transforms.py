@@ -247,3 +247,11 @@ def test_axial_gabor_causality_future_isolation_and_empty_channel_safety():
         early = anchors[0, : bank.n_hist, 0] < -15.5
         assert early.any()
         torch.testing.assert_close(z[:, : bank.n_hist][:, early], z_pert[:, : bank.n_hist][:, early])
+
+
+def test_quadrature_preserves_small_and_large_time_intervals():
+    from tsicl.temporal import GatedCausalGaborBank
+
+    steps = torch.tensor([-101.03125, -101.0, -100.0, 0.0]).view(1, -1, 1)
+    weights = GatedCausalGaborBank._quadrature_dt(steps)
+    torch.testing.assert_close(weights.flatten(), torch.tensor([0.03125, 0.515625, 50.5, 100.0]))
