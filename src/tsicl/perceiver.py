@@ -15,7 +15,7 @@ from .layers import (
     across_channels,
     ordered_quantiles,
 )
-from .normalization import Standardizer, normalize_covariates, ols_slope
+from .normalization import Standardizer, normalize_covariates, ols_trend
 from .retrieval import CovariateRetrieval
 from .temporal import GatedCausalGaborBank, TimeGrid
 
@@ -99,9 +99,9 @@ class Perceiver(nn.Module):
 
         self.joint = nn.Sequential(nn.Linear(1, 64), nn.GELU(), nn.Linear(64, d))
         self.retrieve = CovariateRetrieval(d)
-        self.slope_gate = nn.Linear(d, 1)
-        nn.init.zeros_(self.slope_gate.weight)
-        nn.init.constant_(self.slope_gate.bias, -2.0)
+        self.slope_gate = nn.Sequential(nn.LayerNorm(d, elementwise_affine=False), nn.Linear(d, 1))
+        nn.init.zeros_(self.slope_gate[-1].weight)
+        nn.init.zeros_(self.slope_gate[-1].bias)
 
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
@@ -125,7 +125,7 @@ class Perceiver(nn.Module):
         """
         length = series.size(1)
         context, queries = TimeGrid.from_coords(coords, future_coords)
-        normalized, covars, scaler, slope_std = self._normalize(series, context, series_covar)
+        normalized, covars, scaler, (slope_std, r2) = self._normalize(series, context, series_covar)
         x, observed = self._align(normalized, covars, queries.size(1))
         valid = observed.any(dim=-1)  # (B, K), one decision per channel
         steps = torch.cat((context, queries), dim=1) if x.size(2) > length else context
@@ -140,7 +140,7 @@ class Perceiver(nn.Module):
         preds_asinh = (last_target + offsets).float()
 
         with torch.amp.autocast(device_type=series.device.type, enabled=False):
-            alpha = torch.sigmoid(self.slope_gate(latents[:, 0].mean(dim=1).float())).unsqueeze(-1)
+            alpha = self._trend_gate(latents, r2)
             trend_lin = alpha * slope_std * (queries.float() - t_last)
             quantiles_lin = torch.sinh(preds_asinh.clamp(-10.0, 10.0)) + trend_lin
             if labels is not None:
@@ -151,24 +151,29 @@ class Perceiver(nn.Module):
                 return quantiles_lin, norm_labels
             return scaler.denormalize(quantiles_lin)
 
+    def _trend_gate(self, latents: torch.Tensor, r2: torch.Tensor) -> torch.Tensor:
+        """Start at the historical R² and learn a correction in log-odds space."""
+        correction = self.slope_gate(latents[:, 0].float().mean(dim=1, keepdim=True))
+        return torch.sigmoid(torch.logit(r2, eps=0.01) + correction)
+
     @staticmethod
     def _normalize(
         series: torch.Tensor,
         context: torch.Tensor,
         series_covar: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, Standardizer, torch.Tensor]:
-        """Standardize target history and covariates in FP32 and compute context OLS slope."""
+    ) -> tuple[torch.Tensor, torch.Tensor | None, Standardizer, tuple[torch.Tensor, torch.Tensor]]:
+        """Standardize target history and covariates in FP32 and estimate the trend and its R²."""
         with torch.no_grad(), torch.amp.autocast(device_type=series.device.type, enabled=False):
             series_f = series.float()
             scaler = Standardizer.fit(series_f)
             normalized = scaler.normalize(series_f)
-            slope_std = ols_slope(normalized, context.float())
+            trend = ols_trend(normalized, context.float())
             covars = (
                 normalize_covariates(series_covar.float(), series.size(1))
                 if series_covar is not None and series_covar.size(1)
                 else None
             )
-        return normalized, covars, scaler, slope_std
+        return normalized, covars, scaler, trend
 
     @staticmethod
     def _align(series, series_covar, horizon):

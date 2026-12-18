@@ -363,3 +363,25 @@ def test_observation_masks_are_independent_across_channels(model):
         series_covar=data.covariates,
     )
     torch.testing.assert_close(actual, pred)
+
+
+def test_trend_gate_starts_at_r2_and_can_adjust(model):
+    t = torch.arange(5.0).view(1, 5, 1).expand(5, -1, -1)
+    x = torch.tensor([
+        [8, 6, torch.nan, 2, 0],
+        [0, 1, 0, 1, 0],
+        [2, 2, 2, 2, 2],
+        [torch.nan, 1, torch.nan, torch.nan, torch.nan],
+        [0, 0, 0, 0, 1],
+    ]).unsqueeze(-1)
+    _, _, _, (slope, r2) = model._normalize(x, t, None)
+    torch.testing.assert_close(r2.flatten(), torch.tensor([1., 0., 0., 0., 0.5]))
+    assert slope[0].item() < 0 and not slope[1:4].any()
+    latents = torch.randn(5, 2, 12, model.cfg.d_model)
+    gate = model._trend_gate(latents, r2)
+    torch.testing.assert_close(gate, r2.clamp(0.01, 0.99))
+    gate.sum().backward()
+    assert model.slope_gate[-1].weight.grad.abs().max() > 0
+    with torch.no_grad():
+        model.slope_gate[-1].bias.fill_(1)
+    assert (model._trend_gate(latents, r2) > gate).all()

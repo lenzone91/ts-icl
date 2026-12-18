@@ -32,16 +32,19 @@ class Standardizer:
         return x * self.std + self.mean
 
 
-def ols_slope(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
-    """Compute per-series OLS slope on finite context points `(B, T, 1)`."""
-    valid = torch.isfinite(x)
+def ols_trend(x: torch.Tensor, t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return OLS slope and R² on paired finite points, each shaped (B, 1, 1)."""
+    valid = torch.isfinite(x) & torch.isfinite(t)
     t_v = t.where(valid, torch.nan)
     x_v = x.where(valid, torch.nan)
     dt = t_v - t_v.nanmean(dim=1, keepdim=True)
     dx = x_v - x_v.nanmean(dim=1, keepdim=True)
     var_t = dt.square().nanmean(dim=1, keepdim=True)
     cov = (dt * dx).nanmean(dim=1, keepdim=True)
-    return torch.where((var_t > 1e-12) & (valid.sum(dim=1, keepdim=True) >= 2), cov / var_t.clamp_min(1e-12), 0.0)
+    var_x = dx.square().nanmean(dim=1, keepdim=True)
+    slope = torch.where(var_t > 1e-12, cov / var_t.clamp_min(1e-12), 0.0)
+    r2 = torch.where(var_x > 0, slope * cov / var_x, 0.0)
+    return slope, r2.clamp(0.0, 1.0)
 
 
 def normalize_covariates(covars: torch.Tensor, history_length: int) -> torch.Tensor:
