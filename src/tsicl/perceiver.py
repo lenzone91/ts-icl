@@ -284,7 +284,22 @@ class Perceiver(nn.Module):
         scale = self.role_scale[role]
         bias = self.role_bias[role] + signature
         cells = cells * scale[:, None, :] + bias[:, None, :, None, :]
-        history = self._cache(cells, mask)
+        # Project anchor K/V once, then split target (past anchors) and covariates (all anchors).
+        b, a_total, k_ch, f_ch = cells.shape[:4]
+        kv = self.kv(cells).view(
+            b, a_total, k_ch, f_ch, 2, self.cfg.nhead, self.cfg.cell_dim // self.cfg.nhead
+        )
+        tgt_kv = kv[:, :a_past, :1].reshape(b * a_past, f_ch, 2, self.cfg.nhead, -1)
+        tgt_k, tgt_v = tgt_kv.permute(2, 0, 3, 1, 4).unbind(0)
+        target_cache = (tgt_k, tgt_v, mask[:, :a_past, :1].reshape(b * a_past, -1))
+        cov_cache = None
+        if k_ch > 1:
+            cov_kv = kv[:, :, 1:].reshape(
+                b * a_total, (k_ch - 1) * f_ch, 2, self.cfg.nhead, -1
+            )
+            cov_k, cov_v = cov_kv.permute(2, 0, 3, 1, 4).unbind(0)
+            cov_cache = (cov_k, cov_v, mask[:, :, 1:].reshape(b * a_total, -1))
+        history = (target_cache, cov_cache)
         future = None
         if has_future:
             # Unknown target never enters the future query cache. Each query sees its exact covariates.

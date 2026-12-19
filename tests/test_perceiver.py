@@ -390,21 +390,21 @@ def test_observation_masks_are_independent_across_channels(model):
     assert data.series[0, 1].isnan().all()
     masks = []
     with model.blocks[0].register_forward_pre_hook(
-        lambda _, args: masks.extend((args[1][2], args[2][2]))
+        lambda _, args: masks.extend((args[1][0][2], args[1][1][2], args[2][2]))
     ):
         pred = pipe._predict(data)
     assert pred.isfinite().all()
-    history_mask, future_mask = masks
-    # 4 past anchors + 2 future anchors = 6 total anchors across 4 channels.
-    assert history_mask.view(6, 4, -1)[:4, :, 0].T.tolist() == [
-        [True, False, True, True],
+    target_mask, cov_mask, future_mask = masks
+    # 4 past anchors for target (1 channel), 6 total anchors for 3 covariates.
+    assert target_mask.view(4, 1, -1)[:, 0, 0].tolist() == [True, False, True, True]
+    assert cov_mask.view(6, 3, -1)[:4, :, 0].T.tolist() == [
         [False, True, False, False],
         [False, False, False, False],
         [False, False, False, False],
     ]
-    # On future anchors, only the future-observed channel (channel 2) is active.
-    assert history_mask.view(6, 4, -1)[4:, 0].any().item() is False
-    assert history_mask.view(6, 4, -1)[4:, 2].any().item() is True
+    # On future anchors, only the future-observed covariate (covariate 1, i.e. channel 2) is active.
+    assert cov_mask.view(6, 3, -1)[4:, 0].any().item() is False
+    assert cov_mask.view(6, 3, -1)[4:, 1].any().item() is True
     assert future_mask.T.tolist() == [[False, False], [False, True], [False, False]]
 
     # Direct callers pass raw tensors with NaN at missing positions (no separate mask).

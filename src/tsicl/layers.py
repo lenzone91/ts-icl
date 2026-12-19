@@ -51,7 +51,7 @@ def ordered_quantiles(raw: torch.Tensor, anchor: int, spacing: float) -> torch.T
 
 
 class ICLBlock(nn.Module):
-    """Read history columns, propagate temporally, then read future covariates."""
+    """Read target and covariate columns separately, propagate temporally, then read future covariates."""
 
     def __init__(self, cfg):
         super().__init__()
@@ -59,9 +59,12 @@ class ICLBlock(nn.Module):
         self.heads = cfg.nhead
         self.dropout = cfg.dropout
         self.query = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, m))
+        self.cov_query = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, m))
         self.fut_query = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, m))
         self.null_key = nn.Parameter(torch.zeros(1, cfg.nhead, 1, m // cfg.nhead))
         self.read_out = nn.Linear(m, d, bias=False)
+        self.cov_out = nn.Linear(m, d, bias=False)
+        nn.init.normal_(self.cov_out.weight, std=0.01)
         self.temporal_norm = nn.LayerNorm(d)
         self.qkv = nn.Linear(d, 3 * d)
         self.out = nn.Linear(d, d)
@@ -98,11 +101,17 @@ class ICLBlock(nn.Module):
     def forward(self, z, history, future, valid):
         b, n, d = z.shape
         a = valid.size(1)
-        # 1. Historical anchors read their own Gabor + raw column.
-        hist_read = self.read_out(self._read(self.query(z[:, :a]), history))
-        z = torch.cat((z[:, :a] + hist_read, z[:, a:]), dim=1)
+        target_cache, cov_cache = history
+        a_past = target_cache[0].size(0) // b
+        # 1a. Past anchors read the target column alone (never diluted by K covariates).
+        tgt_read = self.read_out(self._read(self.query(z[:, :a_past]), target_cache))
+        z = torch.cat((z[:, :a_past] + tgt_read, z[:, a_past:]), dim=1)
+        # 1b. All anchors optionally read covariate columns with a zero-value null sink.
+        if cov_cache is not None:
+            cov_read = self.cov_out(self._read(self.cov_query(z[:, :a]), cov_cache))
+            z = torch.cat((z[:, :a] + cov_read, z[:, a:]), dim=1)
 
-        # 2. All timestamps attend to historical anchors alone.
+        # 2. All timestamps attend to anchors (past + future) alone.
         qkv = self.qkv(self.temporal_norm(z)).view(b, n, 3, self.heads, -1)
         q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
         update = F.scaled_dot_product_attention(
