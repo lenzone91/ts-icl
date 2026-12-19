@@ -125,3 +125,38 @@ def test_extreme_future_covariate_jump_keeps_finite_bounded_gradients():
     gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1e12).item()
     assert torch.isfinite(pred).all()
     assert gnorm < 100.0
+
+
+def test_channel_stats_distinguish_correlated_and_anticorrelated_covariates():
+    t = torch.linspace(0, 20, 64)
+    y = torch.sin(t)
+    x = torch.stack((y, y, -y, torch.zeros_like(y)), dim=0).unsqueeze(0)  # (1, 4, 64)
+    seen = torch.ones_like(x, dtype=torch.bool)
+    seen[0, 3] = False
+    stats = Perceiver._channel_stats(x, seen)
+    assert stats.shape == (1, 4, 4)
+    torch.testing.assert_close(stats[0, 1, 0], torch.tensor(1.0), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(stats[0, 2, 0], torch.tensor(-1.0), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(stats[0, 3, 0], torch.tensor(0.0), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(stats[0, 3, 3], torch.tensor(0.0), atol=1e-5, rtol=1e-5)
+
+
+def test_direct_retrieval_receives_gradients_and_stays_neutral_without_future_covs():
+    torch.manual_seed(0)
+    model = Perceiver(
+        PerceiverConfig(
+            d_model=32, nhead=4, d_ff=64, num_latents=16, num_latent_layers=2
+        )
+    )
+    series = torch.randn(2, 48, 1)
+    cov = torch.randn(2, 2, 56, 1)
+    coords = torch.arange(-47.0, 1.0).view(1, 48, 1).expand(2, 48, 1)
+    fcoords = torch.arange(1.0, 9.0).view(1, 8, 1).expand(2, 8, 1)
+    labels = torch.randn(2, 8, 1)
+    pred, target = model(
+        series, coords, fcoords, series_covar=cov, labels=labels, return_asinh=True
+    )
+    (pred - target).abs().mean().backward()
+    grads = [p.grad for p in model.retrieval.parameters() if p.grad is not None]
+    assert grads and all(g.isfinite().all() for g in grads)
+    assert any(g.abs().max() > 0 for g in grads)

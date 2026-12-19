@@ -120,3 +120,71 @@ class ICLBlock(nn.Module):
             z = torch.cat((z[:, :a], z[:, a:] + fut_read), dim=1)
 
         return z + self.ff(self.ff_norm(z))
+
+
+class DirectCovariateRetrieval(nn.Module):
+    """Match future covariate profiles directly against all T past steps to retrieve target values."""
+
+    def __init__(self, d_model: int, cell_dim: int, nhead: int, dropout: float = 0.0) -> None:
+        super().__init__()
+        self.heads = nhead
+        self.dropout = dropout
+        self.cov_val = nn.Sequential(
+            nn.Linear(1, cell_dim), nn.GELU(), nn.Linear(cell_dim, cell_dim)
+        )
+        self.q_proj = nn.Linear(cell_dim, cell_dim)
+        self.z_norm = nn.LayerNorm(d_model)
+        self.z_proj = nn.Linear(d_model, cell_dim, bias=False)
+        self.k_proj = nn.Linear(cell_dim, cell_dim)
+        self.v_proj = nn.Sequential(
+            nn.Linear(1, cell_dim), nn.GELU(), nn.Linear(cell_dim, cell_dim)
+        )
+        self.null_key = nn.Parameter(torch.zeros(1, nhead, 1, cell_dim // nhead))
+        self.out_proj = nn.Linear(cell_dim, d_model, bias=False)
+        nn.init.normal_(self.out_proj.weight, std=0.01)
+
+    def forward(
+        self,
+        z_fut: torch.Tensor,
+        x_target_past: torch.Tensor,
+        seen_target_past: torch.Tensor,
+        x_cov: torch.Tensor,
+        seen_cov: torch.Tensor,
+        cov_signature: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return (B, H, D) retrieved target features; zero where no future covariates exist."""
+        b, h, _ = z_fut.shape
+        t = x_target_past.size(1)
+        # Aggregate observed covariates per timestamp with their enriched signatures (permutation-invariant).
+        tok = self.cov_val(x_cov) + cov_signature[:, :, None, :]  # (B, K-1, T+H, m)
+        mask_f = seen_cov.unsqueeze(-1).to(tok.dtype)
+        count = seen_cov.sum(dim=1, keepdim=False).clamp_min(1).unsqueeze(-1).to(tok.dtype)
+        c_all = (tok * mask_f).sum(dim=1) / count  # (B, T+H, m)
+        c_past, c_fut = c_all[:, :t], c_all[:, t:]
+
+        has_past_cov = seen_cov[:, :, :t].any(dim=1)
+        has_fut_cov = seen_cov[:, :, t:].any(dim=1)
+        past_valid = seen_target_past & has_past_cov  # (B, T)
+
+        q = (self.q_proj(c_fut) + self.z_proj(self.z_norm(z_fut))).view(
+            b, h, self.heads, -1
+        ).transpose(1, 2)
+        k = self.k_proj(c_past).view(b, t, self.heads, -1).transpose(1, 2)
+        v = self.v_proj(x_target_past).view(b, t, self.heads, -1).transpose(1, 2)
+
+        null_k = self.null_key.to(k.dtype).expand(b, -1, -1, -1)
+        null_v = torch.zeros_like(null_k)
+        full_k = torch.cat((null_k, k), dim=2)
+        full_v = torch.cat((null_v, v), dim=2)
+        full_mask = torch.cat((past_valid.new_ones(b, 1), past_valid), dim=1)
+
+        read = F.scaled_dot_product_attention(
+            q,
+            full_k,
+            full_v,
+            attn_mask=full_mask[:, None, None],
+            dropout_p=self.dropout if self.training else 0.0,
+        )
+        out = read.transpose(1, 2).reshape(b, h, -1)
+        out = out.masked_fill(~has_fut_cov.unsqueeze(-1), 0)
+        return self.out_proj(out)

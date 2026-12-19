@@ -60,7 +60,7 @@ def test_model_training_and_fusion_gradients():
             model.gabor[0].weight,
             model.role_scale,
             model.role_bias,
-            model.latent,
+            model.anchor_type,
         ]
     )
     for weight in weights:

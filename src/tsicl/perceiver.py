@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
-from .layers import ICLBlock, ordered_quantiles
+from .layers import DirectCovariateRetrieval, ICLBlock, ordered_quantiles
 from .normalization import Standardizer, normalize_covariates
 from .temporal import HarmonicDecoder, ScalarGabor, TimeGrid
 
@@ -88,14 +88,16 @@ class Perceiver(nn.Module):
         self.gabor = nn.Sequential(nn.Linear(3, m), nn.GELU(), nn.Linear(m, m))
         self.freq = nn.Linear(1, m)
         self.raw_type = nn.Parameter(torch.randn(m) * 0.02)
-        self.signature = nn.Sequential(nn.Linear(m, m), nn.GELU(), nn.Linear(m, m))
+        self.signature = nn.Sequential(nn.Linear(m + 4, m), nn.GELU(), nn.Linear(m, m))
         self.role_scale = nn.Parameter(torch.ones(2, m))
         self.role_bias = nn.Parameter(torch.randn(2, m) * 0.02)
         self.kv = nn.Linear(m, 2 * m)
-        self.latent = nn.Parameter(torch.randn(d) * 0.02)
+        # Distinct learned base embeddings for past anchors (0), future anchors (1), and queries (2).
+        self.anchor_type = nn.Parameter(torch.randn(3, d) * 0.02)
         self.time = nn.Linear(2 + 2 * cfg.num_frequencies, d)
         self.blocks = nn.ModuleList(ICLBlock(cfg) for _ in range(cfg.num_latent_layers))
         self.harmonic = HarmonicDecoder(d, self.bank.periods, cfg.memory_cycles)
+        self.retrieval = DirectCovariateRetrieval(d, m, cfg.nhead, cfg.dropout)
         self.out_ln = nn.LayerNorm(d)
         self.head = nn.Sequential(
             nn.Linear(d, d * 2),
@@ -144,7 +146,7 @@ class Perceiver(nn.Module):
             if series_covar is not None and series_covar.size(1):
                 cov = normalize_covariates(series_covar.float(), length)
             x, seen = self._align(target, cov, queries.size(1))
-        history, future, valid, anchor_times, a_past, cutoff_spec = self._memory(
+        history, future, valid, anchor_times, a_past, cutoff_spec, signature = self._memory(
             x, seen, context, queries
         )
         steps = torch.cat((anchor_times, queries), 1)
@@ -159,7 +161,18 @@ class Perceiver(nn.Module):
             ),
             -1,
         )
-        z = self.latent + self.time(features)
+        a_total = valid.size(1)
+        a_fut = a_total - a_past
+        h = queries.size(1)
+        base = torch.cat(
+            (
+                self.anchor_type[0].expand(a_past, -1),
+                self.anchor_type[1].expand(a_fut, -1),
+                self.anchor_type[2].expand(h, -1),
+            ),
+            dim=0,
+        )
+        z = base + self.time(features)
         for block in self.blocks:
             if (
                 self.training
@@ -175,11 +188,20 @@ class Perceiver(nn.Module):
         last_target = x[
             torch.arange(x.size(0), device=x.device), 0, last_idx
         ].unsqueeze(1)
-        a_total = valid.size(1)
         harm_scalar, harm_feat = self.harmonic(
             self.out_ln(z[:, a_past - 1]), cutoff_spec[0], cutoff_spec[1], queries
         )
-        logits = self.head(self.out_ln(z[:, a_total:] + harm_feat))
+        z_fut = z[:, a_total:] + harm_feat
+        if future is not None:
+            z_fut = z_fut + self.retrieval(
+                z[:, a_total:],
+                x[:, 0, :length],
+                seen[:, 0, :length],
+                x[:, 1:],
+                seen[:, 1:],
+                signature[:, 1:],
+            )
+        logits = self.head(self.out_ln(z_fut))
         pred = (
             last_target.float()
             + harm_scalar
@@ -248,14 +270,16 @@ class Perceiver(nn.Module):
                 (mask[:, :a_past], mask[:, a_past:] & has_fut_obs[:, None, :, None]),
                 dim=1,
             )
-        # Pool only observed historical cells, separately for every sample and channel.
+        # Pool only observed historical cells, separately for every sample and channel,
+        # and enrich with causal target-channel correlations (lags 0, 1, 24) + obs fraction.
         hist_cells = cells[:, :a_past]
         hist_mask = mask[:, :a_past]
         total = hist_cells.masked_fill(~hist_mask[..., None], 0).sum(
             (1, 3), dtype=torch.float32
         )
         pooled = total / hist_mask.sum((1, 3)).clamp_min(1)[..., None]
-        signature = self.signature(pooled)
+        corr_stats = self._channel_stats(x[:, :, :length, 0], seen[:, :, :length])
+        signature = self.signature(torch.cat((pooled.to(cells.dtype), corr_stats.to(cells.dtype)), dim=-1))
         role = torch.arange(x.size(1), device=x.device).clamp_max(1)
         scale = self.role_scale[role]
         bias = self.role_bias[role] + signature
@@ -268,7 +292,43 @@ class Perceiver(nn.Module):
             tokens = (self.raw(values) + self.raw_type) * scale[1:] + bias[:, None, 1:]
             future = self._cache(tokens, seen[:, 1:, length:].transpose(1, 2))
         cutoff_spec = (moments[:, a_past - 1, 0], valid[:, a_past - 1, 0])
-        return history, future, mask.any((2, 3)), full_time[:, ends], a_past, cutoff_spec
+        return (
+            history,
+            future,
+            mask.any((2, 3)),
+            full_time[:, ends],
+            a_past,
+            cutoff_spec,
+            signature,
+        )
+
+    @staticmethod
+    def _channel_stats(x_hist: torch.Tensor, seen_hist: torch.Tensor) -> torch.Tensor:
+        """Compute causal target-to-channel correlations at lags (0, 1, 24) and observed fraction."""
+        with torch.autocast(x_hist.device.type, enabled=False):
+            xf = x_hist.float()
+            t = xf.size(2)
+            y = xf[:, :1]  # (B, 1, T)
+            sy = seen_hist[:, :1]
+            corrs = []
+            for lag in (0, 1, 24):
+                if t > lag:
+                    y_s = y[:, :, lag:]
+                    x_s = xf[:, :, : t - lag]
+                    both = (sy[:, :, lag:] & seen_hist[:, :, : t - lag]).float()
+                    n = both.sum(dim=2, keepdim=True).clamp_min(1.0)
+                    ym = (y_s * both).sum(dim=2, keepdim=True) / n
+                    xm = (x_s * both).sum(dim=2, keepdim=True) / n
+                    dy = (y_s - ym) * both
+                    dx = (x_s - xm) * both
+                    num = (dy * dx).sum(dim=2)
+                    den = (dy.square().sum(dim=2) * dx.square().sum(dim=2)).sqrt()
+                    corr = torch.where(den > 1e-6, num / den.clamp_min(1e-6), 0.0)
+                else:
+                    corr = xf.new_zeros(xf.shape[:2])
+                corrs.append(corr.clamp(-1.0, 1.0))
+            obs_frac = seen_hist.float().mean(dim=2)
+            return torch.stack((*corrs, obs_frac), dim=-1)
 
     @staticmethod
     def _align(series, series_covar, horizon):
