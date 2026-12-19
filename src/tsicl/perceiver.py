@@ -11,7 +11,7 @@ from torch.utils.checkpoint import checkpoint
 
 from .layers import ICLBlock, ordered_quantiles
 from .normalization import Standardizer, normalize_covariates
-from .temporal import ScalarGabor, TimeGrid
+from .temporal import HarmonicDecoder, ScalarGabor, TimeGrid
 
 
 @dataclass
@@ -22,6 +22,7 @@ class PerceiverConfig:
     nhead: int = 8
     d_ff: int = 1280
     num_latents: int = 128
+    num_future_latents: int = 32
     num_latent_layers: int = 4
     dropout: float = 0.0
     start_quantile: float = 0.01
@@ -39,6 +40,7 @@ class PerceiverConfig:
         if (
             min(
                 self.num_latents,
+                self.num_future_latents,
                 self.num_latent_layers,
                 self.d_model,
                 self.nhead,
@@ -93,12 +95,15 @@ class Perceiver(nn.Module):
         self.latent = nn.Parameter(torch.randn(d) * 0.02)
         self.time = nn.Linear(2 + 2 * cfg.num_frequencies, d)
         self.blocks = nn.ModuleList(ICLBlock(cfg) for _ in range(cfg.num_latent_layers))
+        self.harmonic = HarmonicDecoder(d, self.bank.periods, cfg.memory_cycles)
         self.out_ln = nn.LayerNorm(d)
         self.head = nn.Sequential(
             nn.Linear(d, d * 2),
             nn.GELU(),
             nn.Linear(d * 2, cfg.nb_quantiles),
         )
+        nn.init.normal_(self.head[-1].weight, std=0.01)
+        nn.init.zeros_(self.head[-1].bias)
         self.start_quantile = cfg.start_quantile
         self.end_quantile = cfg.end_quantile
         self.nb_quantiles = cfg.nb_quantiles
@@ -139,9 +144,11 @@ class Perceiver(nn.Module):
             if series_covar is not None and series_covar.size(1):
                 cov = normalize_covariates(series_covar.float(), length)
             x, seen = self._align(target, cov, queries.size(1))
-        history, future, valid, ends = self._memory(x, seen, context)
-        steps = torch.cat((context[:, ends], queries), 1)
-        # Shared time basis for the history and queries, in the same frame as the filters.
+        history, future, valid, anchor_times, a_past, cutoff_spec = self._memory(
+            x, seen, context, queries
+        )
+        steps = torch.cat((anchor_times, queries), 1)
+        # Shared time basis for all anchors (past + future) and queries.
         angle = steps * (2 * math.pi / self.bank.periods)
         features = torch.cat(
             (
@@ -163,8 +170,21 @@ class Perceiver(nn.Module):
             else:
                 z = block(z, history, future, valid)
 
-        logits = self.head(self.out_ln(z[:, ends.numel() :]))
-        pred = ordered_quantiles(logits, self.quantile_anchor, self.gap_scale)
+        index = torch.arange(1, length + 1, device=x.device)
+        last_idx = (seen[:, 0, :length] * index).amax(dim=-1).sub(1).clamp_min(0)
+        last_target = x[
+            torch.arange(x.size(0), device=x.device), 0, last_idx
+        ].unsqueeze(1)
+        a_total = valid.size(1)
+        harm_scalar, harm_feat = self.harmonic(
+            self.out_ln(z[:, a_past - 1]), cutoff_spec[0], cutoff_spec[1], queries
+        )
+        logits = self.head(self.out_ln(z[:, a_total:] + harm_feat))
+        pred = (
+            last_target.float()
+            + harm_scalar
+            + ordered_quantiles(logits, self.quantile_anchor, self.gap_scale)
+        )
         if labels is not None:
             normalized = scaler.normalize(labels.float())
             if return_asinh:
@@ -181,19 +201,60 @@ class Perceiver(nn.Module):
         key, value = kv.permute(2, 0, 3, 1, 4).unbind(0)
         return key, value, mask.reshape(b * n, -1)
 
-    def _memory(self, x, seen, context):
-        """Embed each variable, pool its historical signature, then stack variables vertically."""
+    def _memory(self, x, seen, context, queries):
+        """Embed past+future Gabor Laplace anchors, pool historical signatures, and cache K/V."""
         length = context.size(1)
+        has_future = x.size(2) > length and queries.size(1) > 0
+        edges_past = ScalarGabor._anchor_edges(length, self.cfg.num_latents, x.device)
+        a_past = edges_past.numel() - 1
+        if has_future:
+            # Sort future queries chronologically so future anchors are invariant to query order.
+            order = queries[..., 0].argsort(dim=1, stable=True)
+            q_sorted = queries.gather(1, order.unsqueeze(-1))
+            idx_k = order[:, None, :].expand(-1, x.size(1), -1)
+            x_fut_sorted = x[:, :, length:].gather(2, idx_k.unsqueeze(-1))
+            seen_fut_sorted = seen[:, :, length:].gather(2, idx_k)
+            full_x = torch.cat((x[:, :, :length], x_fut_sorted), dim=2)
+            full_seen = torch.cat((seen[:, :, :length], seen_fut_sorted), dim=2)
+            full_time = torch.cat((context, q_sorted), dim=1)
+            edges_fut = length + ScalarGabor._future_anchor_edges(
+                queries.size(1), self.cfg.num_future_latents, x.device
+            )
+            edges = torch.cat((edges_past, edges_fut[1:]))
+        else:
+            full_x = x[:, :, :length]
+            full_seen = seen[:, :, :length]
+            full_time = context
+            edges = edges_past
+
         moments, valid, ends = self.bank(
-            x[:, :, :length, 0], seen[:, :, :length], context, self.cfg.num_latents
+            full_x[..., 0],
+            full_seen,
+            full_time,
+            self.cfg.num_latents,
+            bidirectional=True,
+            edges=edges,
         )
         spec = self.gabor(moments) + self.freq(self.bank.periods.log()[:, None] / 8)
-        raw = self.raw(x[:, :, ends].transpose(1, 2)) + self.raw_type
+        raw = self.raw(full_x[:, :, ends].transpose(1, 2)) + self.raw_type
         cells = torch.cat((raw.unsqueeze(3), spec), 3)
-        mask = torch.cat((seen[:, :, ends].transpose(1, 2).unsqueeze(3), valid), 3)
+        mask = torch.cat(
+            (full_seen[:, :, ends].transpose(1, 2).unsqueeze(3), valid), 3
+        )
+        if has_future:
+            # Future anchors only carry channels actually observed in the future (never the target).
+            has_fut_obs = seen[:, :, length:].any(dim=2)
+            mask = torch.cat(
+                (mask[:, :a_past], mask[:, a_past:] & has_fut_obs[:, None, :, None]),
+                dim=1,
+            )
         # Pool only observed historical cells, separately for every sample and channel.
-        total = cells.masked_fill(~mask[..., None], 0).sum((1, 3), dtype=torch.float32)
-        pooled = total / mask.sum((1, 3)).clamp_min(1)[..., None]
+        hist_cells = cells[:, :a_past]
+        hist_mask = mask[:, :a_past]
+        total = hist_cells.masked_fill(~hist_mask[..., None], 0).sum(
+            (1, 3), dtype=torch.float32
+        )
+        pooled = total / hist_mask.sum((1, 3)).clamp_min(1)[..., None]
         signature = self.signature(pooled)
         role = torch.arange(x.size(1), device=x.device).clamp_max(1)
         scale = self.role_scale[role]
@@ -201,12 +262,13 @@ class Perceiver(nn.Module):
         cells = cells * scale[:, None, :] + bias[:, None, :, None, :]
         history = self._cache(cells, mask)
         future = None
-        if x.size(2) > length:
-            # Unknown target never enters the future cache. Each query sees only its own covariates.
+        if has_future:
+            # Unknown target never enters the future query cache. Each query sees its exact covariates.
             values = x[:, 1:, length:].transpose(1, 2)
             tokens = (self.raw(values) + self.raw_type) * scale[1:] + bias[:, None, 1:]
             future = self._cache(tokens, seen[:, 1:, length:].transpose(1, 2))
-        return history, future, mask.any((2, 3)), ends
+        cutoff_spec = (moments[:, a_past - 1, 0], valid[:, a_past - 1, 0])
+        return history, future, mask.any((2, 3)), full_time[:, ends], a_past, cutoff_spec
 
     @staticmethod
     def _align(series, series_covar, horizon):
@@ -227,5 +289,5 @@ class Perceiver(nn.Module):
             channels = torch.cat((channels, series_covar), dim=1)
 
         observed = torch.isfinite(channels[..., 0])
-        x = channels.masked_fill(~observed.unsqueeze(-1), 0)
+        x = torch.asinh(channels.masked_fill(~observed.unsqueeze(-1), 0))
         return x, observed

@@ -118,50 +118,143 @@ class ScalarGabor(nn.Module):
         return torch.cat((torch.ones_like(t_step[:, :1]), dt), dim=1)
 
     @staticmethod
+    def _quadrature_dt_right(t_step: torch.Tensor) -> torch.Tensor:
+        """Use succeeding intervals, with one median step for the last observation."""
+        dt = t_step.diff(dim=1).abs().clamp_min(1e-4)
+        return torch.cat((dt, torch.ones_like(t_step[:, -1:])), dim=1)
+
+    @staticmethod
     def _exponential_weights(
         offset: torch.Tensor, dt: torch.Tensor, tau: torch.Tensor
     ) -> torch.Tensor:
-        """Integrate the exponential envelope over each preceding interval, keeping phase at its endpoint."""
+        """Integrate the exponential envelope over each interval, keeping phase at its endpoint."""
         duration = -tau * torch.expm1(-dt / tau)
         return (offset / tau).clamp_max(0).exp() * duration
 
-    def forward(self, x, seen, time, count):
+    def forward(
+        self,
+        x,
+        seen,
+        time,
+        count,
+        *,
+        bidirectional: bool = False,
+        edges: torch.Tensor | None = None,
+    ):
         """Return (B,A,K,F,3) moments, validity and anchor indices, in FP32."""
         with torch.autocast(x.device.type, enabled=False):
-            return self._project(x.float(), seen, time.float(), count)
+            return self._project(
+                x.float(),
+                seen,
+                time.float(),
+                count,
+                bidirectional=bidirectional,
+                edges=edges,
+            )
 
-    def _project(self, x, seen, time, count):
-        b, k, length = x.shape
+    @staticmethod
+    def _anchor_edges(length: int, count: int, device: torch.device) -> torch.Tensor:
+        """Place denser anchors near the cutoff and wider blocks in the distant past."""
         a = min(count, length)
-        # Disjoint blocks of floor/ceil(T/A) observations, including the cutoff.
-        edges = torch.arange(a + 1, device=x.device) * length // a
+        if a == length:
+            return torch.arange(a + 1, device=device)
+        u = torch.linspace(0.0, 1.0, a + 1, device=device, dtype=torch.float64)
+        extra = ((1.0 - (1.0 - u).square()) * (length - a)).round().long()
+        return torch.arange(a + 1, device=device) + extra
+
+    @staticmethod
+    def _future_anchor_edges(
+        length: int, count: int, device: torch.device
+    ) -> torch.Tensor:
+        """Place denser future anchors near the cutoff and wider blocks farther ahead."""
+        a = min(count, length)
+        if a == length:
+            return torch.arange(a + 1, device=device)
+        u = torch.linspace(0.0, 1.0, a + 1, device=device, dtype=torch.float64)
+        extra = (u.square() * (length - a)).round().long()
+        return torch.arange(a + 1, device=device) + extra
+
+    def _project(
+        self,
+        x,
+        seen,
+        time,
+        count,
+        *,
+        bidirectional: bool = False,
+        edges: torch.Tensor | None = None,
+    ):
+        b, k, length = x.shape
+        if edges is None:
+            edges = self._anchor_edges(length, count, x.device)
+        a = edges.numel() - 1
+        starts_idx = edges[:-1]
         ends = edges[1:] - 1
-        idx = edges[:-1, None] + torch.arange(math.ceil(length / a), device=x.device)
+        max_span = int(edges.diff().max().item())
+        idx = starts_idx[:, None] + torch.arange(max_span, device=x.device)
         valid = idx <= ends[:, None]
         idx = idx.clamp_max(length - 1)
         anchors = time[:, ends]
         tau = self.periods * self.cycles
         phase = time * (2 * math.pi / self.periods)
-        dt = self._quadrature_dt(time)
-        weights = self._exponential_weights(
-            time[:, idx] - anchors.unsqueeze(2), dt[:, idx], tau
-        )
-        weights = weights * valid[..., None]
-        basis = torch.cat(
-            (weights, weights * phase.cos()[:, idx], weights * phase.sin()[:, idx]), -1
-        )
-        # Same basis for every variable. Accumulate mass, cos, sin for masks and values.
+        cos_idx = phase.cos()[:, idx]
+        sin_idx = phase.sin()[:, idx]
         samples = torch.cat((seen.float(), x.masked_fill(~seen, 0)), 1)
-        local = samples[:, :, idx].transpose(1, 2) @ basis
-        sums = local.view(b, a, 2 * k, 3, -1)
+        block_samples = samples[:, :, idx].transpose(1, 2)
 
-        # Parallel prefix: at each round merge the preceding span, decayed to this anchor.
+        dt_left = self._quadrature_dt(time)
+        w_left = (
+            self._exponential_weights(
+                time[:, idx] - anchors.unsqueeze(2), dt_left[:, idx], tau
+            )
+            * valid[..., None]
+        )
+        basis_left = torch.cat((w_left, w_left * cos_idx, w_left * sin_idx), -1)
+        left_sums = (block_samples @ basis_left).view(b, a, 2 * k, 3, -1)
+
+        # Parallel prefix: merge preceding spans decayed to each anchor.
         span = 1
         while span < a:
-            decay = ((anchors[:, :-span] - anchors[:, span:]) / tau).exp()
-            tail = sums[:, span:] + sums[:, :-span] * decay[:, :, None, None, :]
-            sums = torch.cat((sums[:, :span], tail), 1)
+            decay = ((anchors[:, :-span] - anchors[:, span:]) / tau).clamp_max(0).exp()
+            tail = left_sums[:, span:] + left_sums[:, :-span] * decay[:, :, None, None, :]
+            left_sums = torch.cat((left_sums[:, :span], tail), 1)
             span *= 2
+
+        if bidirectional and a > 1:
+            block_starts = time[:, starts_idx]
+            dt_right = self._quadrature_dt_right(time)
+            w_right = (
+                self._exponential_weights(
+                    block_starts.unsqueeze(2) - time[:, idx], dt_right[:, idx], tau
+                )
+                * valid[..., None]
+            )
+            basis_right = torch.cat((w_right, w_right * cos_idx, w_right * sin_idx), -1)
+            right_sums = (block_samples @ basis_right).view(b, a, 2 * k, 3, -1)
+
+            # Parallel suffix: merge succeeding spans decayed back to each block start.
+            span = 1
+            while span < a:
+                decay = (
+                    ((block_starts[:, :-span] - block_starts[:, span:]) / tau)
+                    .clamp_max(0)
+                    .exp()
+                )
+                head = (
+                    right_sums[:, :-span]
+                    + right_sums[:, span:] * decay[:, :, None, None, :]
+                )
+                right_sums = torch.cat((head, right_sums[:, -span:]), 1)
+                span *= 2
+
+            gap_decay = (
+                ((anchors[:, :-1] - block_starts[:, 1:]) / tau).clamp_max(0).exp()
+            )
+            shifted_right = right_sums[:, 1:] * gap_decay[:, :, None, None, :]
+            sums = torch.cat((left_sums[:, :-1] + shifted_right, left_sums[:, -1:]), 1)
+        else:
+            sums = left_sums
+
         mask_sums, value_sums = sums.chunk(2, 2)
         mass, cos, sin = mask_sums.unbind(3)
         total, xc, xs = value_sums.unbind(3)
@@ -171,3 +264,54 @@ class ScalarGabor(nn.Module):
             (2 * (xc - mu * cos) / denom, 2 * (xs - mu * sin) / denom, mu), -1
         )
         return cells, mass > 1e-12, ends
+
+
+class HarmonicDecoder(nn.Module):
+    """Synthesize gated, damped target harmonics at query times from cutoff Gabor moments."""
+
+    def __init__(self, d_model: int, periods: torch.Tensor, cycles: float) -> None:
+        super().__init__()
+        f = periods.numel()
+        omega = 2 * math.pi / periods
+        gaps = omega.diff().abs()
+        max_dw = 0.5 * torch.cat(
+            (gaps[:1], torch.minimum(gaps[:-1], gaps[1:]), gaps[-1:])
+        )
+        self.register_buffer("omega", omega)
+        self.register_buffer("tau", (periods * cycles).clamp_min(1.0))
+        self.register_buffer("max_dw", max_dw)
+        self.mod = nn.Linear(d_model, 3 * f)
+        nn.init.zeros_(self.mod.weight)
+        nn.init.zeros_(self.mod.bias)
+        self.mod.bias.data[:f].fill_(-3.0)
+        self.to_latent = nn.Linear(f, d_model, bias=False)
+        nn.init.normal_(self.to_latent.weight, std=0.01)
+
+    def forward(
+        self,
+        cutoff_latent: torch.Tensor,
+        cutoff_moments: torch.Tensor,
+        cutoff_valid: torch.Tensor,
+        queries: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return (scalar_residual (B,H,1), latent_features (B,H,D))."""
+        with torch.autocast(cutoff_latent.device.type, enabled=False):
+            gate_raw, decay_raw, dw_raw = self.mod(cutoff_latent.float()).chunk(
+                3, dim=-1
+            )
+            gate = 1.5 * torch.sigmoid(gate_raw) * cutoff_valid.float()
+            decay = 2.0 * torch.sigmoid(decay_raw)
+            omega_eff = self.omega + torch.tanh(dw_raw) * self.max_dw
+            t_q = queries.float()
+            env = (
+                (-(t_q.clamp_min(0.0) / self.tau) * decay[:, None, :])
+                .clamp_min(-30.0)
+                .exp()
+            )
+            angle = t_q * omega_eff[:, None, :]
+            c = cutoff_moments[..., 0].float()[:, None, :]
+            s = cutoff_moments[..., 1].float()[:, None, :]
+            comp = gate[:, None, :] * env * (c * angle.cos() + s * angle.sin())
+            scalar = comp.sum(dim=-1, keepdim=True)
+        features = self.to_latent(comp.to(cutoff_latent.dtype))
+        return scalar, features

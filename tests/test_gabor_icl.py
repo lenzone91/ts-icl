@@ -102,3 +102,26 @@ def test_perceiver_forward_handles_raw_scale_and_offset():
     assert (out.diff(dim=-1) >= 0).all()
     # Predictions should be back in raw units around the 10_000 offset.
     assert out.mean().item() > 5_000.0
+
+
+def test_extreme_future_covariate_jump_keeps_finite_bounded_gradients():
+    torch.manual_seed(0)
+    model = Perceiver(
+        PerceiverConfig(
+            d_model=32, nhead=4, d_ff=64, num_latents=16, num_latent_layers=2
+        )
+    )
+    series = torch.randn(2, 64, 1)
+    cov = torch.zeros(2, 2, 80, 1)
+    cov[:, 0, :64] = torch.randn(2, 64, 1) * 2e-6
+    cov[:, 0, 64:] = 1e4
+    coords = torch.arange(-63.0, 1.0).view(1, 64, 1).expand(2, 64, 1)
+    fcoords = torch.arange(1.0, 17.0).view(1, 16, 1).expand(2, 16, 1)
+    labels = torch.randn(2, 16, 1)
+    pred, target = model(
+        series, coords, fcoords, series_covar=cov, labels=labels, return_asinh=True
+    )
+    (pred - target).abs().mean().backward()
+    gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1e12).item()
+    assert torch.isfinite(pred).all()
+    assert gnorm < 100.0

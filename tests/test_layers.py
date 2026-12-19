@@ -24,8 +24,10 @@ def test_cache_shared_across_blocks_and_query_permutation():
     torch.testing.assert_close(
         out, model(x, t, q.flip(1), series_covar=shuffled).flip(1)
     )
+    # Without future covariates, each query stays strictly independent of other queries.
+    out_past = model(x, t, q, series_covar=cov[:, :, :23])
     torch.testing.assert_close(
-        out[:, :1], model(x, t, q[:, :1], series_covar=cov[:, :, :24])
+        out_past[:, :1], model(x, t, q[:, :1], series_covar=cov[:, :, :23])
     )
 
 

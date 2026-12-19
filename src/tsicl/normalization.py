@@ -33,8 +33,8 @@ class Standardizer:
 
 
 def normalize_covariates(covars: torch.Tensor, history_length: int) -> torch.Tensor:
-    """Use history alone. With no history, compress each known value independently."""
+    """Use history alone; future-only channels keep their raw scale before asinh compression."""
     history = covars[:, :, :history_length]
     stats = Standardizer.fit(history, dim=2, eps=1e-7)
     has_past = torch.isfinite(history).any(dim=2, keepdim=True)
-    return torch.where(has_past, stats.normalize(covars), covars.asinh())
+    return torch.where(has_past, stats.normalize(covars), covars)

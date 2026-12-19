@@ -84,3 +84,72 @@ def test_scalar_scan_matches_direct_causal_integrals(length, count):
             -1,
         )
         torch.testing.assert_close(actual[:, i], ref.float(), atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.parametrize("length,count", [(1, 8), (13, 20), (31, 7), (128, 16)])
+def test_scalar_scan_laplace_matches_direct_integrals(length, count):
+    from tsicl.temporal import ScalarGabor
+
+    torch.manual_seed(7)
+    bank = ScalarGabor(12, 4)
+    t = torch.rand(2, length, 1).cumsum(1)
+    t = t - t[:, -1:]
+    x = torch.randn(2, 3, length)
+    seen = x > -0.5
+    seen[0, 1] = False
+    actual, valid, ends = bank(x, seen, t, count, bidirectional=True)
+    tau = bank.periods.double() * 4
+    dt_l = bank._quadrature_dt(t).double()
+    dt_r = bank._quadrature_dt_right(t).double()
+    phase = t.double() * 2 * torch.pi / bank.periods.double()
+    for i, end in enumerate(ends):
+        t_a = t[:, end : end + 1].double()
+        w_l = ((t.double() - t_a) / tau).clamp_max(0).exp() * (-tau * torch.expm1(-dt_l / tau))
+        w_l[:, end + 1 :] = 0
+        w_r = ((t_a - t.double()) / tau).clamp_max(0).exp() * (-tau * torch.expm1(-dt_r / tau))
+        w_r[:, : end + 1] = 0
+        w = (w_l + w_r)[:, None] * seen[..., None]
+        torch.testing.assert_close(valid[:, i], w.sum(2) > 1e-12)
+        w = w / w.sum(2, keepdim=True).clamp_min(1e-12)
+        mu = (w * x[..., None]).sum(2)
+        centered = 2 * w * (x[..., None] - mu.unsqueeze(2))
+        ref = torch.stack(
+            (
+                (centered * phase.cos()[:, None]).sum(2),
+                (centered * phase.sin()[:, None]).sum(2),
+                mu,
+            ),
+            -1,
+        )
+        torch.testing.assert_close(actual[:, i], ref.float(), atol=2e-5, rtol=2e-5)
+
+
+def test_anchors_are_denser_near_cutoff():
+    from tsicl.temporal import ScalarGabor
+
+    edges = ScalarGabor._anchor_edges(4096, 128, torch.device("cpu"))
+    spans = edges.diff()
+    assert edges[0] == 0 and edges[-1] == 4096
+    assert (spans >= 1).all()
+    assert spans[-1] == 1
+    assert spans[0] > spans[-1] * 10
+
+
+def test_harmonic_decoder_reconstructs_pure_cosine_and_preserves_query_order():
+    from tsicl.temporal import HarmonicDecoder, ScalarGabor
+
+    bank = ScalarGabor(12, 4.0)
+    dec = HarmonicDecoder(16, bank.periods, 4.0)
+    t = torch.arange(-127.0, 1.0).view(1, 128, 1)
+    q = torch.tensor([1.0, 7.0, 3.0, 12.0]).view(1, 4, 1)
+    idx = 0
+    omega = 2 * torch.pi / bank.periods[idx]
+    x = torch.cos(omega * t).transpose(1, 2)  # (1, 1, 128)
+    moments, valid, _ = bank(x, torch.ones(1, 1, 128, dtype=torch.bool), t, 16)
+    z_cut = torch.zeros(1, 16)
+    scalar, feat = dec(z_cut, moments[:, -1, 0], valid[:, -1, 0], q)
+    assert scalar.shape == (1, 4, 1) and feat.shape == (1, 4, 16)
+    assert torch.isfinite(scalar).all() and torch.isfinite(feat).all()
+    scalar_flip, feat_flip = dec(z_cut, moments[:, -1, 0], valid[:, -1, 0], q.flip(1))
+    torch.testing.assert_close(scalar, scalar_flip.flip(1))
+    torch.testing.assert_close(feat, feat_flip.flip(1))

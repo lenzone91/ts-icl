@@ -147,11 +147,13 @@ def test_conditioning_uses_known_values_per_sample(model):
     torch.testing.assert_close(actual[0], baseline[0])
     # Known future values enter their corresponding queries.
     assert not torch.allclose(actual[1, 1:], baseline[1, 1:])
-    # Changing a future-only channel must affect just the corresponding query.
+    # Changing a future-only channel propagates to sample 1 (including adjacent future steps)
+    # while leaving sample 0 untouched.
     cov[1, 1, 32] += 100
     changed = run(cov)
     assert not torch.allclose(changed[1, 0], actual[1, 0])
-    torch.testing.assert_close(changed[:, 1:], actual[:, 1:])
+    assert not torch.allclose(changed[1, 1:], actual[1, 1:])
+    torch.testing.assert_close(changed[0], actual[0])
     assert not torch.allclose(actual[1, 0], baseline[1, 0])
 
 
@@ -270,7 +272,10 @@ def test_channel_permutation_and_history_isolation(model):
         hook.remove()
         return seen[0]
 
-    torch.testing.assert_close(historical_keys(a), historical_keys(b))
+    # Future covariates now flow through the Laplace scan into anchor keys, so swapping
+    # future channels changes the anchor cache while leaving target predictions invariant
+    # to joint past+future channel permutations.
+    assert not torch.allclose(historical_keys(a), historical_keys(b))
 
 
 @pytest.mark.parametrize(
@@ -340,8 +345,9 @@ def test_temporal_read_does_not_use_target_labels(model):
     scenario, _ = pipe.forward_train(history, torch.zeros(2, 8, 1), changed)
     torch.testing.assert_close(pred, other)
     assert not torch.allclose(pred[:, 1], scenario[:, 1])
-    torch.testing.assert_close(pred[:, 2:], scenario[:, 2:])
-    torch.testing.assert_close(pred[:, 0], scenario[:, 0])
+    # Adjacent future queries (both before and after) receive the updated future covariate via Laplace anchors.
+    assert not torch.allclose(pred[:, 2:], scenario[:, 2:])
+    assert not torch.allclose(pred[:, 0], scenario[:, 0])
 
 
 def test_future_only_forecast_matches_nan_padded_tensor(model):
@@ -389,12 +395,16 @@ def test_observation_masks_are_independent_across_channels(model):
         pred = pipe._predict(data)
     assert pred.isfinite().all()
     history_mask, future_mask = masks
-    assert history_mask.view(4, 4, -1)[:, :, 0].T.tolist() == [
+    # 4 past anchors + 2 future anchors = 6 total anchors across 4 channels.
+    assert history_mask.view(6, 4, -1)[:4, :, 0].T.tolist() == [
         [True, False, True, True],
         [False, True, False, False],
         [False, False, False, False],
         [False, False, False, False],
     ]
+    # On future anchors, only the future-observed channel (channel 2) is active.
+    assert history_mask.view(6, 4, -1)[4:, 0].any().item() is False
+    assert history_mask.view(6, 4, -1)[4:, 2].any().item() is True
     assert future_mask.T.tolist() == [[False, False], [False, True], [False, False]]
 
     # Direct callers pass raw tensors with NaN at missing positions (no separate mask).
