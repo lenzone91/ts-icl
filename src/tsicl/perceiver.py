@@ -40,6 +40,10 @@ class PerceiverConfig:
     experiment: str = "N18Ridge"
     innovation_ridge: bool = False
     ridge_window: int = 2048
+    ridge_direct: bool = True
+    ridge_proj: bool = True
+    ridge_usable_only: bool = False
+    per_channel_dt: bool = False
 
     def __post_init__(self):
         if self.num_latents < 12 or self.num_latent_layers < 1:
@@ -60,6 +64,14 @@ class PerceiverConfig:
             raise ValueError("innovation_ridge must be a boolean.")
         if type(self.ridge_window) is not int or self.ridge_window < 1:
             raise ValueError("ridge_window must be a positive integer.")
+        for flag in (
+            "ridge_direct",
+            "ridge_proj",
+            "ridge_usable_only",
+            "per_channel_dt",
+        ):
+            if not isinstance(getattr(self, flag), bool):
+                raise ValueError(f"{flag} must be a boolean.")
 
 
 class Perceiver(nn.Module):
@@ -112,7 +124,13 @@ class Perceiver(nn.Module):
         self.retrieve = CovariateRetrieval(d)
         self.periodic_read = PeriodicRetrieval(d)
         self.innovation_ridge = (
-            FourierInnovationRidge(d, window=cfg.ridge_window)
+            FourierInnovationRidge(
+                d,
+                window=cfg.ridge_window,
+                use_direct=cfg.ridge_direct,
+                use_proj=cfg.ridge_proj,
+                usable_only=cfg.ridge_usable_only,
+            )
             if cfg.innovation_ridge
             else None
         )
@@ -158,6 +176,7 @@ class Perceiver(nn.Module):
             delta, ridge_feat = self.innovation_ridge(x, observed, context, queries)
             if delta is not None:
                 ridge_delta = delta
+            if ridge_feat is not None:
                 forecast = forecast + ridge_feat
         logits = self.head(self.out_ln(forecast))
         offsets = ordered_quantiles(logits, self.quantile_anchor, self.gap_scale)
@@ -263,10 +282,20 @@ class Perceiver(nn.Module):
 
         # Query rows may be interleaved or permuted. Only the chronological
         # history has neighbor-based integration weights.
-        dt = self.bank._quadrature_dt(context)
-        if has_future:
-            dt = torch.cat((dt, torch.ones_like(steps[:, length:])), dim=1)
-        weights = across_channels(dt, k) * seen.unsqueeze(-1)
+        if self.cfg.per_channel_dt:
+            hist_weights = self.bank._per_channel_quadrature_dt(
+                across_channels(context, k), seen[:, :length]
+            )
+            if has_future:
+                fut_weights = seen[:, length:].unsqueeze(-1).to(hist_weights.dtype)
+                weights = torch.cat((hist_weights, fut_weights), dim=1)
+            else:
+                weights = hist_weights
+        else:
+            dt = self.bank._quadrature_dt(context)
+            if has_future:
+                dt = torch.cat((dt, torch.ones_like(steps[:, length:])), dim=1)
+            weights = across_channels(dt, k) * seen.unsqueeze(-1)
 
         def encode(x, t, w, q):
             z_chunk, anc_chunk, (c_chunk, s_chunk) = self.bank(

@@ -469,3 +469,100 @@ def test_fourier_innovation_ridge_invariants_and_impulse(tmp_path):
     torch.testing.assert_close(
         restored.forecaster(y[:, :128], t[:, :128], t[:, 128:], series_covar=cov), base
     )
+
+
+def test_usable_only_ridge_is_invariant_to_past_only_duplicate():
+    """Proposition 1 (p. 5): adding a past-only copy of a known covariate must not dilute beta."""
+    torch.manual_seed(0)
+    from tsicl.retrieval import FourierInnovationRidge
+
+    ridge = FourierInnovationRidge(
+        32, window=128, use_direct=True, use_proj=True, usable_only=True
+    )
+    t = torch.arange(-127.0, 25.0).view(1, -1, 1)
+    ctx, q = t[:, :128], t[:, 128:]
+    x1 = torch.randn(1, 152, 1)
+    x2 = torch.randn(1, 152, 1)
+    y = torch.sin(2 * torch.pi * t / 24.0) + 1.2 * x1
+    y_pad = torch.cat((y[:, :128], torch.full((1, 24, 1), torch.nan)), dim=1)
+    cov_base = torch.stack((y_pad, x1, x2), dim=1)
+    obs_base = torch.isfinite(cov_base[..., 0])
+    d_base, f_base = ridge(cov_base.nan_to_num(0.0), obs_base, ctx, q)
+
+    # Add a past-only exact duplicate of x1 (NaN in future).
+    dup = x1.clone()
+    dup[:, 128:] = torch.nan
+    cov_dup = torch.stack((y_pad, x1, x2, dup), dim=1)
+    obs_dup = torch.isfinite(cov_dup[..., 0])
+    d_dup, f_dup = ridge(cov_dup.nan_to_num(0.0), obs_dup, ctx, q)
+    torch.testing.assert_close(d_dup, d_base, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(f_dup, f_base, atol=1e-6, rtol=1e-5)
+
+    # Direct-only and proj-only modes return exactly the requested branch.
+    proj_only = FourierInnovationRidge(
+        32, window=128, use_direct=False, use_proj=True, usable_only=True
+    )
+    d_p, f_p = proj_only(cov_base.nan_to_num(0.0), obs_base, ctx, q)
+    assert d_p is None and f_p is not None and f_p.isfinite().all()
+    direct_only = FourierInnovationRidge(
+        32, window=128, use_direct=True, use_proj=False, usable_only=True
+    )
+    d_d, f_d = direct_only(cov_base.nan_to_num(0.0), obs_base, ctx, q)
+    assert d_d is not None and f_d is None and d_d.isfinite().all()
+
+
+def test_per_channel_clock_is_invariant_to_inserted_empty_dates():
+    """Proposition 2 (p. 6): inserting an empty timestamp (-1) must not alter valid weights."""
+    from tsicl.temporal import GatedCausalGaborBank
+
+    t0 = torch.tensor([[[-12.0], [-11.0], [-10.0], [-9.0], [0.0]]])
+    v0 = torch.tensor([[0.0, 0.0, 0.0, 0.0, 1.0]])
+    s0 = torch.ones(1, 5, dtype=torch.bool)
+    w0 = GatedCausalGaborBank._per_channel_quadrature_dt(t0, s0)
+
+    # Exact match with original _quadrature_dt on complete grids.
+    torch.testing.assert_close(w0, GatedCausalGaborBank._quadrature_dt(t0))
+
+    # Insert an unobserved timestamp at t = -1.
+    t1 = torch.tensor([[[-12.0], [-11.0], [-10.0], [-9.0], [-1.0], [0.0]]])
+    v1 = torch.tensor([[0.0, 0.0, 0.0, 0.0, 0.0, 1.0]])
+    s1 = torch.tensor([[True, True, True, True, False, True]])
+    w1 = GatedCausalGaborBank._per_channel_quadrature_dt(t1, s1)
+
+    tau = 24.0 * 4.0
+    m0 = ((t0[..., 0] / tau).exp() * w0[..., 0] * v0).sum() / (
+        (t0[..., 0] / tau).exp() * w0[..., 0]
+    ).sum()
+    m1 = ((t1[..., 0] / tau).exp() * w1[..., 0] * v1).sum() / (
+        (t1[..., 0] / tau).exp() * w1[..., 0]
+    ).sum()
+    torch.testing.assert_close(m1, m0, atol=1e-6, rtol=1e-6)
+
+    # End-to-end forward/backward works cleanly with per_channel_dt=True.
+    torch.manual_seed(0)
+    model = Perceiver(
+        PerceiverConfig(
+            d_model=32,
+            nhead=4,
+            d_ff=64,
+            num_latents=12,
+            num_latent_layers=1,
+            per_channel_dt=True,
+        )
+    )
+    y = torch.randn(2, 48, 1)
+    y[0, 10:15] = torch.nan
+    cov = torch.randn(2, 2, 56, 1)
+    cov[:, 1, ::3] = torch.nan
+    t = torch.arange(56.0).view(1, -1, 1).expand(2, -1, -1)
+    pred, tgt = model(
+        y,
+        t[:, :48],
+        t[:, 48:],
+        series_covar=cov,
+        labels=torch.randn(2, 8, 1),
+        return_asinh=True,
+    )
+    assert pred.isfinite().all() and (pred.diff(dim=-1) >= 0).all()
+    (pred - tgt).square().mean().backward()
+    assert model.head[-1].weight.grad.isfinite().all()

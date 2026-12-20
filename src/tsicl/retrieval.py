@@ -66,6 +66,9 @@ class FourierInnovationRidge(nn.Module):
         window: int = 2048,
         harmonic_lambda: float = 0.05,
         ridge_lambda: float = 0.1,
+        use_direct: bool = True,
+        use_proj: bool = True,
+        usable_only: bool = False,
     ) -> None:
         super().__init__()
         periods = torch.tensor(
@@ -93,10 +96,16 @@ class FourierInnovationRidge(nn.Module):
         self.window = window
         self.harmonic_lambda = harmonic_lambda
         self.ridge_lambda = ridge_lambda
+        self.use_direct = use_direct
+        self.use_proj = use_proj
+        self.usable_only = usable_only
         # Bias-free projection masked by future observation keeps NaN-padded futures
         # strictly identical to past-only inputs.
-        self.proj = nn.Linear(4, d_model, bias=False)
-        nn.init.normal_(self.proj.weight, std=0.01)
+        if use_proj:
+            self.proj: nn.Linear | None = nn.Linear(4, d_model, bias=False)
+            nn.init.normal_(self.proj.weight, std=0.01)
+        else:
+            self.proj = None
 
     def _harmonic_baselines(
         self,
@@ -171,6 +180,9 @@ class FourierInnovationRidge(nn.Module):
 
             y_obs = oh[:, 0]
             x_obs = oh[:, 1:].transpose(1, 2)
+            usable = has_hist & of.any(dim=-1) if self.usable_only else has_hist
+            if self.usable_only:
+                x_obs = x_obs & usable[:, None, :]
             dy = dh[:, 0].masked_fill(~y_obs, 0.0)
             dx = dh[:, 1:].transpose(1, 2).masked_fill(~x_obs, 0.0)
 
@@ -188,7 +200,7 @@ class FourierInnovationRidge(nn.Module):
             rhs = torch.bmm(dx_c.transpose(1, 2), dy_c.unsqueeze(-1)) / denom[..., None]
             eye = torch.eye(c, device=x.device, dtype=torch.float32)
             beta = torch.linalg.solve(gram + self.ridge_lambda * eye, rhs).squeeze(-1)
-            beta = beta.masked_fill(~has_hist, 0.0)
+            beta = beta.masked_fill(~usable, 0.0)
 
             dy_hat = torch.bmm(dx_c, beta.unsqueeze(-1)).squeeze(-1) * wy
             var_y = dy_c.square().sum(dim=1, keepdim=True) / denom
@@ -196,19 +208,27 @@ class FourierInnovationRidge(nn.Module):
             r2 = (1.0 - var_res / var_y.clamp_min(1e-6)).clamp(0.0, 1.0)
             resid_std = var_res.sqrt().clamp_max(5.0)
 
-            fut_mask = of.transpose(1, 2) & has_hist[:, None]
+            fut_mask = of.transpose(1, 2) & usable[:, None]
             has_fut = fut_mask.any(dim=-1, keepdim=True)
             dxf_c = (df_cov.transpose(1, 2) - dx_mean).masked_fill(~fut_mask, 0.0)
             ridge_delta = (dxf_c * beta[:, None]).sum(dim=-1, keepdim=True)
             ridge_delta = ridge_delta.masked_fill(~has_fut, 0.0)
 
-            feats = torch.cat(
-                (
-                    ridge_delta,
-                    r2[:, None].expand_as(ridge_delta),
-                    resid_std[:, None].expand_as(ridge_delta),
-                    has_fut.float(),
-                ),
-                dim=-1,
-            ).masked_fill(~has_fut, 0.0)
-        return ridge_delta, self.proj(feats.to(self.proj.weight.dtype))
+            feats = None
+            if self.proj is not None:
+                feats = torch.cat(
+                    (
+                        ridge_delta,
+                        r2[:, None].expand_as(ridge_delta),
+                        resid_std[:, None].expand_as(ridge_delta),
+                        has_fut.float(),
+                    ),
+                    dim=-1,
+                ).masked_fill(~has_fut, 0.0)
+        direct_out = ridge_delta if self.use_direct else None
+        proj_out = (
+            self.proj(feats.to(self.proj.weight.dtype))
+            if self.proj is not None and feats is not None
+            else None
+        )
+        return direct_out, proj_out
