@@ -9,13 +9,17 @@ from tsicl import TSICL, Perceiver, PerceiverConfig
 @pytest.fixture
 def model():
     torch.manual_seed(42)
-    config = PerceiverConfig(d_model=32, nhead=4, d_ff=64, num_latents=12, num_latent_layers=1)
+    config = PerceiverConfig(
+        d_model=32, nhead=4, d_ff=64, num_latents=12, num_latent_layers=1
+    )
     return Perceiver(config)
 
 
 def test_load_incite_checkpoint_and_forecast(tmp_path, model):
     path = tmp_path / "best.ckpt"
-    pipe_payload = TSICL.from_model(model, device="cpu").checkpoint_payload(model.state_dict())
+    pipe_payload = TSICL.from_model(model, device="cpu").checkpoint_payload(
+        model.state_dict()
+    )
     torch.save(pipe_payload, path)
     assert pipe_payload["extra"]["arch"] == "perceiver_abt"
     pipe = TSICL(path, device="cpu")
@@ -34,7 +38,9 @@ def test_load_incite_checkpoint_and_forecast(tmp_path, model):
         "future_covariates": {"x": cov[96:]},
     }
     _, dict_q = pipe.forecast([dict_input], prediction_length=12, squeeze_output=False)
-    _, tensor_q = pipe.forecast(history, covars=cov.view(1, -1, 1), prediction_length=12, squeeze_output=False)
+    _, tensor_q = pipe.forecast(
+        history, covars=cov.view(1, -1, 1), prediction_length=12, squeeze_output=False
+    )
     torch.testing.assert_close(dict_q, tensor_q)
 
 
@@ -81,7 +87,9 @@ def test_official_ragged_formats_and_long_horizon(tmp_path, model):
         squeeze_output=False,
     )
     for y, pred in zip((first, second), q, strict=True):
-        _, expected = pipe.forecast(y, covars=y, prediction_length=12, squeeze_output=False)
+        _, expected = pipe.forecast(
+            y, covars=y, prediction_length=12, squeeze_output=False
+        )
         torch.testing.assert_close(pred, expected[0])
         assert pred.shape == (1, 12, 9)
 
@@ -89,12 +97,18 @@ def test_official_ragged_formats_and_long_horizon(tmp_path, model):
 def test_forecast_budget_is_optional(model):
     history = torch.randn(3, 20)
     batches = []
-    hook = model.register_forward_pre_hook(lambda module, args: batches.append(args[0].shape[0]))
+    hook = model.register_forward_pre_hook(
+        lambda module, args: batches.append(args[0].shape[0])
+    )
     try:
-        TSICL.from_model(model, device="cpu").forecast(history, prediction_length=4, batch_size=3)
+        TSICL.from_model(model, device="cpu").forecast(
+            history, prediction_length=4, batch_size=3
+        )
         assert batches == [3]
         batches.clear()
-        TSICL.from_model(model, device="cpu", token_budget=48).forecast(history, prediction_length=4, batch_size=3)
+        TSICL.from_model(model, device="cpu", token_budget=48).forecast(
+            history, prediction_length=4, batch_size=3
+        )
         assert batches == [2, 1]
     finally:
         hook.remove()
@@ -251,7 +265,9 @@ def test_channel_permutation_and_history_isolation(model):
     torch.testing.assert_close(norm_a[:, :, :48], norm_b[:, :, :48])
 
 
-@pytest.mark.parametrize("arch", ["perceiver", "perceiver_v4", "perceiver_v5", "perceiver_v6a"])
+@pytest.mark.parametrize(
+    "arch", ["perceiver", "perceiver_v4", "perceiver_v5", "perceiver_v6a"]
+)
 def test_reject_older_weights(tmp_path, arch):
     path = tmp_path / "v3.ckpt"
     torch.save({"cfg": {"num_latents": 96}, "ema": {}, "extra": {"arch": arch}}, path)
@@ -265,13 +281,19 @@ def test_reject_older_weights(tmp_path, arch):
         "cpu",
         pytest.param(
             "cuda",
-            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="requires CUDA"
+            ),
         ),
     ],
 )
 def test_sparse_channels_have_finite_gradients_and_empty_channels_are_neutral(device):
     torch.manual_seed(42)
-    model = Perceiver(PerceiverConfig(d_model=64, nhead=4, d_ff=128, num_latents=24, num_latent_layers=2))
+    model = Perceiver(
+        PerceiverConfig(
+            d_model=64, nhead=4, d_ff=128, num_latents=24, num_latent_layers=2
+        )
+    )
     pipe = TSICL.from_model(model, device=device)
     history = torch.randn(2, 64, 1, device=device)
     labels = torch.randn(2, 96, 1, device=device)
@@ -280,7 +302,9 @@ def test_sparse_channels_have_finite_gradients_and_empty_channels_are_neutral(de
     cov[1, 1] = torch.randn(160, 1, device=device)
     pred, _ = pipe.forward_train(history, labels, cov)
     pred.square().mean().backward()
-    assert all(torch.isfinite(w.grad).all() for w in model.parameters() if w.grad is not None)
+    assert all(
+        torch.isfinite(w.grad).all() for w in model.parameters() if w.grad is not None
+    )
     with torch.no_grad():
         solo, _ = pipe.forward_train(history[:1], labels[:1])
     tol = 0.03 if device == "cuda" else 1e-5
@@ -294,7 +318,9 @@ def test_temporal_read_does_not_use_target_labels(model):
     cov[:, 0, 40:] = torch.nan
     cov[:, 1, 42] = torch.nan
     seen = []
-    hook = model.horizon_read.register_forward_pre_hook(lambda module, args: seen.append(args))
+    hook = model.horizon_read.register_forward_pre_hook(
+        lambda module, args: seen.append(args)
+    )
     pred, _ = pipe.forward_train(history, torch.randn(2, 8, 1), cov)
     other, _ = pipe.forward_train(history, torch.zeros(2, 8, 1), cov)
     changed = cov.clone()
@@ -317,7 +343,9 @@ def test_future_only_forecast_matches_nan_padded_tensor(model):
     sample = {"target": history, "future_covariates": {"weather": future}}
     _, actual = pipe.forecast([sample], prediction_length=8)
     padded = torch.cat((torch.full_like(history, torch.nan), future))
-    _, expected = pipe.forecast(history, covars=padded.view(1, -1, 1), prediction_length=8)
+    _, expected = pipe.forecast(
+        history, covars=padded.view(1, -1, 1), prediction_length=8
+    )
     torch.testing.assert_close(actual, expected)
     _, solo = pipe.forecast(history, prediction_length=8)
     assert not torch.allclose(actual, solo)
@@ -329,7 +357,10 @@ def test_constant_future_only_keeps_level(model, horizon):
     history = torch.randn(32)
 
     def predict(level):
-        sample = {"target": history, "future_covariates": {"x": torch.full((horizon,), level)}}
+        sample = {
+            "target": history,
+            "future_covariates": {"x": torch.full((horizon,), level)},
+        }
         return pipe.forecast([sample], prediction_length=horizon)[1]
 
     assert not torch.allclose(predict(0.0), predict(5.0))
@@ -344,9 +375,14 @@ def test_observation_masks_are_independent_across_channels(model):
     data = pipe._prepare(history, cov, 2, 4)
     assert data.series[0, 1].isnan().all()
     masks = []
-    with model.bank.register_forward_pre_hook(
-        lambda _, args: masks.append(args[2].squeeze(-1) > 0)
-    ), model.lat_blocks[0].register_forward_pre_hook(lambda _, args: masks.append(args[1])):
+    with (
+        model.bank.register_forward_pre_hook(
+            lambda _, args: masks.append(args[2].squeeze(-1) > 0)
+        ),
+        model.lat_blocks[0].register_forward_pre_hook(
+            lambda _, args: masks.append(args[1])
+        ),
+    ):
         pred = pipe._predict(data)
     assert pred.isfinite().all()
     assert masks[0].tolist() == [
@@ -359,7 +395,77 @@ def test_observation_masks_are_independent_across_channels(model):
 
     # Direct callers pass raw tensors with NaN at missing positions (no separate mask).
     actual = model(
-        data.series, data.coords, data.future_coords,
+        data.series,
+        data.coords,
+        data.future_coords,
         series_covar=data.covariates,
     )
     torch.testing.assert_close(actual, pred)
+
+
+def test_fourier_innovation_ridge_invariants_and_impulse(tmp_path):
+    torch.manual_seed(0)
+    cfg = PerceiverConfig(
+        d_model=32,
+        nhead=4,
+        d_ff=64,
+        num_latents=12,
+        num_latent_layers=1,
+        innovation_ridge=True,
+        ridge_window=128,
+    )
+    model = Perceiver(cfg)
+    assert model.innovation_ridge is not None
+    pipe = TSICL.from_model(model, device="cpu")
+
+    # 1. NaN-padded future covariates must match past-only bit-for-bit.
+    history = torch.randn(2, 64, 1)
+    past = torch.randn(2, 64, 2)
+    padded = torch.cat((past, torch.full((2, 8, 2), torch.nan)), dim=1)
+    torch.testing.assert_close(
+        pipe.forecast(history, padded, prediction_length=8),
+        pipe.forecast(history, past, prediction_length=8),
+    )
+
+    # 2. Linear impulse recovery, permutation invariance, gradients, and checkpoint roundtrip.
+    t = torch.arange(136.0).view(1, -1, 1)
+    x1 = torch.randn(1, 136, 1)
+    x2 = torch.randn(1, 136, 1)
+    distractor = torch.randn(1, 136, 1)
+    y = 0.5 * torch.sin(2 * torch.pi * t / 24.0) + 1.5 * x1 - 1.0 * x2
+    cov = torch.stack((x1, x2, distractor), dim=1)
+    base = model(y[:, :128], t[:, :128], t[:, 128:], series_covar=cov)
+    perm = model(y[:, :128], t[:, :128], t[:, 128:], series_covar=cov[:, [2, 0, 1]])
+    torch.testing.assert_close(perm, base, atol=1e-4, rtol=1e-4)
+
+    shock_pos = cov.clone()
+    shock_pos[:, 0, 130] += 3.0
+    pos_out = model(y[:, :128], t[:, :128], t[:, 128:], series_covar=shock_pos)
+    shock_dist = cov.clone()
+    shock_dist[:, 2, 130] += 3.0
+    dist_out = model(y[:, :128], t[:, :128], t[:, 128:], series_covar=shock_dist)
+    pos_shift = (pos_out[:, 2] - base[:, 2]).mean().item()
+    dist_shift = (dist_out[:, 2] - base[:, 2]).abs().mean().item()
+    assert pos_shift > 0.5 and pos_shift > 3.0 * dist_shift
+
+    pred, target = model(
+        y[:, :128],
+        t[:, :128],
+        t[:, 128:],
+        series_covar=cov,
+        labels=y[:, 128:],
+        return_asinh=True,
+    )
+    assert pred.isfinite().all() and (pred.diff(dim=-1) >= 0).all()
+    (pred - target).square().mean().backward()
+    for p in model.innovation_ridge.parameters():
+        assert p.grad is not None and p.grad.isfinite().all() and p.grad.abs().max() > 0
+
+    path = tmp_path / "n18_innov_ridge.ckpt"
+    torch.save(pipe.checkpoint_payload(model.state_dict()), path)
+    restored = TSICL(path, device="cpu")
+    assert restored.forecaster.cfg.innovation_ridge is True
+    assert restored.forecaster.cfg.ridge_window == 128
+    torch.testing.assert_close(
+        restored.forecaster(y[:, :128], t[:, :128], t[:, 128:], series_covar=cov), base
+    )

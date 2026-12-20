@@ -16,7 +16,7 @@ from .layers import (
     ordered_quantiles,
 )
 from .normalization import LinearDetrender, Standardizer
-from .retrieval import CovariateRetrieval, PeriodicRetrieval
+from .retrieval import CovariateRetrieval, FourierInnovationRidge, PeriodicRetrieval
 from .temporal import GatedCausalGaborBank, TimeGrid
 
 
@@ -38,19 +38,28 @@ class PerceiverConfig:
 
     latent_checkpoint_threshold: int = 4096
     experiment: str = "N18Ridge"
+    innovation_ridge: bool = False
+    ridge_window: int = 2048
 
     def __post_init__(self):
         if self.num_latents < 12 or self.num_latent_layers < 1:
             raise ValueError("Expected at least 12 latents and one processing block.")
         if self.num_latents % 3 != 0:
             raise ValueError("num_latents must be divisible by 3.")
-        if self.nb_quantiles < 1 or not 0 <= self.start_quantile <= self.end_quantile <= 1:
+        if (
+            self.nb_quantiles < 1
+            or not 0 <= self.start_quantile <= self.end_quantile <= 1
+        ):
             raise ValueError("Expected a nonempty quantile grid in [0, 1].")
         if self.nb_quantiles > 1 and self.start_quantile == self.end_quantile:
             raise ValueError("Multiple quantiles require distinct endpoints.")
         n = self.latent_checkpoint_threshold
         if type(n) is not int or n < 0:
             raise ValueError("Checkpoint threshold must be a nonnegative integer.")
+        if not isinstance(self.innovation_ridge, bool):
+            raise ValueError("innovation_ridge must be a boolean.")
+        if type(self.ridge_window) is not int or self.ridge_window < 1:
+            raise ValueError("ridge_window must be a positive integer.")
 
 
 class Perceiver(nn.Module):
@@ -66,7 +75,9 @@ class Perceiver(nn.Module):
 
         self.role_emb = nn.Parameter(torch.randn(3, d) * 0.2)
 
-        self.low_dec = PreNormCrossBlock(d, cfg.nhead, cfg.d_ff, dropout=cfg.dropout, use_temporal_bias=True)
+        self.low_dec = PreNormCrossBlock(
+            d, cfg.nhead, cfg.d_ff, dropout=cfg.dropout, use_temporal_bias=True
+        )
         self.low_dec_ln = nn.LayerNorm(d)
         self.bank = GatedCausalGaborBank(
             d,
@@ -75,7 +86,8 @@ class Perceiver(nn.Module):
         )
         self.horizon_read = HorizonRead(d, cfg.nhead, cfg.dropout)
         self.lat_blocks = nn.ModuleList(
-            ChannelBlock(d, cfg.nhead, cfg.d_ff, cfg.dropout) for _ in range(cfg.num_latent_layers)
+            ChannelBlock(d, cfg.nhead, cfg.d_ff, cfg.dropout)
+            for _ in range(cfg.num_latent_layers)
         )
         self.lat_ln = nn.LayerNorm(d)
 
@@ -99,6 +111,11 @@ class Perceiver(nn.Module):
         self.joint = nn.Sequential(nn.Linear(2, 64), nn.GELU(), nn.Linear(64, d))
         self.retrieve = CovariateRetrieval(d)
         self.periodic_read = PeriodicRetrieval(d)
+        self.innovation_ridge = (
+            FourierInnovationRidge(d, window=cfg.ridge_window)
+            if cfg.innovation_ridge
+            else None
+        )
 
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
@@ -122,29 +139,43 @@ class Perceiver(nn.Module):
         """
         length = series.size(1)
         context, queries = TimeGrid.from_coords(coords, future_coords)
-        normalized, covars, detrender, scaler = self._normalize(series, context, series_covar)
+        normalized, covars, detrender, scaler = self._normalize(
+            series, context, series_covar
+        )
         x, observed = self._align(normalized, covars, queries.size(1))
         valid = observed.any(dim=-1)  # (B, K), one decision per channel
         steps = torch.cat((context, queries), dim=1) if x.size(2) > length else context
 
         values, last_target = self._embed(x, observed, steps, length)
-        latents, anchors, state = self._encode(values, observed, steps, context, queries)
+        latents, anchors, state = self._encode(
+            values, observed, steps, context, queries
+        )
         latents = self._mix(latents, valid)  # (B, K, M, D)
         decoded = self._decode(latents, queries, anchors, state)  # (B, K, H, D)
         forecast = self._read(decoded, values, observed, valid, context, queries)
+        ridge_delta = 0.0
+        if self.innovation_ridge is not None:
+            delta, ridge_feat = self.innovation_ridge(x, observed, context, queries)
+            if delta is not None:
+                ridge_delta = delta
+                forecast = forecast + ridge_feat
         logits = self.head(self.out_ln(forecast))
         offsets = ordered_quantiles(logits, self.quantile_anchor, self.gap_scale)
-        preds_asinh = (last_target + offsets).float()
+        preds_asinh = (last_target + ridge_delta + offsets).float()
 
         with torch.amp.autocast(device_type=series.device.type, enabled=False):
             if labels is not None:
                 with torch.no_grad():
-                    norm_labels = scaler.normalize(detrender.transform(labels.float(), queries.float()))
+                    norm_labels = scaler.normalize(
+                        detrender.transform(labels.float(), queries.float())
+                    )
                 if return_asinh:
                     return preds_asinh, torch.asinh(norm_labels)
                 return torch.sinh(preds_asinh.clamp(-10.0, 10.0)), norm_labels
             quantiles = torch.sinh(preds_asinh.clamp(-10.0, 10.0))
-            return detrender.inv_transform(scaler.denormalize(quantiles), queries.float())
+            return detrender.inv_transform(
+                scaler.denormalize(quantiles), queries.float()
+            )
 
     @staticmethod
     def _normalize(
@@ -153,7 +184,10 @@ class Perceiver(nn.Module):
         series_covar: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, LinearDetrender, Standardizer]:
         """Detrend and standardize target history and covariates in FP32."""
-        with torch.no_grad(), torch.amp.autocast(device_type=series.device.type, enabled=False):
+        with (
+            torch.no_grad(),
+            torch.amp.autocast(device_type=series.device.type, enabled=False),
+        ):
             series_f = series.float()
             context_f = context.float()
             detrender = LinearDetrender()
@@ -193,9 +227,13 @@ class Perceiver(nn.Module):
         if series_covar is not None and series_covar.size(1):
             total = series_covar.size(2)
             if total not in (length, length + horizon):
-                raise ValueError("Covariates must cover history or history plus horizon.")
+                raise ValueError(
+                    "Covariates must cover history or history plus horizon."
+                )
             if total > length:
-                channels = nn.functional.pad(channels, (0, 0, 0, horizon), value=torch.nan)
+                channels = nn.functional.pad(
+                    channels, (0, 0, 0, horizon), value=torch.nan
+                )
             channels = torch.cat((channels, series_covar), dim=1)
 
         observed = torch.isfinite(channels[..., 0])
@@ -231,7 +269,9 @@ class Perceiver(nn.Module):
         weights = across_channels(dt, k) * seen.unsqueeze(-1)
 
         def encode(x, t, w, q):
-            z_chunk, anc_chunk, (c_chunk, s_chunk) = self.bank(x, t, w, history_length=length, query_steps=q)
+            z_chunk, anc_chunk, (c_chunk, s_chunk) = self.bank(
+                x, t, w, history_length=length, query_steps=q
+            )
             return z_chunk, anc_chunk, c_chunk, s_chunk
 
         # Bound time-frequency grid memory by processing channel groups sequentially.
@@ -239,11 +279,16 @@ class Perceiver(nn.Module):
         use_ckpt = self.training and torch.is_grad_enabled()
         if use_ckpt or tokens.size(0) > chunk:
             parts = [
-                checkpoint(encode, x, t, w, q, use_reentrant=False, preserve_rng_state=False)
+                checkpoint(
+                    encode, x, t, w, q, use_reentrant=False, preserve_rng_state=False
+                )
                 if use_ckpt
                 else encode(x, t, w, q)
                 for x, t, w, q in zip(
-                    tokens.split(chunk), grid.split(chunk), weights.split(chunk), query_grid.split(chunk)
+                    tokens.split(chunk),
+                    grid.split(chunk),
+                    weights.split(chunk),
+                    query_grid.split(chunk),
                 )
             ]
             z, anchors, c_raw, s_raw = (torch.cat(rows) for rows in zip(*parts))
