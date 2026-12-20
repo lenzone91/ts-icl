@@ -38,12 +38,17 @@ def test_pooled_gabor_projection_matches_per_timestamp_projection():
     win = (t / tau).clamp(-30, 0).exp() * w
     wt = (win / win.sum(dim=1, keepdim=True)).transpose(1, 2)
     projected = bank.in_proj(bank.in_norm(x))
-    expected = []
-    for fn in (torch.cos, torch.sin):
-        weighted = wt * fn(t * omega).transpose(1, 2)
-        mass = weighted.sum(dim=-1, keepdim=True)
-        expected.append(2 * (weighted @ projected - mass * (wt @ projected)))
-    reference = tuple(expected)
+    cos_t = torch.cos(t * omega).transpose(1, 2)
+    sin_t = torch.sin(t * omega).transpose(1, 2)
+    c_mean = (wt * cos_t).sum(dim=-1, keepdim=True)
+    s_mean = (wt * sin_t).sum(dim=-1, keepdim=True)
+    xx = ((wt * cos_t * cos_t).sum(dim=-1, keepdim=True) - c_mean.square()).clamp_min(0) + 0.05
+    yy = ((wt * sin_t * sin_t).sum(dim=-1, keepdim=True) - s_mean.square()).clamp_min(0) + 0.05
+    xy = (wt * cos_t * sin_t).sum(dim=-1, keepdim=True) - c_mean * s_mean
+    cx = (wt * cos_t) @ projected - c_mean * (wt @ projected)
+    cy = (wt * sin_t) @ projected - s_mean * (wt @ projected)
+    det = (xx * yy - xy.square()).clamp_min(0.05**2)
+    reference = ((yy * cx - xy * cy) / det, (xx * cy - xy * cx) / det)
     torch.testing.assert_close(state, reference, atol=1e-5, rtol=1e-4)
     inputs = (x, bank.in_proj.weight, bank.raw_q)
 

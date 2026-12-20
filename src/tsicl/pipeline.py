@@ -161,6 +161,14 @@ class TSICL:
             raise ValueError("Every forecast lookback must contain an observed target.")
         if covariates is not None:
             covariates = covariates[:, :, first:]
+        if series.device != self.device:
+            series = series.to(self.device, non_blocking=True)
+            coords_c = coords_c.to(self.device, non_blocking=True)
+            future_coords = future_coords.to(self.device, non_blocking=True)
+            if covariates is not None:
+                covariates = covariates.to(self.device, non_blocking=True)
+            if labels is not None:
+                labels = labels.to(self.device, non_blocking=True)
         return _ForecastInputs(
             series,
             coords_c,

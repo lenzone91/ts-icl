@@ -37,6 +37,7 @@ class PerceiverConfig:
     max_target_length: int = 720
 
     latent_checkpoint_threshold: int = 4096
+    experiment: str = "N18Ridge"
 
     def __post_init__(self):
         if self.num_latents < 12 or self.num_latent_layers < 1:

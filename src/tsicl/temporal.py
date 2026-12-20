@@ -31,13 +31,15 @@ class TimeGrid:
     @staticmethod
     def from_coords(context: torch.Tensor, queries: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Measure both grids in median history steps from the cutoff."""
+        # Preserve small intervals at Unix-scale offsets until after normalization.
+        context, queries = context.double(), queries.double()
         end = context.amax(dim=1, keepdim=True)
         if context.shape[1] > 1:
             gaps = context.diff(dim=1).abs().clamp_min(1e-7)
             step = gaps.median(dim=1, keepdim=True).values
         else:
             step = torch.ones_like(end)
-        return (context - end) / step, (queries - end) / step
+        return ((context - end) / step).float(), ((queries - end) / step).float()
 
 
 # Priority matters for small banks. Daily, weekly and annual cycles come first.
@@ -401,8 +403,20 @@ class GatedCausalGaborBank(nn.Module):
         denom = w.sum(dim=1).clamp(min=1e-6).unsqueeze(-1)
         cos_mean = cos_w.sum(dim=1).unsqueeze(-1) / denom
         sin_mean = sin_w.sum(dim=1).unsqueeze(-1) / denom
-        c_0 = 2.0 * (proj[:, 0] - cos_mean * proj[:, 2]) / denom
-        s_0 = 2.0 * (proj[:, 1] - sin_mean * proj[:, 2]) / denom
+        # Solve the regularized 2x2 covariance system in FP32, even with missing samples.
+        x, y = angles.cos(), angles.sin()
+
+        def mean(z):
+            return z.sum(dim=1).unsqueeze(-1) / denom
+
+        xx = (mean(cos_w * x) - cos_mean.square()).clamp_min(0) + 0.05
+        yy = (mean(sin_w * y) - sin_mean.square()).clamp_min(0) + 0.05
+        xy = mean(cos_w * y) - cos_mean * sin_mean
+        cx = (proj[:, 0] - cos_mean * proj[:, 2]) / denom
+        cy = (proj[:, 1] - sin_mean * proj[:, 2]) / denom
+        det = (xx * yy - xy.square()).clamp_min(0.05**2)
+        c_0 = (yy * cx - xy * cy) / det
+        s_0 = (xx * cy - xy * cx) / det
         c_raw, s_raw = self.in_proj(torch.cat((c_0, s_0), dim=1).to(h_hist.dtype)).float().chunk(2, dim=1)
         return c_raw, s_raw
 
