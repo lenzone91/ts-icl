@@ -180,7 +180,7 @@ class GatedCausalGaborBank(nn.Module):
 
         # Cutoff spectral projection lifted from d_grid to d_model for harmonic decoding.
         self.in_proj = nn.Linear(self.d_grid, d_model, bias=False)
-        self.pair_proj = nn.Linear(2 * d_model, d_model, bias=False)
+        self.pair_proj = nn.Linear(2 * self.d_grid, d_model, bias=False)
         self.out_norm = nn.LayerNorm(d_model)
 
         self.gate_head = nn.Linear(d_model, 1)
@@ -677,7 +677,9 @@ class GatedCausalGaborBank(nn.Module):
             anchors = hist_anchors
 
         z = self.out_proj(torch.cat((temporal_all, spectral), dim=1))
-        z_cutoff = self.pair_proj(torch.cat((c_raw, s_raw), dim=-1).to(dtype))
+        z_cutoff = self.pair_proj(
+            torch.cat((c_all[:, -1], s_all[:, -1]), dim=-1).to(dtype)
+        )
         z = torch.cat(
             (z[:, : self.num_blocks], z[:, self.num_blocks :] + z_cutoff), dim=1
         )
