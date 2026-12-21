@@ -140,26 +140,29 @@ def test_semigroup_block_projections_match_naive_causal_anchors(hist_len, recent
     c_loc = triples[:, :, :, 1].transpose(1, 2)
     s_loc = triples[:, :, :, 2].transpose(1, 2)
 
-    # Reconstruct exact disjoint block slices used by uniform or multi-scale D1 partitioning.
+    # Reconstruct exact balanced disjoint block slices used by uniform or multi-scale D1 partitioning.
+    def balanced_spans(start: int, stop: int, count: int) -> list[tuple[int, int]]:
+        length = stop - start
+        if length >= count:
+            q, r = divmod(length, count)
+            n_short = count - r
+            pos = start
+            out = []
+            for k in range(count):
+                width = q if k < n_short else q + 1
+                out.append((pos, pos + width))
+                pos += width
+            return out
+        pad = count - length
+        return [(start, start)] * pad + [(start + i, start + i + 1) for i in range(length)]
+
     n_blk = bank.n_hist
     use_ms = bank.n_global > 0 and bank.n_recent > 0 and hist_len * bank.n_recent > recent_window * n_blk
-    spans = []
     if use_ms:
         split = hist_len - recent_window
-        for start, stop, count in ((0, split, bank.n_global), (split, hist_len, bank.n_recent)):
-            seg = (stop - start + count - 1) // count
-            pad = count * seg - (stop - start)
-            for k in range(count):
-                lo = max(start, start + k * seg - pad)
-                hi = start + (k + 1) * seg - pad
-                spans.append((lo, hi))
+        spans = balanced_spans(0, split, bank.n_global) + balanced_spans(split, hist_len, bank.n_recent)
     else:
-        seg = (hist_len + n_blk - 1) // n_blk
-        pad = n_blk * seg - hist_len
-        for k in range(n_blk):
-            lo = max(0, k * seg - pad)
-            hi = (k + 1) * seg - pad
-            spans.append((lo, hi))
+        spans = balanced_spans(0, hist_len, n_blk)
 
     assert len(spans) == n_blk
     for k, (lo, hi) in enumerate(spans):
@@ -221,6 +224,48 @@ def test_gabor_decode_frequency_shift_and_damping_gradients():
         assert mod.weight.grad.abs().max() > 0
     for param in (bank.q_time, bank.q_fut, bank.q_freq):
         assert param.grad is not None and torch.isfinite(param.grad).all() and param.grad.abs().max() > 0
+    # Verify frequency-detuning row (row 2 of ctrl_head) gets active gradients.
+    assert bank.ctrl_head.weight.grad[2].abs().max() > 0
+
+
+def test_gabor_balanced_blocks_calendar_periods_and_h1_future_slots():
+    """Verify balanced blocks leave 0 empty slots for T >= n_hist, calendar coverage, and H=1 future encoding."""
+    from tsicl.temporal import GatedCausalGaborBank
+
+    bank_full = GatedCausalGaborBank(512, num_latents=64, num_blocks=32)
+    periods = bank_full.period
+    for expected_p in (5.0, 60.0, 96.0, 144.0, 288.0, 672.0, 1440.0):
+        assert torch.isclose(periods, torch.tensor(expected_p)).any(), f"missing period {expected_p}"
+
+    bank = GatedCausalGaborBank(32, num_latents=16, num_blocks=32).eval()
+    for t_len in (25, 49, 73):
+        x = torch.randn(1, t_len, bank.d_val)
+        t = torch.arange(-float(t_len - 1), 1.0).view(1, -1, 1)
+        w = torch.ones_like(t)
+        _, _, _, anchor_valid = bank(x, t, w, history_length=t_len, return_mask=True)
+        assert anchor_valid[:, : bank.n_hist].all(), f"empty hist blocks at T={t_len}"
+
+    # T < n_hist flags empty leading blocks while keeping observed tail and future slots valid.
+    x_short = torch.randn(1, 8, bank.d_val)
+    t_short = torch.arange(-7.0, 1.0).view(1, -1, 1)
+    _, _, _, mask_short = bank(x_short, t_short, torch.ones_like(t_short), history_length=8, return_mask=True)
+    assert not mask_short[0, : bank.n_hist - 8].any()
+    assert mask_short[0, bank.n_hist - 8 :].all()
+
+    # H == 1 populates all future anchor bins symmetrically and stays identical to past-only when NaN.
+    x_h1 = torch.randn(1, 33, bank.d_val)
+    t_h1 = torch.arange(-31.0, 2.0).view(1, -1, 1)
+    q_h1 = t_h1[:, 32:]
+    w_obs = torch.ones_like(t_h1)
+    w_nan = w_obs.clone()
+    w_nan[:, 32:] = 0.0
+    z_obs, _, _ = bank(x_h1, t_h1, w_obs, history_length=32, query_steps=q_h1)
+    z_nan, _, _ = bank(x_h1, t_h1, w_nan, history_length=32, query_steps=q_h1)
+    z_past, _, _ = bank(x_h1[:, :32], t_h1[:, :32], w_obs[:, :32], history_length=32, query_steps=q_h1)
+    torch.testing.assert_close(z_nan, z_past)
+    # Every future anchor bin changes when the single H=1 future observation is present.
+    fut_diff = (z_obs[0, bank.n_hist : bank.num_blocks] - z_nan[0, bank.n_hist : bank.num_blocks]).abs().max(dim=-1).values
+    assert (fut_diff > 1e-4).all()
 
 
 def test_gabor_anchor_phase_recentering_matches_local_frame():

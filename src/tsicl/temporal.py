@@ -75,17 +75,26 @@ _CALENDAR_PERIODS = (
     365.0,
     12.0,
     96.0,
+    672.0,
     52.0,
     48.0,
     336.0,
+    288.0,
+    60.0,
+    5.0,
+    144.0,
+    1440.0,
     6.0,
     84.0,
     8.0,
     14.0,
     28.0,
     4.0,
+    3.0,
+    10.0,
     56.0,
     42.0,
+    1008.0,
     33.6,
     32.0,
     30.0,
@@ -182,9 +191,9 @@ class GatedCausalGaborBank(nn.Module):
 
         self.in_norm = RMSNorm(self.d_val)
 
-        # Time-frequency grid encoder (anchor-recentered quadratures + local means + invariants).
+        # Time-frequency grid encoder (anchor-recentered quadratures + local means + 6 invariants).
         self.cell = nn.Sequential(
-            nn.Linear(3 * self.d_val + 4, self.d_grid),
+            nn.Linear(3 * self.d_val + 6, self.d_grid),
             RMSNorm(self.d_grid),
             nn.GELU(),
         )
@@ -205,11 +214,11 @@ class GatedCausalGaborBank(nn.Module):
         self.pair_proj = nn.Linear(2 * self.d_val, d_model, bias=False)
         self.out_norm = RMSNorm(d_model)
 
-        # Fused gate + causal damping head (row 0 = gate, row 1 = decay).
-        self.ctrl_head = nn.Linear(d_model, 2)
-        nn.init.zeros_(self.ctrl_head.weight[1])
+        # Fused gate + causal damping + bounded relative frequency detuning head.
+        self.ctrl_head = nn.Linear(d_model, 3)
+        nn.init.zeros_(self.ctrl_head.weight[1:])
         with torch.no_grad():
-            self.ctrl_head.bias.copy_(torch.tensor([-2.5, -4.0]))
+            self.ctrl_head.bias.copy_(torch.tensor([-2.5, -4.0, 0.0]))
         self.delta_pair = nn.Linear(d_model, 2 * self.d_val, bias=False)
         nn.init.normal_(self.delta_pair.weight, std=0.01)
         self.dec_scale = nn.Parameter(torch.tensor(1.0))
@@ -287,20 +296,60 @@ class GatedCausalGaborBank(nn.Module):
         bk, seg_total, d_val = h_seg.shape
         bt = t_u.size(0)
         group = bk // bt
-        seg = math.ceil(seg_total / n_blk)
-        pad = n_blk * seg - seg_total
-
         t_eff = t_u.clamp_max(0.0)
-        if pad > 0:
-            t_u = torch.cat([t_u[:, :1].expand(bt, pad, 1), t_u], dim=1)
-            t_eff = torch.cat([t_eff[:, :1].expand(bt, pad, 1), t_eff], dim=1)
-            dt_seg = F.pad(dt_seg, (0, 0, pad, 0))
-            h_seg = F.pad(h_seg, (0, 0, pad, 0))
 
-        t_blk = t_u.reshape(bt, n_blk, seg, 1)
-        t_eff_blk = t_eff.reshape(bt, n_blk, seg, 1)
-        dt_blk = dt_seg.reshape(bt, group, n_blk, seg, 1)
-        h_blk = h_seg.reshape(bt, group, n_blk, seg, d_val)
+        if seg_total >= n_blk:
+            q, r = divmod(seg_total, n_blk)
+            if r == 0:
+                seg = q
+                t_blk = t_u.reshape(bt, n_blk, seg, 1)
+                t_eff_blk = t_eff.reshape(bt, n_blk, seg, 1)
+                dt_blk = dt_seg.reshape(bt, group, n_blk, seg, 1)
+                h_blk = h_seg.reshape(bt, group, n_blk, seg, d_val)
+            else:
+                # Distribute at most 1 pad element per block so every block is non-empty for T >= n_blk.
+                seg = q + 1
+                n_short = n_blk - r
+                cut = n_short * q
+                t_lo = t_u[:, :cut].reshape(bt, n_short, q, 1)
+                t_eff_lo = t_eff[:, :cut].reshape(bt, n_short, q, 1)
+                t_blk = torch.cat(
+                    (
+                        torch.cat((t_lo[:, :, :1], t_lo), dim=2),
+                        t_u[:, cut:].reshape(bt, r, seg, 1),
+                    ),
+                    dim=1,
+                )
+                t_eff_blk = torch.cat(
+                    (
+                        torch.cat((t_eff_lo[:, :, :1], t_eff_lo), dim=2),
+                        t_eff[:, cut:].reshape(bt, r, seg, 1),
+                    ),
+                    dim=1,
+                )
+                dt_lo = F.pad(
+                    dt_seg[:, :cut].reshape(bt, group, n_short, q, 1), (0, 0, 1, 0)
+                )
+                dt_blk = torch.cat(
+                    (dt_lo, dt_seg[:, cut:].reshape(bt, group, r, seg, 1)), dim=2
+                )
+                h_lo = F.pad(
+                    h_seg[:, :cut].reshape(bt, group, n_short, q, d_val), (0, 0, 1, 0)
+                )
+                h_blk = torch.cat(
+                    (h_lo, h_seg[:, cut:].reshape(bt, group, r, seg, d_val)), dim=2
+                )
+        else:
+            seg = 1
+            pad = n_blk - seg_total
+            t_u_p = torch.cat([t_u[:, :1].expand(bt, pad, 1), t_u], dim=1)
+            t_eff_p = torch.cat([t_eff[:, :1].expand(bt, pad, 1), t_eff], dim=1)
+            dt_p = F.pad(dt_seg, (0, 0, pad, 0))
+            h_p = F.pad(h_seg, (0, 0, pad, 0))
+            t_blk = t_u_p.reshape(bt, n_blk, seg, 1)
+            t_eff_blk = t_eff_p.reshape(bt, n_blk, seg, 1)
+            dt_blk = dt_p.reshape(bt, group, n_blk, seg, 1)
+            h_blk = h_p.reshape(bt, group, n_blk, seg, d_val)
 
         # Non-decaying uniform block statistics (D2): every observation in the block gets weight 1.
         obs_blk = (dt_blk > 0).to(h_seg.dtype)
@@ -447,8 +496,10 @@ class GatedCausalGaborBank(nn.Module):
             triples, c_last, s_last = self._fused_ridge_recenter(
                 comp_proj, cs, phase_u, bt, group
             )
-            valid_m = cs[..., 0] > 0  # (bk, M, n_blk)
-            invariants = self._local_invariants(triples, phase_u, valid_m, bt, group)
+            valid_m = cs[..., 0] > 1e-6  # (bk, M, n_blk)
+            invariants = self._local_invariants(
+                triples, phase_u, cs[..., 0], self.period.float(), valid_m, bt, group
+            )
 
         return (
             triples,
@@ -537,11 +588,13 @@ class GatedCausalGaborBank(nn.Module):
     def _local_invariants(
         triples: torch.Tensor,
         phase_u: torch.Tensor,
+        mass: torch.Tensor,
+        periods: torch.Tensor,
         valid_m: torch.Tensor,
         bt: int,
         group: int,
     ) -> torch.Tensor:
-        """Compute amplitude, SNR, and global phase coherence directly from local-frame triples."""
+        """Compute amplitude, SNR, phase coherence, effective mass, and cycle coverage."""
         bk, m, n_blk, _, d_val = triples.shape
         cs_loc = triples[..., 1:, :]  # (bk, M, n_blk, 2, d_val)
         amp = (cs_loc.square().sum(dim=(-2, -1)) / d_val + 1e-8).sqrt().masked_fill(
@@ -574,8 +627,15 @@ class GatedCausalGaborBank(nn.Module):
             coh_cos = torch.zeros_like(amp)
             coh_sin = torch.zeros_like(amp)
 
+        pos_mass = mass.clamp_min(0.0)
+        eff_mass = (torch.log1p(pos_mass) / 8.0).masked_fill(~valid_m, 0.0)
+        cycle_cov = (
+            torch.log1p(pos_mass / periods.view(1, m, 1)) / 4.0
+        ).masked_fill(~valid_m, 0.0)
+
         return torch.stack(
-            (torch.log1p(amp), torch.log1p(snr), coh_cos, coh_sin), dim=-1
+            (torch.log1p(amp), torch.log1p(snr), coh_cos, coh_sin, eff_mass, cycle_cov),
+            dim=-1,
         ).transpose(1, 2)
 
     def _encode_future_anchors(
@@ -626,13 +686,17 @@ class GatedCausalGaborBank(nn.Module):
             obs_fut = (w_f[:, hist_len:] > 0).to(dtype)  # (bk, H, 1)
             bt_f = max(t_fut_u.size(0), bt_q)
             group_f = bk // bt_f
-            span = (q_max.expand(bt_f, -1, -1) - q_min.expand(bt_f, -1, -1)).clamp(min=1e-4)
+            raw_span = q_max.expand(bt_f, -1, -1) - q_min.expand(bt_f, -1, -1)
+            single_pt = raw_span < 1e-4  # (bt_f, 1, 1): degenerate H == 1 / identical query timestamps
+            span = raw_span.clamp(min=1e-4)
             pos = (
                 (t_fut_u.expand(bt_f, -1, -1) - q_min.expand(bt_f, -1, -1)) / span
             ).clamp(0.0, 1.0)
             bin_idx_u = (pos * self.n_fut).long().clamp(max=self.n_fut - 1)  # (bt_f, H, 1)
 
             one_hot_f = F.one_hot(bin_idx_u.squeeze(-1), self.n_fut).float()  # (bt_f, H, n_fut)
+            # When all queries share one coordinate (e.g. H == 1), populate every future slot uniformly.
+            one_hot_f = torch.where(single_pt, torch.ones_like(one_hot_f), one_hot_f)
             # Multiply obs_fut into h_fut once to reuse channel-independent one_hot.
             obs_g = obs_fut.view(bt_f, group_f, -1, 1)
             h_obs = (h_fut.view(bt_f, group_f, -1, d_val) * obs_g).permute(0, 2, 1, 3).reshape(
@@ -665,6 +729,16 @@ class GatedCausalGaborBank(nn.Module):
             masked_abs = h_fut.abs() * obs_fut
             fut_peak = torch.zeros(bk, self.n_fut, d_val, device=device, dtype=dtype)
             fut_peak = fut_peak.scatter_reduce(1, bin_idx_bk, masked_abs, reduce="amax").float()
+            single_bk = (
+                single_pt.expand(bk, 1, 1)
+                if bt_f == 1
+                else single_pt[:, None].expand(bt_f, group_f, 1, 1).reshape(bk, 1, 1)
+            )
+            fut_peak = torch.where(
+                single_bk,
+                masked_abs.amax(dim=1, keepdim=True).expand(-1, self.n_fut, -1).float(),
+                fut_peak,
+            )
 
             fut_box = self.fut_box_proj(torch.cat((fut_mean, fut_peak), dim=-1).to(dtype))
             fut_tokens = fut_tokens + fut_box.masked_fill(~fut_valid.unsqueeze(-1), 0.0)
@@ -701,7 +775,12 @@ class GatedCausalGaborBank(nn.Module):
         dt_w: torch.Tensor,
         history_length: int | None = None,
         query_steps: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, SpectralState]:
+        *,
+        return_mask: bool = False,
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor, SpectralState]
+        | tuple[torch.Tensor, torch.Tensor, SpectralState, torch.Tensor]
+    ):
         """Encode multi-scale historical, future, and spectral latents from a unified Gabor grid."""
         bk = val_tokens.size(0)
         h_grid = self.in_norm(val_tokens)
@@ -797,6 +876,14 @@ class GatedCausalGaborBank(nn.Module):
         z_cutoff = self.pair_proj(torch.cat((c_last, s_last), dim=-1).to(dtype))
         z = torch.cat((z[:, : self.num_blocks], z[:, self.num_blocks :] + z_cutoff), dim=1)
         z = self.out_norm(z)
+        if return_mask:
+            hist_valid = valid.any(dim=-1) | box_valid  # (bk, n_hist)
+            if self.n_fut > 0:
+                fut_mask = torch.ones((bk, self.n_fut), device=z.device, dtype=torch.bool)
+                anchor_valid = torch.cat((hist_valid, fut_mask), dim=1)
+            else:
+                anchor_valid = hist_valid
+            return z, anchors, (c_last, s_last), anchor_valid
         return z, anchors, (c_last, s_last)
 
     def decode(
@@ -805,19 +892,21 @@ class GatedCausalGaborBank(nn.Module):
         raw_state: SpectralState,
         t_step_query: torch.Tensor,
     ) -> torch.Tensor:
-        """Synthesize gated harmonic features with causal damping in compact `d_val` space."""
+        """Synthesize gated harmonic features with causal damping and bounded detuning."""
         bk, m, _ = z_spectral.shape
         c_raw, s_raw = raw_state
 
         ctrl = self.ctrl_head(z_spectral).float()
         gate = torch.sigmoid(ctrl[..., :1]) * (self.dec_scale.float() / math.sqrt(m))
-        decay_rate = 2.0 * torch.sigmoid(ctrl[..., 1:])
+        decay_rate = 2.0 * torch.sigmoid(ctrl[..., 1:2])
+        freq_shift = 0.1 * torch.tanh(ctrl[..., 2:3])
 
         dc, ds = (0.5 * torch.tanh(self.delta_pair(z_spectral).float())).chunk(2, dim=-1)
         c_eff = c_raw + dc
         s_eff = s_raw + ds
 
         omega_base = self.omega.float().view(1, 1, m)
+        omega_eff = omega_base * (1.0 + freq_shift.transpose(1, 2))  # (BK, 1, M)
         tau = (
             self.raw_q.exp().clamp(2.0, 24.0).view(1, 1, m)
             * self.period.float().view(1, 1, m)
@@ -826,22 +915,20 @@ class GatedCausalGaborBank(nn.Module):
 
         t_u = self._unique_time(t_step_query).float()
         bt, h, _ = t_u.shape
-        angles = t_u * omega_base  # (bt, H, M)
-        cos_t, sin_t = angles.cos(), angles.sin()
         t_pos = t_u.clamp(min=0.0)
 
         if bt == 1 or bt == bk:
+            angles = t_u * omega_eff
             env = (t_pos * rate).clamp(min=-30.0).exp() * gate.transpose(1, 2)
-            cos_q = cos_t * env
-            sin_q = sin_t * env
         else:
             group = bk // bt
+            angles = (t_u[:, None] * omega_eff.view(bt, group, 1, m)).reshape(bk, h, m)
             env = (
                 (t_pos[:, None] * rate.view(bt, group, 1, m)).clamp(min=-30.0).exp()
                 * gate.view(bt, group, 1, m)
-            )
-            cos_q = (cos_t[:, None] * env).reshape(bk, h, m)
-            sin_q = (sin_t[:, None] * env).reshape(bk, h, m)
+            ).reshape(bk, h, m)
 
+        cos_q = angles.cos() * env
+        sin_q = angles.sin() * env
         out_val = torch.baddbmm(torch.bmm(cos_q, c_eff), sin_q, s_eff)
         return self.in_proj(out_val.to(z_spectral.dtype))
