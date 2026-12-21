@@ -10,7 +10,7 @@ from typing import Literal
 
 import torch
 
-from .inputs import adapt_inputs
+from .inputs import adapt_inputs, augment_cross_variate_covariates
 from .normalization import Standardizer
 from .perceiver import Perceiver, PerceiverConfig
 from .temporal import TimeGrid
@@ -97,11 +97,26 @@ class TSICL:
         grid = torch.linspace(
             model.start_quantile, model.end_quantile, model.nb_quantiles, dtype=torch.float64
         )
+        self._quantile_grid = grid
         self._quantile_indices = {round(float(q), 8): i for i, q in enumerate(grid.tolist())}
         self._median = int((grid - 0.5).abs().argmin().item())
         self._deciles = sorted(
             {int((grid - q).abs().argmin().item()) for q in DEFAULT_QUANTILE_LEVELS}
         )
+        self._all_quantiles = list(range(model.nb_quantiles))
+        # Trapezoidal integration weights over the full quantile grid [0, 1] for E[Y].
+        if model.nb_quantiles == 1:
+            mean_w = torch.ones(1, dtype=torch.float32)
+        else:
+            edges = torch.cat(
+                (
+                    torch.zeros(1, dtype=torch.float64),
+                    0.5 * (grid[:-1] + grid[1:]),
+                    torch.ones(1, dtype=torch.float64),
+                )
+            )
+            mean_w = edges.diff().float()
+        self._mean_weights = mean_w
 
     @staticmethod
     def _positive_int(value: int, name: str) -> None:
@@ -277,20 +292,38 @@ class TSICL:
         keep_indices: list[int] | None = None,
         prevalidated: bool = False,
         static_covars: torch.Tensor | None = None,
+        rollout_paths: int = 5,
     ) -> torch.Tensor:
-        """Extend history with block medians in original units and refit each window."""
+        """Forecast up to `horizon` steps using deterministic quantile-stratified multi-path rollout."""
         context = series.shape[1]
+        batch = series.shape[0]
         known_future = covariates is not None and covariates.shape[2] > context
         out_scaler = None
         if not denormalize:
             out_scaler = Standardizer.fit(series[:, -lookback:])
         forecasts = []
         current_covars = covariates
+        n_paths = 1 if horizon <= self.max_target_length else min(rollout_paths, self.forecaster.nb_quantiles)
+        path_indices = (
+            [self._median]
+            if n_paths == 1
+            else [
+                int((self._quantile_grid - (k + 0.5) / n_paths).abs().argmin().item())
+                for k in range(n_paths)
+            ]
+        )
+        target_levels = (
+            self._quantile_grid.to(device=series.device, dtype=torch.float32)
+            if keep_indices is None
+            else self._quantile_grid[keep_indices].to(device=series.device, dtype=torch.float32)
+        )
+        branched = False
         for start in range(0, horizon, self.max_target_length):
             length = min(self.max_target_length, horizon - start)
             if known_future:
                 assert covariates is not None
-                current_covars = covariates[:, :, : context + start + length]
+                base_cov = covariates[:, :, : context + start + length]
+                current_covars = base_cov.repeat_interleave(n_paths, dim=0) if branched else base_cov
 
             data = self._prepare(
                 series,
@@ -301,9 +334,33 @@ class TSICL:
                 prevalidated=prevalidated,
             )
             quantiles = self._predict(data)
-            forecasts.append(quantiles if keep_indices is None else quantiles[..., keep_indices])
+            if not branched:
+                forecasts.append(quantiles if keep_indices is None else quantiles[..., keep_indices])
+            else:
+                pooled = (
+                    quantiles.view(batch, n_paths, length, -1)
+                    .permute(0, 2, 1, 3)
+                    .reshape(batch, length, -1)
+                )
+                agg = torch.quantile(pooled, target_levels, dim=-1).permute(1, 2, 0)
+                forecasts.append(agg)
+
             if start + length < horizon:
-                series = torch.cat((series, quantiles[..., self._median : self._median + 1]), dim=1)
+                if not branched and n_paths > 1:
+                    # Branch deterministically across stratified quantile trajectories after block 1.
+                    branch_vals = (
+                        quantiles[..., path_indices]
+                        .permute(0, 2, 1)
+                        .reshape(batch * n_paths, length, 1)
+                    )
+                    series = torch.cat((series.repeat_interleave(n_paths, dim=0), branch_vals), dim=1)
+                    if current_covars is not None and not known_future:
+                        current_covars = current_covars.repeat_interleave(n_paths, dim=0)
+                    if static_covars is not None:
+                        static_covars = static_covars.repeat_interleave(n_paths, dim=0)
+                    branched = True
+                else:
+                    series = torch.cat((series, quantiles[..., self._median : self._median + 1]), dim=1)
                 if current_covars is not None and not known_future:
                     # Past-only channels become unknown as we advance beyond the observed history.
                     pad = current_covars.new_full((*current_covars.shape[:2], length, 1), torch.nan)
@@ -321,7 +378,9 @@ class TSICL:
         denormalize: bool,
         quantile_indices: list[int],
         point_indices: list[int],
+        point_weights: torch.Tensor,
         static_covars: torch.Tensor | None = None,
+        rollout_paths: int = 5,
     ) -> torch.Tensor:
         context = series.shape[1]
         self._check_covariate_length(covars, context, horizon)
@@ -332,12 +391,14 @@ class TSICL:
         if covars is not None:
             covars = covars[:, :, first:]
         channels = 1 + (0 if covars is None else covars.shape[1])
-        cost = channels * (series.shape[1] + min(horizon, self.max_target_length))
+        effective_paths = 1 if horizon <= self.max_target_length else min(rollout_paths, self.forecaster.nb_quantiles)
+        cost = channels * (series.shape[1] + min(horizon, self.max_target_length)) * effective_paths
         rows = batch_size if self.token_budget is None else min(batch_size, max(1, self.token_budget // cost))
         keep = sorted(set(point_indices) | set(quantile_indices))
         remap = {idx: pos for pos, idx in enumerate(keep)}
         point_pos = [remap[i] for i in point_indices]
         quant_pos = [remap[i] for i in quantile_indices]
+        pw = point_weights.to(self.device)
         outputs = []
         start = 0
         while start < len(series):
@@ -356,13 +417,14 @@ class TSICL:
                     static_covars=static_covars[start:end].to(self.device, non_blocking=True)
                     if static_covars is not None
                     else None,
+                    rollout_paths=rollout_paths,
                 )
             except torch.cuda.OutOfMemoryError:
                 if rows == 1:
                     raise
                 rows //= 2
             else:
-                point = kept[..., point_pos].mean(dim=-1, keepdim=True)
+                point = (kept[..., point_pos] * pw).sum(dim=-1, keepdim=True)
                 outputs.append(torch.cat((point, kept[..., quant_pos]), dim=-1).cpu())
                 del kept, point
                 start = end
@@ -370,6 +432,19 @@ class TSICL:
             # The failed call's traceback has been released before retrying.
             torch.cuda.empty_cache()
         return torch.cat(outputs)
+
+    @staticmethod
+    def _squeeze_forecast(
+        point: torch.Tensor, quantiles: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Squeeze only singleton batch/variate/point dims while always preserving horizon and quantile axes."""
+        point = point.squeeze(-1)
+        leading = quantiles.ndim - 2  # (B, V) for stacked 4D, or (V,) for ragged 3D
+        for dim in range(leading - 1, -1, -1):
+            if quantiles.shape[dim] == 1:
+                quantiles = quantiles.squeeze(dim)
+                point = point.squeeze(dim)
+        return point, quantiles
 
     @torch.no_grad()
     def forecast(
@@ -385,6 +460,8 @@ class TSICL:
         squeeze_output: bool = True,
         *,
         static_covars=None,
+        cross_variate: bool = False,
+        rollout_paths: int = 5,
     ):
         """Forecast from TS-ICL tensors, arrays, DataFrames, ragged lists or covariate dicts.
 
@@ -393,6 +470,7 @@ class TSICL:
         """
         self._positive_int(prediction_length, "prediction_length")
         self._positive_int(batch_size, "batch_size")
+        self._positive_int(rollout_paths, "rollout_paths")
         if context_length is not None:
             self._positive_int(context_length, "context_length")
         lookback = min(context_length or self.max_context_length, self.max_context_length)
@@ -402,8 +480,13 @@ class TSICL:
         indices = [self._quantile_indices[q] for q in qs]
         if point_estimator not in ("mean", "median"):
             raise ValueError("point_estimator must be mean or median.")
-        # The mean estimator always averages model deciles, independent of requested quantiles.
-        point_indices = [self._median] if point_estimator == "median" else self._deciles
+        # The mean estimator integrates the full predictive quantile grid via trapezoidal weights.
+        if point_estimator == "median":
+            point_indices = [self._median]
+            point_weights = torch.ones(1, dtype=torch.float32)
+        else:
+            point_indices = self._all_quantiles
+            point_weights = self._mean_weights
         series, covars, static_c, num_var = adapt_inputs(
             inputs,
             covars,
@@ -411,6 +494,8 @@ class TSICL:
             static_covars=static_covars,
             return_static=True,
         )
+        if cross_variate and num_var > 1:
+            covars = augment_cross_variate_covariates(series, covars, num_var, prediction_length)
         self.forecaster.eval()
 
         def run(x, c, s):
@@ -423,12 +508,14 @@ class TSICL:
                 denormalize,
                 indices,
                 point_indices,
+                point_weights,
                 static_covars=s,
+                rollout_paths=rollout_paths,
             )
 
         def split(raw):
             point, quantiles = raw[..., :1], raw[..., 1:]
-            return (point.squeeze(), quantiles.squeeze()) if squeeze_output else (point, quantiles)
+            return self._squeeze_forecast(point, quantiles) if squeeze_output else (point, quantiles)
 
         if isinstance(series, torch.Tensor):
             out = run(series, covars, static_c).unflatten(0, (-1, num_var))

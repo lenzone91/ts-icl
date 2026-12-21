@@ -660,3 +660,52 @@ def test_cutoff_context_summary_anchor_gate_and_static_covariates(model):
         # First 6 features are cutoff stats + micro-EMAs (strictly invariant to empty timestamp).
         torch.testing.assert_close(c0[:, :6], c1[:, :6], atol=1e-6, rtol=1e-6)
         assert isinstance(d0, LinearDetrender)
+
+
+def test_pipeline_mean_estimator_multipath_rollout_cross_variate_and_safe_squeeze(model):
+    """Verify 99-quantile trapezoidal mean, multi-path rollout, cross-variate mode, and safe squeezing."""
+    model.cfg.max_target_length = 4
+    model.eval()
+    pipe = TSICL.from_model(model, device="cpu")
+
+    # 1. Safe squeeze_output preserves horizon and quantile dims at H=1 and Q=1.
+    hist1 = torch.randn(32)
+    pt_h1, q_h1 = pipe.forecast(hist1, prediction_length=1, quantile_levels=[0.5])
+    assert pt_h1.shape == (1,) and q_h1.shape == (1, 1)
+
+    # 2. point_estimator="mean" integrates all 99 quantiles with trapezoidal weights summing to 1.
+    torch.testing.assert_close(pipe._mean_weights.sum(), torch.tensor(1.0))
+    pt_mean, _ = pipe.forecast(hist1, prediction_length=4, point_estimator="mean", squeeze_output=False)
+    all_levels = [round(float(q), 8) for q in pipe._quantile_grid.tolist()]
+    _, q_all = pipe.forecast(hist1, prediction_length=4, quantile_levels=all_levels, squeeze_output=False)
+    expected_mean = (q_all * pipe._mean_weights).sum(dim=-1, keepdim=True)
+    torch.testing.assert_close(pt_mean, expected_mean, atol=1e-5, rtol=1e-5)
+
+    # 3. Multi-path rollout (H=10 > max_target_length=4) is deterministic, monotone, and supports static_covars.
+    hist_b = torch.randn(2, 32, 1)
+    stat_b = torch.tensor([[1.0, 2.0], [3.0, -1.0]])
+    _, q_roll_a = pipe.forecast(hist_b, prediction_length=10, static_covars=stat_b, rollout_paths=5, squeeze_output=False)
+    _, q_roll_b = pipe.forecast(hist_b, prediction_length=10, static_covars=stat_b, rollout_paths=5, squeeze_output=False)
+    torch.testing.assert_close(q_roll_a, q_roll_b)
+    assert q_roll_a.isfinite().all() and (q_roll_a.diff(dim=-1) >= -1e-6).all()
+    # Multi-path rollout differs on block 2+ from single median path (rollout_paths=1), identical on block 1.
+    _, q_roll_1 = pipe.forecast(hist_b, prediction_length=10, static_covars=stat_b, rollout_paths=1, squeeze_output=False)
+    torch.testing.assert_close(q_roll_a[:, :, :4], q_roll_1[:, :, :4])
+    assert not torch.allclose(q_roll_a[:, :, 4:], q_roll_1[:, :, 4:])
+
+    # 4. cross_variate=True lets variate 0 attend to variate 1's history while cross_variate=False stays independent.
+    mv = torch.randn(1, 32, 2)
+    mv_alt = mv.clone()
+    mv_alt[0, -4:, 1] += 10.0  # alter profile (a constant offset is removed by Standardizer)
+    _, q_ind_0 = pipe.forecast(mv, prediction_length=4, cross_variate=False, squeeze_output=False)
+    _, q_ind_1 = pipe.forecast(mv_alt, prediction_length=4, cross_variate=False, squeeze_output=False)
+    torch.testing.assert_close(q_ind_0[:, 0], q_ind_1[:, 0])
+
+    _, q_cv_0 = pipe.forecast(mv, prediction_length=4, cross_variate=True, squeeze_output=False)
+    _, q_cv_1 = pipe.forecast(mv_alt, prediction_length=4, cross_variate=True, squeeze_output=False)
+    assert not torch.allclose(q_cv_0[:, 0], q_cv_1[:, 0])
+
+    # cross_variate=True also composes cleanly with known future covariates.
+    fut_cov = torch.randn(1, 36, 1)
+    _, q_cv_cov = pipe.forecast(mv, covars=fut_cov, prediction_length=4, cross_variate=True, squeeze_output=False)
+    assert q_cv_cov.shape == (1, 2, 4, 9) and q_cv_cov.isfinite().all()

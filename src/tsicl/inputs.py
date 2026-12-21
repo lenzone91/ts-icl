@@ -311,6 +311,44 @@ def validate_static_inputs(
     )
 
 
+def augment_cross_variate_covariates(
+    series: torch.Tensor | list[torch.Tensor],
+    covars: torch.Tensor | list[torch.Tensor] | None,
+    num_var: int,
+    horizon: int,
+) -> torch.Tensor | list[torch.Tensor] | None:
+    """Append the other `V - 1` target histories as past-only covariates for each target variate."""
+    if num_var <= 1:
+        return covars
+
+    def augment_block(x: torch.Tensor, c: torch.Tensor | None) -> torch.Tensor:
+        # x: (B * V, T, 1), c: (B * V, C, T or T + H, 1) or None.
+        bv, t_len, _ = x.shape
+        b = bv // num_var
+        xv = x.view(b, num_var, t_len, 1)
+        peers = torch.stack(
+            [
+                torch.cat((xv[:, :v], xv[:, v + 1 :]), dim=1)
+                for v in range(num_var)
+            ],
+            dim=1,
+        ).reshape(bv, num_var - 1, t_len, 1)
+        if c is None:
+            return peers
+        if c.shape[2] > t_len:
+            pad = peers.new_full((bv, num_var - 1, c.shape[2] - t_len, 1), torch.nan)
+            peers = torch.cat((peers, pad), dim=2)
+        return torch.cat((c, peers), dim=1)
+
+    if isinstance(series, torch.Tensor):
+        assert covars is None or isinstance(covars, torch.Tensor)
+        return augment_block(series, covars)
+    return [
+        augment_block(x, None if covars is None else covars[i])
+        for i, x in enumerate(series)
+    ]
+
+
 def adapt_inputs(
     inputs,
     covars: list | torch.Tensor | np.ndarray | None = None,

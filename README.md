@@ -64,20 +64,24 @@ Le masque `valid` résume chaque ligne par un booléen. Les trois canaux sont
 valides. La dernière vente observée est celle de J−1. Sa valeur transformée
 sert de référence aux 99 quantiles. Les dates, elles, restent relatives à J.
 
-**2. Les trois banques jouent des rôles différents.** LOW lit les observations
-par attention autour de positions temporelles appelées ancres. MID et HIGH
-mesurent des composantes périodiques avec des [banques de Gabor](src/tsicl/temporal.py).
-MID couvre les périodes de 36 à 2 048 pas et HIGH celles de 2 à moins de 36.
-Chaque [ChannelBlock](src/tsicl/covariates.py) mélange d’abord les canaux à
-position latente fixée, puis les positions au sein de chaque canal. Le décodeur
-additionne les trois représentations à chaque date demandée.
+**2. L’encodeur unifie temps et fréquences dans une seule banque de Gabor causale.**
+[GatedCausalGaborBank](src/tsicl/temporal.py) analyse chaque canal sur une grille
+temps-fréquence causale (blocs globaux, blocs récents et ancres futures dédiées) avec
+projections ridge 2×2, puis lit cette grille le long des deux axes pour produire des
+latents temporels et spectraux. Chaque [ChannelBlock](src/tsicl/covariates.py) mélange
+les positions au sein de chaque canal puis les canaux entre eux. Au décodage,
+[TemporalLatentDecoder](src/tsicl/layers.py) (biais gaussien multi-échelle temps/log-temps)
+et le décodeur harmonique amorti à détuning borné sont additionnés à chaque date demandée.
 
 **3. Une promotion connue emprunte plusieurs chemins.** Elle entre dans
-l’encodage du canal, puis dans le mélange des latents. `HorizonRead` reçoit
-aussi directement son embedding à J+1. Enfin, les [deux lectures de
-l’historique](src/tsicl/retrieval.py) récupèrent des valeurs de la cible.
-La première utilise la ressemblance entre covariables, la seconde la phase
-de cycles périodiques. Dans les deux cas, une vente manquante est exclue.
+l’encodage du canal (ancres futures), puis dans le mélange des latents. `HorizonRead`
+reçoit directement son embedding à J+1. Les [lectures de l’historique](src/tsicl/retrieval.py)
+combinent une récupération par canal filtrée sur les covariables connues dans le futur
+(`CovariateRetrieval`), une récupération périodique conditionnée par la série
+(`PeriodicRetrieval`), et un ridge fermé multi-échelle non linéaire et décalé sur les
+innovations harmoniques (`FourierInnovationRidge`). Dans tous les cas, une vente manquante
+est exclue. Un résumé haute résolution du cutoff (`last_target`, micro-EMA) et du contexte
+global complète la prévision avant une porte apprise sur l’ancrage `last_target`.
 
 L’exemple modifie les étiquettes puis annule la promotion à J+1. Observe ce
 qui change entre les trois appels. Avec des poids aléatoires, on vérifie la
