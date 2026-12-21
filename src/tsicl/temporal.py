@@ -158,10 +158,9 @@ class GatedCausalGaborBank(nn.Module):
         self.register_buffer("max_dw", max_dw, persistent=True)
         self.raw_q = nn.Parameter(init_q.log())
 
-        self.in_norm = nn.LayerNorm(d_model)
+        self.in_norm = nn.LayerNorm(self.d_grid)
 
         # Time-frequency grid encoder (anchor-recentered quadratures + local means + invariants).
-        self.compress = nn.Linear(d_model, self.d_grid, bias=False)
         self.cell = nn.Sequential(
             nn.Linear(3 * self.d_grid + 4, self.d_grid),
             nn.LayerNorm(self.d_grid),
@@ -179,8 +178,8 @@ class GatedCausalGaborBank(nn.Module):
             self.fut_box_proj = nn.Linear(2 * self.d_grid, self.d_grid)
         self.out_proj = nn.Linear(self.d_grid, d_model)
 
-        # Full-rank cutoff spectral projection for harmonic decoding and spectral latents.
-        self.in_proj = nn.Linear(d_model, d_model, bias=False)
+        # Cutoff spectral projection lifted from d_grid to d_model for harmonic decoding.
+        self.in_proj = nn.Linear(self.d_grid, d_model, bias=False)
         self.pair_proj = nn.Linear(2 * d_model, d_model, bias=False)
         self.out_norm = nn.LayerNorm(d_model)
 
@@ -492,8 +491,8 @@ class GatedCausalGaborBank(nn.Module):
         tau: torch.Tensor,
         t_end_last: torch.Tensor,
     ) -> SpectralState:
-        """Exact full-rank (d_model) causal Gabor projection at the historical cutoff anchor (t = 0)."""
-        bk, _, d_model = h_hist.shape
+        """Exact causal Gabor projection at the historical cutoff anchor (t = 0), lifted to d_model."""
+        bk, _, d_in = h_hist.shape
         w = ((t_hist.clamp_max(0.0) - t_end_last) / tau).clamp(
             min=-30.0, max=0.0
         ).exp() * dt_hist
@@ -507,7 +506,7 @@ class GatedCausalGaborBank(nn.Module):
         proj = (
             torch.bmm(weights.to(h_hist.dtype), h_hist)
             .float()
-            .view(bk, 3, self.M, d_model)
+            .view(bk, 3, self.M, d_in)
         )
         denom = w.sum(dim=1).clamp(min=1e-6).unsqueeze(-1)
         cos_mean = cos_w.sum(dim=1).unsqueeze(-1) / denom
@@ -642,8 +641,7 @@ class GatedCausalGaborBank(nn.Module):
         query_steps: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, SpectralState]:
         """Encode multi-scale historical, future, and spectral latents from a unified Gabor grid."""
-        h_full = self.in_norm(val_tokens)
-        h_grid = self.compress(h_full)
+        h_grid = self.in_norm(val_tokens)
         t_f = t_step.float()
         w_f = dt_w.float()
         hist_len = (
@@ -661,7 +659,7 @@ class GatedCausalGaborBank(nn.Module):
             self._causal_block_projections(h_grid, t_f, w_f, omega, tau, hist_len)
         )
         c_raw, s_raw = self._cutoff_projection(
-            h_full[:, :hist_len],
+            h_grid[:, :hist_len],
             t_f[:, :hist_len],
             w_f[:, :hist_len],
             omega,
@@ -696,7 +694,7 @@ class GatedCausalGaborBank(nn.Module):
         )
 
         spectral = self._axial_read(
-            (freq + self.q_freq.to(dtype)).expand(h_full.size(0), -1, -1),
+            (freq + self.q_freq.to(dtype)).expand(h_grid.size(0), -1, -1),
             keys.transpose(1, 2),
             values.transpose(1, 2),
             valid.transpose(1, 2),

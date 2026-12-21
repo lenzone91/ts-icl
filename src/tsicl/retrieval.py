@@ -8,10 +8,11 @@ from torch.nn import functional as F
 
 
 class _TargetRead(nn.Module):
-    def __init__(self, d):
+    def __init__(self, d, d_in=None):
         super().__init__()
+        d_in = d if d_in is None else d_in
         self.out = nn.Linear(16, d, bias=False)
-        self.value = nn.Linear(d, 16)
+        self.value = nn.Linear(d_in, 16)
 
     def _read(self, query, key, target, mask):
         v = self.value(target)
@@ -27,24 +28,27 @@ class _TargetRead(nn.Module):
 class CovariateRetrieval(_TargetRead):
     """Match each forecast query to the mean observed covariate embedding at each past step."""
 
-    def __init__(self, d):
-        super().__init__(d)
-        self.key = nn.Linear(d, 16)
+    def __init__(self, d, d_in=None):
+        super().__init__(d, d_in)
+        d_in = d if d_in is None else d_in
+        # Bias-free key projection keeps NaN-padded futures identical to past-only inputs.
+        self.key = nn.Linear(d_in, 16, bias=False)
         self.query = nn.Linear(d, 16)
 
     def forward(self, q, target, cov, observed, mask):
         length = target.size(1)
         pooled = cov.sum(1) / observed.sum(1).clamp_min(1).unsqueeze(-1)
+        query = self.query(q)
         if pooled.size(1) > length:
-            q = q + pooled[:, length:]
-        return self._read(self.query(q), self.key(pooled[:, :length]), target, mask)
+            query = query + self.key(pooled[:, length:])
+        return self._read(query, self.key(pooled[:, :length]), target, mask)
 
 
 class PeriodicRetrieval(_TargetRead):
     """Match past and future phases with a learned weight per period."""
 
-    def __init__(self, d):
-        super().__init__(d)
+    def __init__(self, d, d_in=None):
+        super().__init__(d, d_in)
         periods = torch.tensor([2.0, 7.0, 12.0, 24.0, 48.0, 168.0, 365.0, 720.0])
         self.register_buffer("omega", 2 * torch.pi / periods)
         self.weight = nn.Parameter(torch.ones_like(periods))

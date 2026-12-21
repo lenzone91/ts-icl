@@ -79,8 +79,6 @@ class Perceiver(nn.Module):
         self.m_low = cfg.num_latents // 3
         self.m_spec = cfg.num_latents - self.m_low
 
-        self.role_emb = nn.Parameter(torch.randn(3, d) * 0.2)
-
         self.low_dec = PreNormCrossBlock(
             d, cfg.nhead, cfg.d_ff, dropout=cfg.dropout, use_temporal_bias=True
         )
@@ -90,6 +88,9 @@ class Perceiver(nn.Module):
             num_latents=self.m_spec,
             num_blocks=self.m_low,
         )
+        d_tok = self.bank.d_grid
+        self.role_emb = nn.Parameter(torch.randn(2, d_tok) * 0.2)
+        self.query_emb = nn.Parameter(torch.randn(d) * 0.2)
         self.horizon_read = HorizonRead(d, cfg.nhead, cfg.dropout)
         self.lat_blocks = nn.ModuleList(
             ChannelBlock(d, cfg.nhead, cfg.d_ff, cfg.dropout)
@@ -114,9 +115,10 @@ class Perceiver(nn.Module):
         # At zero logits, softplus(0) * spacing gives a slope of 3 in asinh space.
         self.gap_scale = 3.0 * step / math.log(2)
 
-        self.joint = nn.Sequential(nn.Linear(1, 64), nn.GELU(), nn.Linear(64, d))
-        self.retrieve = CovariateRetrieval(d)
-        self.periodic_read = PeriodicRetrieval(d)
+        self.joint = nn.Sequential(nn.Linear(1, 64), nn.GELU(), nn.Linear(64, d_tok))
+        self.direct_proj = nn.Linear(d_tok, d, bias=False)
+        self.retrieve = CovariateRetrieval(d, d_tok)
+        self.periodic_read = PeriodicRetrieval(d, d_tok)
         self.innovation_ridge = (
             FourierInnovationRidge(
                 d,
@@ -327,7 +329,7 @@ class Perceiver(nn.Module):
         batch, k = z.shape[:2]
         zt = self.lat_ln(z.flatten(0, 1))
         query_steps = across_channels(queries, k)
-        query = self.role_emb[2].expand(*query_steps.shape[:2], -1)
+        query = self.query_emb.expand(*query_steps.shape[:2], -1)
         q_low = self.low_dec_ln(
             self.low_dec(
                 query,
@@ -346,7 +348,7 @@ class Perceiver(nn.Module):
         # Zero inputs can still produce nonzero embeddings through learned biases.
         cov_observed = observed[:, 1:]
         cov = values[:, 1:].masked_fill(~cov_observed[..., None], 0)
-        direct = cov[:, :, length:] if values.size(2) > length else 0
+        direct = self.direct_proj(cov[:, :, length:]) if values.size(2) > length else 0
         q = self.horizon_read(decoded, valid, direct)
         target = values[:, 0, :length]
         by_covariates = self.retrieve(q, target, cov, cov_observed, mask)

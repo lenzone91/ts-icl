@@ -145,7 +145,6 @@ def test_gabor_decode_frequency_shift_and_damping_gradients():
     for name in (
         "freq_shift_head",
         "decay_head",
-        "compress",
         "kv",
         "box_proj",
         "fut_box_proj",
