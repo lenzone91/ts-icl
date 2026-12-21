@@ -13,7 +13,12 @@ from .layers import RMSNorm, safe_key_mask, signed_time_features
 
 class TimeGrid:
     @staticmethod
-    def validate(context, combined, covariate_coords, covariates):
+    def validate(
+        context: torch.Tensor,
+        combined: torch.Tensor,
+        covariate_coords: torch.Tensor | None,
+        covariates: torch.Tensor | None,
+    ) -> None:
         """The combined grid must start with the actual history, even for interleaved queries."""
         length = context.shape[1]
         if not torch.isfinite(combined).all() or not torch.equal(
@@ -162,6 +167,17 @@ class GatedCausalGaborBank(nn.Module):
         self.register_buffer("omega", omega, persistent=True)
         self.register_buffer("period", periods, persistent=False)
         self.register_buffer("freq_coords", torch.log(periods)[:, None] / 8.0, persistent=False)
+        self.register_buffer(
+            "causal_mask",
+            torch.tril(torch.ones(self.n_hist, self.n_hist, dtype=torch.bool)),
+            persistent=False,
+        )
+        if self.n_fut > 0:
+            self.register_buffer(
+                "fut_centers",
+                (torch.arange(self.n_fut, dtype=torch.float32) + 0.5) / self.n_fut,
+                persistent=False,
+            )
         self.raw_q = nn.Parameter(init_q.log())
 
         self.in_norm = RMSNorm(self.d_val)
@@ -405,10 +421,9 @@ class GatedCausalGaborBank(nn.Module):
         # Semigroup transition matrix A[k, b] = exp((t_end[b] - t_end[k]) / tau) for b <= k, else 0.
         t_anchors_u = t_end.squeeze(2)  # (bt, n_blk, 1)
         dt_anchors = t_anchors_u[:, None, :, :] - t_anchors_u[:, :, None, :]
-        causal_mask = torch.tril(torch.ones(n_blk, n_blk, device=h.device, dtype=torch.bool))
         decay_m = (
             (dt_anchors.clamp_max(0.0) / tau.view(1, 1, 1, self.M)).exp()
-            * causal_mask.view(1, n_blk, n_blk, 1)
+            * self.causal_mask.view(1, n_blk, n_blk, 1)
         ).permute(0, 3, 1, 2).reshape(bt * self.M, n_blk, n_blk)
 
         # Compose projections and moments together in one FP32 batched matmul across all channels.
@@ -428,101 +443,12 @@ class GatedCausalGaborBank(nn.Module):
             )
             comp_proj = comp[..., : 3 * d_val].view(bk, self.M, n_blk, 3, d_val)
             cs = comp[..., 3 * d_val :]
-
-            denom = cs[..., 0].clamp(min=1e-6)
-            inv_d = 1.0 / denom
-            cos_mean = cs[..., 1] * inv_d
-            sin_mean = cs[..., 2] * inv_d
-
-            ridge = 0.05
-            xx_sum = cs[..., 3]
-            yy_sum = cs[..., 0] - xx_sum
-            xy_sum = cs[..., 4]
-            xx = (xx_sum * inv_d - cos_mean.square()).clamp_min(0.0) + ridge
-            yy = (yy_sum * inv_d - sin_mean.square()).clamp_min(0.0) + ridge
-            xy = xy_sum * inv_d - cos_mean * sin_mean
-            inv_det_d = inv_d / (xx * yy - xy.square()).clamp_min(ridge**2)
-
-            a11 = (yy * inv_det_d).view(bt, group, self.M, n_blk)
-            a12 = (-xy * inv_det_d).view(bt, group, self.M, n_blk)
-            a22 = (xx * inv_det_d).view(bt, group, self.M, n_blk)
-            cm_g = cos_mean.view(bt, group, self.M, n_blk)
-            sm_g = sin_mean.view(bt, group, self.M, n_blk)
-            a13 = -(a11 * cm_g + a12 * sm_g)
-            a23 = -(a12 * cm_g + a22 * sm_g)
-
-            # Compose 2x2 ridge inverse with local-frame rotation R(phi) into one 3x3 matrix.
             phase_u = t_anchors_u.transpose(1, 2) * omega.view(1, self.M, 1)  # (bt, M, n_blk)
-            cos_u = phase_u.cos()
-            sin_u = phase_u.sin()
-            ca, sa = cos_u[:, None], sin_u[:, None]
-
-            r11 = (ca * a11 + sa * a12).reshape(bk, self.M, n_blk)
-            r12 = (ca * a12 + sa * a22).reshape(bk, self.M, n_blk)
-            r13 = (ca * a13 + sa * a23).reshape(bk, self.M, n_blk)
-            r21 = (-sa * a11 + ca * a12).reshape(bk, self.M, n_blk)
-            r22 = (-sa * a12 + ca * a22).reshape(bk, self.M, n_blk)
-            r23 = (-sa * a13 + ca * a23).reshape(bk, self.M, n_blk)
-            z0 = torch.zeros_like(inv_d)
-            mat = torch.stack(
-                (
-                    torch.stack((z0, z0, inv_d), dim=-1),
-                    torch.stack((r11, r12, r13), dim=-1),
-                    torch.stack((r21, r22, r23), dim=-1),
-                ),
-                dim=-2,
-            )  # (bk, M, n_blk, 3, 3)
-
-            triples = torch.bmm(
-                mat.reshape(-1, 3, 3), comp_proj.reshape(-1, 3, d_val)
-            ).view(bk, self.M, n_blk, 3, d_val)
-
-            # Cell invariants directly from local-frame (c_loc, s_loc):
-            # norm is rotation-invariant, and global coherence rotates by scalar exp(i * dphi).
+            triples, c_last, s_last = self._fused_ridge_recenter(
+                comp_proj, cs, phase_u, bt, group
+            )
             valid_m = cs[..., 0] > 0  # (bk, M, n_blk)
-            cs_loc = triples[..., 1:, :]  # (bk, M, n_blk, 2, d_val)
-            amp = (cs_loc.square().sum(dim=(-2, -1)) / d_val + 1e-8).sqrt().masked_fill(
-                ~valid_m, 0.0
-            )
-            snr = (amp / amp.mean(dim=1, keepdim=True).clamp(min=1e-4)).masked_fill(
-                ~valid_m, 0.0
-            )
-
-            if n_blk > 1:
-                c_loc = triples[..., 1, :]
-                s_loc = triples[..., 2, :]
-                re_loc = (cs_loc[:, :, 1:] * cs_loc[:, :, :-1]).sum(dim=(-2, -1)) / d_val
-                im_loc = (
-                    s_loc[:, :, 1:] * c_loc[:, :, :-1] - c_loc[:, :, 1:] * s_loc[:, :, :-1]
-                ).sum(dim=-1) / d_val
-                dphi_u = phase_u[:, :, 1:] - phase_u[:, :, :-1]
-                cd, sd = dphi_u.cos()[:, None], dphi_u.sin()[:, None]
-                re_g = re_loc.view(bt, group, self.M, n_blk - 1)
-                im_g = im_loc.view(bt, group, self.M, n_blk - 1)
-                re_dot = (re_g * cd - im_g * sd).reshape(bk, self.M, n_blk - 1)
-                im_dot = (im_g * cd + re_g * sd).reshape(bk, self.M, n_blk - 1)
-                coh_denom = (amp[:, :, 1:] * amp[:, :, :-1]).clamp(min=1e-6)
-                pair_valid = valid_m[:, :, 1:] & valid_m[:, :, :-1]
-                coh_cos = (re_dot / coh_denom).clamp(-1.0, 1.0).masked_fill(~pair_valid, 0.0)
-                coh_sin = (im_dot / coh_denom).clamp(-1.0, 1.0).masked_fill(~pair_valid, 0.0)
-                zeros = torch.zeros_like(amp[:, :, :1])
-                coh_cos = torch.cat((zeros, coh_cos), dim=2)
-                coh_sin = torch.cat((zeros, coh_sin), dim=2)
-            else:
-                coh_cos = torch.zeros_like(amp)
-                coh_sin = torch.zeros_like(amp)
-
-            invariants = torch.stack(
-                (torch.log1p(amp), torch.log1p(snr), coh_cos, coh_sin), dim=-1
-            ).transpose(1, 2)  # (bk, n_blk, M, 4)
-
-            # Recover global-frame cutoff quadratures only at the final anchor (1/n_blk cost).
-            c_last_loc = triples[:, :, -1, 1].view(bt, group, self.M, d_val)
-            s_last_loc = triples[:, :, -1, 2].view(bt, group, self.M, d_val)
-            cl_cos = cos_u[:, None, :, -1:]
-            cl_sin = sin_u[:, None, :, -1:]
-            c_last = (c_last_loc * cl_cos - s_last_loc * cl_sin).reshape(bk, self.M, d_val)
-            s_last = (s_last_loc * cl_cos + c_last_loc * cl_sin).reshape(bk, self.M, d_val)
+            invariants = self._local_invariants(triples, phase_u, valid_m, bt, group)
 
         return (
             triples,
@@ -535,6 +461,122 @@ class GatedCausalGaborBank(nn.Module):
             box_peak,
             box_valid,
         )
+
+    @staticmethod
+    def _fused_ridge_recenter(
+        comp_proj: torch.Tensor,
+        cs: torch.Tensor,
+        phase_u: torch.Tensor,
+        bt: int,
+        group: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compose 2x2 ridge inverse with local-frame rotation into one 3x3 batched matmul."""
+        bk, m, n_blk, _, d_val = comp_proj.shape
+        denom = cs[..., 0].clamp(min=1e-6)
+        inv_d = 1.0 / denom
+        cos_mean = cs[..., 1] * inv_d
+        sin_mean = cs[..., 2] * inv_d
+
+        ridge = 0.05
+        xx_sum = cs[..., 3]
+        yy_sum = cs[..., 0] - xx_sum
+        xy_sum = cs[..., 4]
+        xx = (xx_sum * inv_d - cos_mean.square()).clamp_min(0.0) + ridge
+        yy = (yy_sum * inv_d - sin_mean.square()).clamp_min(0.0) + ridge
+        xy = xy_sum * inv_d - cos_mean * sin_mean
+        inv_det_d = inv_d / (xx * yy - xy.square()).clamp_min(ridge**2)
+
+        a11 = (yy * inv_det_d).view(bt, group, m, n_blk)
+        a12 = (-xy * inv_det_d).view(bt, group, m, n_blk)
+        a22 = (xx * inv_det_d).view(bt, group, m, n_blk)
+        cm_g = cos_mean.view(bt, group, m, n_blk)
+        sm_g = sin_mean.view(bt, group, m, n_blk)
+        a13 = -(a11 * cm_g + a12 * sm_g)
+        a23 = -(a12 * cm_g + a22 * sm_g)
+
+        cos_u = phase_u.cos()
+        sin_u = phase_u.sin()
+        ca, sa = cos_u[:, None], sin_u[:, None]
+        z0 = torch.zeros_like(inv_d)
+        mat = torch.stack(
+            (
+                torch.stack((z0, z0, inv_d), dim=-1),
+                torch.stack(
+                    (
+                        (ca * a11 + sa * a12).reshape(bk, m, n_blk),
+                        (ca * a12 + sa * a22).reshape(bk, m, n_blk),
+                        (ca * a13 + sa * a23).reshape(bk, m, n_blk),
+                    ),
+                    dim=-1,
+                ),
+                torch.stack(
+                    (
+                        (-sa * a11 + ca * a12).reshape(bk, m, n_blk),
+                        (-sa * a12 + ca * a22).reshape(bk, m, n_blk),
+                        (-sa * a13 + ca * a23).reshape(bk, m, n_blk),
+                    ),
+                    dim=-1,
+                ),
+            ),
+            dim=-2,
+        )  # (bk, M, n_blk, 3, 3)
+
+        triples = torch.bmm(
+            mat.reshape(-1, 3, 3), comp_proj.reshape(-1, 3, d_val)
+        ).view(bk, m, n_blk, 3, d_val)
+
+        # Recover global-frame cutoff quadratures only at the final anchor (1/n_blk cost).
+        c_last_loc = triples[:, :, -1, 1].view(bt, group, m, d_val)
+        s_last_loc = triples[:, :, -1, 2].view(bt, group, m, d_val)
+        cl_cos, cl_sin = cos_u[:, None, :, -1:], sin_u[:, None, :, -1:]
+        c_last = (c_last_loc * cl_cos - s_last_loc * cl_sin).reshape(bk, m, d_val)
+        s_last = (s_last_loc * cl_cos + c_last_loc * cl_sin).reshape(bk, m, d_val)
+        return triples, c_last, s_last
+
+    @staticmethod
+    def _local_invariants(
+        triples: torch.Tensor,
+        phase_u: torch.Tensor,
+        valid_m: torch.Tensor,
+        bt: int,
+        group: int,
+    ) -> torch.Tensor:
+        """Compute amplitude, SNR, and global phase coherence directly from local-frame triples."""
+        bk, m, n_blk, _, d_val = triples.shape
+        cs_loc = triples[..., 1:, :]  # (bk, M, n_blk, 2, d_val)
+        amp = (cs_loc.square().sum(dim=(-2, -1)) / d_val + 1e-8).sqrt().masked_fill(
+            ~valid_m, 0.0
+        )
+        snr = (amp / amp.mean(dim=1, keepdim=True).clamp(min=1e-4)).masked_fill(
+            ~valid_m, 0.0
+        )
+
+        if n_blk > 1:
+            c_loc, s_loc = triples[..., 1, :], triples[..., 2, :]
+            re_loc = (cs_loc[:, :, 1:] * cs_loc[:, :, :-1]).sum(dim=(-2, -1)) / d_val
+            im_loc = (
+                s_loc[:, :, 1:] * c_loc[:, :, :-1] - c_loc[:, :, 1:] * s_loc[:, :, :-1]
+            ).sum(dim=-1) / d_val
+            dphi_u = phase_u[:, :, 1:] - phase_u[:, :, :-1]
+            cd, sd = dphi_u.cos()[:, None], dphi_u.sin()[:, None]
+            re_g = re_loc.view(bt, group, m, n_blk - 1)
+            im_g = im_loc.view(bt, group, m, n_blk - 1)
+            re_dot = (re_g * cd - im_g * sd).reshape(bk, m, n_blk - 1)
+            im_dot = (im_g * cd + re_g * sd).reshape(bk, m, n_blk - 1)
+            coh_denom = (amp[:, :, 1:] * amp[:, :, :-1]).clamp(min=1e-6)
+            pair_valid = valid_m[:, :, 1:] & valid_m[:, :, :-1]
+            coh_cos = (re_dot / coh_denom).clamp(-1.0, 1.0).masked_fill(~pair_valid, 0.0)
+            coh_sin = (im_dot / coh_denom).clamp(-1.0, 1.0).masked_fill(~pair_valid, 0.0)
+            zeros = torch.zeros_like(amp[:, :, :1])
+            coh_cos = torch.cat((zeros, coh_cos), dim=2)
+            coh_sin = torch.cat((zeros, coh_sin), dim=2)
+        else:
+            coh_cos = torch.zeros_like(amp)
+            coh_sin = torch.zeros_like(amp)
+
+        return torch.stack(
+            (torch.log1p(amp), torch.log1p(snr), coh_cos, coh_sin), dim=-1
+        ).transpose(1, 2)
 
     def _encode_future_anchors(
         self,
@@ -567,10 +609,7 @@ class GatedCausalGaborBank(nn.Module):
         bt_q = q_u.size(0)
         q_min = q_u.amin(dim=1, keepdim=True)  # (bt_q, 1, 1)
         q_max = q_u.amax(dim=1, keepdim=True)  # (bt_q, 1, 1)
-        centers = (
-            torch.arange(self.n_fut, device=device, dtype=torch.float32) + 0.5
-        ) / self.n_fut
-        fut_anchors_u = q_min + centers.view(1, self.n_fut, 1) * (q_max - q_min)
+        fut_anchors_u = q_min + self.fut_centers.view(1, self.n_fut, 1) * (q_max - q_min)
 
         fut_time_u = self.time_emb(self._time_features(fut_anchors_u).to(dtype))
         fut_tokens_u = fut_time_u + self.q_fut.to(dtype)
@@ -644,11 +683,7 @@ class GatedCausalGaborBank(nn.Module):
         has_key = mask.any(dim=-1, keepdim=True)
         safe = safe_key_mask(mask)
         head_dim = d // self.axial_heads
-        qh = (
-            query.reshape(b * n, 1, self.axial_heads, head_dim)
-            .transpose(1, 2)
-            .contiguous()
-        )
+        qh = query.reshape(b * n, self.axial_heads, 1, head_dim)
         kh = k.reshape(b * n, m, self.axial_heads, head_dim).transpose(1, 2)
         vh = v.reshape(b * n, m, self.axial_heads, head_dim).transpose(1, 2)
         out = F.scaled_dot_product_attention(

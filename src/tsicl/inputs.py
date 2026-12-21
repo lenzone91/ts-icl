@@ -9,7 +9,6 @@ from collections.abc import Sequence
 import numpy as np
 import pandas as pd
 import torch
-from einops import rearrange, repeat
 
 
 def _to_float_tensor(x, name: str = "input") -> torch.Tensor:
@@ -72,7 +71,7 @@ def _check_input_dim(x: torch.Tensor, has_batch_dim: bool = True) -> tuple[torch
 
     num_var = x.shape[-1]
     if num_var > 1:
-        x = rearrange(x, "b t c -> (b c) t 1")
+        x = x.transpose(1, 2).reshape(-1, x.shape[1], 1)
 
     if x.isnan().all(dim=1).any():
         raise ValueError(f"Input tensor of shape {x.shape} contains at least one sample full of NaNs, stop here")
@@ -136,11 +135,11 @@ def _standardize_covar_tensor(covars: torch.Tensor) -> torch.Tensor:
     _validate_nonempty_finite(covars, name="Covariate")
 
     if covars.ndim == 1:
-        return rearrange(covars, "t -> 1 1 t 1")
+        return covars[None, None, :, None]
     if covars.ndim == 2:
-        return rearrange(covars, "b t -> b 1 t 1")
+        return covars[:, None, :, None]
     if covars.ndim == 3:
-        return rearrange(covars, "b t c -> b c t 1")
+        return covars.transpose(1, 2).unsqueeze(-1)
     if covars.ndim == 4 and covars.shape[-1] == 1:
         return covars
     raise ValueError(f"Expected 1D-4D covariate tensor (with last dim 1 if 4D), got shape {tuple(covars.shape)}.")
@@ -152,11 +151,11 @@ def _standardize_covar_list(covars: list[torch.Tensor]) -> list[torch.Tensor]:
     for x in covars:
         _validate_nonempty_finite(x, name="Covariate")
         if x.ndim == 1:
-            standardized.append(rearrange(x, "t -> 1 1 t 1"))
+            standardized.append(x[None, None, :, None])
         elif x.ndim == 2:
-            standardized.append(rearrange(x, "t c -> 1 c t 1"))
+            standardized.append(x.transpose(0, 1)[None, :, :, None])
         elif x.ndim == 3 and x.shape[-1] == 1:
-            standardized.append(rearrange(x, "c t 1 -> 1 c t 1"))
+            standardized.append(x.unsqueeze(0))
         else:
             raise ValueError(
                 f"Expected 1D-3D covariate tensor in list (with last dim 1 if 3D), got shape {tuple(x.shape)}."
@@ -270,12 +269,12 @@ def adapt_inputs(
                 raise ValueError(
                     f"Incompatible batch sizes between covars ({std_covars.shape}) and inputs ({std_inputs.shape})."
                 )
-            std_covars = repeat(std_covars, "n c t 1 -> (n b) c t 1", b=num_var)
+            std_covars = std_covars.repeat_interleave(num_var, dim=0)
     elif isinstance(std_inputs, list) and isinstance(std_covars, list):
         if len(std_covars) != len(std_inputs):
             raise ValueError("Number of covariate samples does not match number of target samples.")
         if num_var > 1:
-            std_covars = [repeat(x, "1 c t 1 -> b c t 1", b=num_var) for x in std_covars]
+            std_covars = [x.repeat(num_var, 1, 1, 1) for x in std_covars]
     else:
         raise ValueError("Inconsistent alignment between inputs and covars: only one has uniform lengths.")
 

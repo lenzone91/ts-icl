@@ -8,7 +8,6 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Literal
 
-import numpy as np
 import torch
 
 from .inputs import adapt_inputs
@@ -95,13 +94,18 @@ class TSICL:
         self._positive_int(self.max_context_length, "max_context_length")
         self._positive_int(self.max_target_length, "max_target_length")
         self.forecaster = model.to(self.device)
+        self._use_bf16 = self.device.type == "cuda" and torch.cuda.is_bf16_supported()
         self.token_budget = token_budget
         if self.token_budget is not None:
             self._positive_int(self.token_budget, "token_budget")
-        grid = np.linspace(model.start_quantile, model.end_quantile, model.nb_quantiles)
-        self._quantile_indices = {round(float(q), 8): i for i, q in enumerate(grid)}
-        self._median = int(np.abs(grid - 0.5).argmin())
-        self._deciles = sorted({int(np.abs(grid - q).argmin()) for q in DEFAULT_QUANTILE_LEVELS})
+        grid = torch.linspace(
+            model.start_quantile, model.end_quantile, model.nb_quantiles, dtype=torch.float64
+        )
+        self._quantile_indices = {round(float(q), 8): i for i, q in enumerate(grid.tolist())}
+        self._median = int((grid - 0.5).abs().argmin().item())
+        self._deciles = sorted(
+            {int((grid - q).abs().argmin().item()) for q in DEFAULT_QUANTILE_LEVELS}
+        )
 
     @staticmethod
     def _positive_int(value: int, name: str) -> None:
@@ -183,10 +187,14 @@ class TSICL:
             labels,
         )
 
+    def _autocast(self, device: torch.device) -> torch.amp.autocast:
+        enabled = device.type == "cuda" and (
+            self._use_bf16 if device == self.device else torch.cuda.is_bf16_supported()
+        )
+        return torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=enabled)
+
     def _predict(self, data: _ForecastInputs) -> torch.Tensor:
-        device = data.series.device
-        use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+        with self._autocast(data.series.device):
             raw = self.forecaster(
                 data.series,
                 data.coords,
@@ -241,9 +249,7 @@ class TSICL:
                 query_coords=query_coords,
                 coords_covar=coords_covar,
             )
-        device = data.series.device
-        use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+        with self._autocast(data.series.device):
             return self.forecaster(
                 data.series,
                 data.coords,
@@ -261,6 +267,7 @@ class TSICL:
         lookback: int,
         denormalize: bool,
         keep_indices: list[int] | None = None,
+        prevalidated: bool = False,
     ) -> torch.Tensor:
         """Extend history with block medians in original units and refit each window."""
         context = series.shape[1]
@@ -276,7 +283,9 @@ class TSICL:
                 assert covariates is not None
                 current_covars = covariates[:, :, : context + start + length]
 
-            data = self._prepare(series, current_covars, length, lookback)
+            data = self._prepare(
+                series, current_covars, length, lookback, prevalidated=prevalidated
+            )
             quantiles = self._predict(data)
             forecasts.append(quantiles if keep_indices is None else quantiles[..., keep_indices])
             if start + length < horizon:
@@ -303,6 +312,8 @@ class TSICL:
         self._check_covariate_length(covars, context, horizon)
         first = max(0, context - lookback)
         series = series[:, first:]
+        if not torch.isfinite(series[..., 0]).any(dim=1).all():
+            raise ValueError("Every forecast lookback must contain an observed target.")
         if covars is not None:
             covars = covars[:, :, first:]
         channels = 1 + (0 if covars is None else covars.shape[1])
@@ -318,12 +329,15 @@ class TSICL:
             end = min(start + rows, len(series))
             try:
                 kept = self._rollout(
-                    series[start:end].to(self.device),
-                    covars[start:end].to(self.device) if covars is not None else None,
+                    series[start:end].to(self.device, non_blocking=True),
+                    covars[start:end].to(self.device, non_blocking=True)
+                    if covars is not None
+                    else None,
                     horizon,
                     lookback,
                     denormalize,
                     keep_indices=keep,
+                    prevalidated=True,
                 )
             except torch.cuda.OutOfMemoryError:
                 if rows == 1:

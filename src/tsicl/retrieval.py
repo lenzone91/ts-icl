@@ -165,7 +165,9 @@ def _solve_spd(gram: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
         det = (a * d - b12 * b12).clamp_min(1e-12)
         r0 = rhs[:, 0, 0]
         r1 = rhs[:, 1, 0]
-        return torch.stack(((d * r0 - b12 * r1) / det, (a * r1 - b12 * r0) / det), dim=-1)
+        return torch.stack(
+            ((d * r0 - b12 * r1) / det, (a * r1 - b12 * r0) / det), dim=-1
+        )
     return torch.linalg.solve_ex(gram, rhs, check_errors=False)[0].squeeze(-1)
 
 
@@ -217,11 +219,15 @@ class FourierInnovationRidge(nn.Module):
         self.usable_only = usable_only
 
         n_scales = len(self.windows)
-        n_pairs = n_scales * (n_scales - 1) // 2
+        pair_i = [i for i in range(n_scales) for j in range(i + 1, n_scales)]
+        pair_j = [j for i in range(n_scales) for j in range(i + 1, n_scales)]
+        self.register_buffer("_pair_i", torch.tensor(pair_i, dtype=torch.long), persistent=False)
+        self.register_buffer("_pair_j", torch.tensor(pair_j, dtype=torch.long), persistent=False)
+        self._plan_cache: dict[tuple[int, torch.device], tuple] = {}
         # Per scale: (delta, r2, resid_std, oos_r2).
         # Per pair: (|delta_i - delta_j|, 1 - cos(beta_i, beta_j)).
         # Global: has_fut.
-        self.num_features = 4 * n_scales + 2 * n_pairs + 1
+        self.num_features = 4 * n_scales + 2 * len(pair_i) + 1
         # Bias-free MLP masked by future observation keeps NaN-padded futures
         # strictly identical to past-only inputs (0 -> 0).
         hidden = 64
@@ -244,7 +250,11 @@ class FourierInnovationRidge(nn.Module):
         b, k, w = xh.shape
         h = tf.size(1)
         uniform_t = b == 1 or (th.stride(0) == 0 and tf.stride(0) == 0)
-        t_all = torch.cat((th[:1], tf[:1]), dim=1) if uniform_t else torch.cat((th, tf), dim=1)
+        t_all = (
+            torch.cat((th[:1], tf[:1]), dim=1)
+            if uniform_t
+            else torch.cat((th, tf), dim=1)
+        )
         ang = t_all[..., None] * self.omega.float()
         phi = torch.cat(
             (torch.ones_like(t_all[..., None]), ang.cos(), ang.sin()), dim=-1
@@ -276,7 +286,9 @@ class FourierInnovationRidge(nn.Module):
             gram.diagonal(dim1=-2, dim2=-1).add_(reg)
             chol = torch.linalg.cholesky_ex(gram, check_errors=False)[0]
             rhs = rhs_all[start:stop].reshape(bk, d, 1)
-            theta_all[start:stop] = torch.cholesky_solve(rhs, chol).squeeze(-1).view(bs, k, d)
+            theta_all[start:stop] = (
+                torch.cholesky_solve(rhs, chol).squeeze(-1).view(bs, k, d)
+            )
 
         theta_f = theta_all if need_fut_target else theta_all[:, 1:]
         k_f = theta_f.size(1)
@@ -289,11 +301,40 @@ class FourierInnovationRidge(nn.Module):
         return base_h, base_f
 
     @staticmethod
-    def _slice_stats(
+    def _slice_stats_flat(
         y_s: torch.Tensor,
         wy_s: torch.Tensor,
         x_s: torch.Tensor,
         wx_s: torch.Tensor,
+    ) -> torch.Tensor:
+        """Pack exact additive sufficient statistics of one slice into `(B, 3 + 2C + 3C^2)`.
+
+        Because `wx_s` is binary `{0, 1}`, `n_x = diag(W_x^T W_x)` and `s_x = diag(W_x^T X)`
+        follow directly from the single Gram matmul without extra reductions.
+        """
+        b, _, c = x_s.shape
+        cc = c * c
+        a_mat = torch.cat((x_s, wx_s), dim=-1)
+        b_mat = torch.cat((x_s, wx_s, y_s.unsqueeze(-1)), dim=-1)
+        p = torch.bmm(a_mat.transpose(1, 2), b_mat)  # (B, 2C, 2C + 1)
+        return torch.cat(
+            (
+                wy_s.sum(dim=1, keepdim=True),
+                y_s.sum(dim=1, keepdim=True),
+                y_s.square().sum(dim=1, keepdim=True),
+                p[:, :c, 2 * c],  # s_xy
+                p[:, c:, 2 * c],  # s_wy
+                p[:, :c, :c].reshape(b, cc),  # s_xx
+                p[:, c:, :c].reshape(b, cc),  # s_wx
+                p[:, c:, c : 2 * c].reshape(b, cc),  # s_ww
+            ),
+            dim=-1,
+        )
+
+    def _unpack_systems(
+        self,
+        flat: torch.Tensor,
+        c: int,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -302,108 +343,34 @@ class FourierInnovationRidge(nn.Module):
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
     ]:
-        """Accumulate exact additive uncentered sufficient statistics on one disjoint slice."""
-        c = x_s.size(-1)
-        n_y = wy_s.sum(dim=1, keepdim=True)
-        s_y = y_s.sum(dim=1, keepdim=True)
-        s_yy = y_s.square().sum(dim=1, keepdim=True)
-        n_x = wx_s.sum(dim=1)
-        s_x = x_s.sum(dim=1)
-        a_mat = torch.cat((x_s, wx_s), dim=-1)
-        b_mat = torch.cat((x_s, wx_s, y_s.unsqueeze(-1)), dim=-1)
-        p = torch.bmm(a_mat.transpose(1, 2), b_mat)
-        s_xx = p[:, :c, :c]
-        s_wx = p[:, c:, :c]
-        s_ww = p[:, c:, c : 2 * c]
-        s_xy = p[:, :c, 2 * c]
-        s_wy = p[:, c:, 2 * c]
-        return n_y, s_y, s_yy, n_x, s_x, s_xx, s_wx, s_ww, s_xy, s_wy
+        """Reconstruct batched centered ridge `(gram, rhs, dy_mean, dx_mean, var_y, has_hist, n_y)`."""
+        cc = c * c
+        n_y = flat[:, 0:1]
+        s_y = flat[:, 1:2]
+        s_yy = flat[:, 2:3]
+        s_xy = flat[:, 3 : 3 + c]
+        s_wy = flat[:, 3 + c : 3 + 2 * c]
+        off = 3 + 2 * c
+        s_xx = flat[:, off : off + cc].view(-1, c, c)
+        s_wx = flat[:, off + cc : off + 2 * cc].view(-1, c, c)
+        s_ww = flat[:, off + 2 * cc : off + 3 * cc].view(-1, c, c)
 
-    def _stats_to_system(
-        self,
-        stats: tuple[torch.Tensor, ...],
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Reconstruct exact centered ridge `(gram, rhs, dy_mean, dx_mean, var_y, has_hist)`."""
-        n_y, s_y, s_yy, n_x, s_x, s_xx, s_wx, s_ww, s_xy, s_wy = stats
+        n_x = s_ww.diagonal(dim1=-2, dim2=-1)
+        s_x = s_wx.diagonal(dim1=-2, dim2=-1)
         denom = n_y.clamp_min(1.0)
         dy_mean = s_y / denom
         var_y = (s_yy / denom - dy_mean.square()).clamp_min(0.0)
-        dx_mean = s_x / n_x.clamp_min(1.0)  # (B, C)
+        dx_mean = s_x / n_x.clamp_min(1.0)
 
-        rhs = ((s_xy - dx_mean * s_wy) / denom).unsqueeze(-1)  # (B, C, 1)
-        xm_i = dx_mean.unsqueeze(-1)  # (B, C, 1)
-        xm_j = dx_mean.unsqueeze(-2)  # (B, 1, C)
+        rhs = ((s_xy - dx_mean * s_wy) / denom).unsqueeze(-1)
+        xm_i = dx_mean.unsqueeze(-1)
+        xm_j = dx_mean.unsqueeze(-2)
         gram = (
             s_xx - xm_i * s_wx - xm_j * s_wx.transpose(1, 2) + (xm_i * xm_j) * s_ww
         ) / denom.unsqueeze(-1)
         gram.diagonal(dim1=-2, dim2=-1).add_(self.ridge_lambda)
-        return gram, rhs, dy_mean, dx_mean, var_y, n_x > 0
-
-    def _scale_summary(
-        self,
-        dh_w: torch.Tensor,
-        oh_w: torch.Tensor,
-        df_cov: torch.Tensor,
-        of: torch.Tensor,
-        has_fut_any: torch.Tensor,
-        eye: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Compute `(delta, r2, resid_std, oos_r2, beta)` for a single history window."""
-        del eye
-        w = dh_w.size(-1)
-        has_hist = oh_w[:, 1:].any(dim=-1)
-        usable = has_hist & has_fut_any if self.usable_only else has_hist
-
-        y_obs = oh_w[:, 0]
-        x_obs = oh_w[:, 1:].transpose(1, 2)
-        if self.usable_only:
-            x_obs = x_obs & usable[:, None, :]
-        wy = y_obs.float()
-        wx = (y_obs[..., None] & x_obs).float()
-        dy = dh_w[:, 0] * wy
-        dx = dh_w[:, 1:].transpose(1, 2) * wx
-
-        full_stats = self._slice_stats(dy, wy, dx, wx)
-        gram, rhs, _, dx_mean, var_y, _ = self._stats_to_system(full_stats)
-        beta = _solve_spd(gram, rhs) * usable.float()
-        var_res = (
-            var_y
-            - (beta * rhs.squeeze(-1)).sum(dim=-1, keepdim=True)
-            - self.ridge_lambda * beta.square().sum(dim=-1, keepdim=True)
-        ).clamp_min(0.0)
-        r2 = (1.0 - var_res / var_y.clamp_min(1e-6)).clamp(0.0, 1.0)
-        resid_std = var_res.sqrt().clamp_max(5.0)
-
-        oos_r2 = torch.zeros_like(r2)
-        if w >= 8:
-            val_len = max(2, min(w // 4, 64))
-            tr_len = w - val_len
-            tr_stats = self._slice_stats(
-                dy[:, :tr_len], wy[:, :tr_len], dx[:, :tr_len], wx[:, :tr_len]
-            )
-            g_tr, r_tr, dym_tr, dxm_tr, _, tr_has = self._stats_to_system(tr_stats)
-            usable_tr = usable & tr_has
-            beta_tr = _solve_spd(g_tr, r_tr) * usable_tr.float()
-            oos_r2 = self._eval_oos(
-                dh_w[:, 0, tr_len:],
-                dh_w[:, 1:, tr_len:].transpose(1, 2),
-                wy[:, tr_len:],
-                wx[:, tr_len:],
-                tr_stats[0],
-                dym_tr,
-                dxm_tr,
-                usable_tr,
-                beta_tr,
-            )
-
-        fut_mask = (of.transpose(1, 2) & usable[:, None]).float()
-        dxf_c = (df_cov.transpose(1, 2) - dx_mean.unsqueeze(1)) * fut_mask
-        delta = torch.bmm(dxf_c, beta.unsqueeze(-1)).clamp(-10.0, 10.0)
-        return delta, r2, resid_std, oos_r2, beta
+        return gram, rhs, dy_mean, dx_mean, var_y, n_x > 0, n_y
 
     @staticmethod
     def _eval_oos(
@@ -417,16 +384,165 @@ class FourierInnovationRidge(nn.Module):
         usable_tr: torch.Tensor,
         beta_tr: torch.Tensor,
     ) -> torch.Tensor:
+        """Evaluate OOS R^2 for one or more windows sharing the same validation tail."""
         val_count = wy_val.sum(dim=1, keepdim=True)
         val_denom = val_count.clamp_min(1.0)
         dy_val = (dh_y_val - dy_mean_tr) * wy_val
-        dx_val = (dh_x_val - dx_mean_tr.unsqueeze(1)) * (wx_val * usable_tr[:, None, :].float())
+        dx_val = (dh_x_val - dx_mean_tr.unsqueeze(1)) * (
+            wx_val * usable_tr[:, None, :].float()
+        )
         dy_val_hat = torch.bmm(dx_val, beta_tr.unsqueeze(-1)).squeeze(-1) * wy_val
         mse_base = dy_val.square().sum(dim=1, keepdim=True) / val_denom
-        mse_pred = ((dy_val - dy_val_hat) * wy_val).square().sum(dim=1, keepdim=True) / val_denom
+        mse_pred = ((dy_val - dy_val_hat) * wy_val).square().sum(
+            dim=1, keepdim=True
+        ) / val_denom
         valid_oos = (tr_count >= 2.0) & (val_count >= 2.0) & (mse_base > 1e-6)
         raw_oos = (1.0 - mse_pred / mse_base.clamp_min(1e-6)).clamp(-1.0, 1.0)
         return torch.where(valid_oos, raw_oos, torch.zeros_like(raw_oos))
+
+    def _scale_summary(
+        self,
+        dh_w: torch.Tensor,
+        oh_w: torch.Tensor,
+        df_cov: torch.Tensor,
+        of: torch.Tensor,
+        has_fut_any: torch.Tensor,
+        eye: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute `(delta, r2, resid_std, oos_r2, beta)` for a single history window."""
+        del eye
+        b, _, w = dh_w.shape
+        c = dh_w.size(1) - 1
+        y_obs = oh_w[:, 0]
+        x_obs = oh_w[:, 1:].transpose(1, 2)
+        if self.usable_only:
+            x_obs = x_obs & has_fut_any[:, None, :]
+        wy = y_obs.float()
+        wx = (y_obs[..., None] & x_obs).float()
+        dy = dh_w[:, 0] * wy
+        dx = dh_w[:, 1:].transpose(1, 2) * wx
+
+        full_flat = self._slice_stats_flat(dy, wy, dx, wx)
+        if w >= 8:
+            val_len = max(2, min(w // 4, 64))
+            tr_len = w - val_len
+            tr_flat = self._slice_stats_flat(
+                dy[:, :tr_len], wy[:, :tr_len], dx[:, :tr_len], wx[:, :tr_len]
+            )
+            flat = torch.cat((full_flat, tr_flat), dim=0)
+        else:
+            val_len, tr_len = 0, w
+            flat = full_flat
+
+        gram, rhs, dy_mean, dx_mean, var_y, has_hist, n_y = self._unpack_systems(flat, c)
+        usable_all = (
+            has_hist & has_fut_any.repeat(flat.size(0) // b, 1)
+            if self.usable_only
+            else has_hist
+        )
+        betas = _solve_spd(gram, rhs) * usable_all.float()
+
+        beta = betas[:b]
+        usable = usable_all[:b]
+        rhs_f = rhs[:b].squeeze(-1)
+        vy_f = var_y[:b]
+        var_res = (
+            vy_f
+            - (beta * rhs_f).sum(dim=-1, keepdim=True)
+            - self.ridge_lambda * beta.square().sum(dim=-1, keepdim=True)
+        ).clamp_min(0.0)
+        r2 = (1.0 - var_res / vy_f.clamp_min(1e-6)).clamp(0.0, 1.0)
+        resid_std = var_res.sqrt().clamp_max(5.0)
+
+        if val_len > 0:
+            oos_r2 = self._eval_oos(
+                dh_w[:, 0, tr_len:],
+                dh_w[:, 1:, tr_len:].transpose(1, 2),
+                wy[:, tr_len:],
+                wx[:, tr_len:],
+                n_y[b:],
+                dy_mean[b:],
+                dx_mean[b:],
+                usable & usable_all[b:],
+                betas[b:],
+            )
+        else:
+            oos_r2 = torch.zeros_like(r2)
+
+        fut_mask = (of.transpose(1, 2) & usable[:, None]).float()
+        dxf_c = (df_cov.transpose(1, 2) - dx_mean[:b].unsqueeze(1)) * fut_mask
+        delta = torch.bmm(dxf_c, beta.unsqueeze(-1)).clamp(-10.0, 10.0)
+        return delta, r2, resid_std, oos_r2, beta
+
+    def _window_plan(self, w_max: int, device: torch.device) -> tuple:
+        """Cache static slice cutpoints, indicator matrix, and index tensors per `(w_max, device)`."""
+        key = (w_max, device)
+        cached = self._plan_cache.get(key)
+        if cached is not None:
+            return cached
+
+        eff_wins = [min(w_max, win) for win in self.windows]
+        unique_wins = list(dict.fromkeys(eff_wins))
+        n_u = len(unique_wins)
+        win_to_u = {w: idx for idx, w in enumerate(unique_wins)}
+
+        cuts = {0}
+        val_lens: list[int] = []
+        for w in unique_wins:
+            cuts.add(w)
+            vl = max(2, min(w // 4, 64)) if w >= 8 else 0
+            val_lens.append(vl)
+            if vl > 0:
+                cuts.add(vl)
+        sorted_cuts = sorted(cuts)
+        cut_to_idx = {cut: idx for idx, cut in enumerate(sorted_cuts)}
+        n_slices = len(sorted_cuts) - 1
+
+        ind_rows: list[list[float]] = []
+        for w in unique_wins:
+            hi_i = cut_to_idx[w]
+            ind_rows.append([1.0 if s < hi_i else 0.0 for s in range(n_slices)])
+        by_vl_raw: dict[int, list[tuple[int, int]]] = {}
+        for u_idx, (w, vl) in enumerate(zip(unique_wins, val_lens)):
+            if vl > 0:
+                lo_i, hi_i = cut_to_idx[vl], cut_to_idx[w]
+                sys_idx = len(ind_rows)
+                by_vl_raw.setdefault(vl, []).append((u_idx, sys_idx))
+                ind_rows.append(
+                    [1.0 if lo_i <= s < hi_i else 0.0 for s in range(n_slices)]
+                )
+
+        ind = torch.tensor(ind_rows, device=device, dtype=torch.float32)
+        vl_groups = [
+            (
+                vl,
+                torch.tensor([u for u, _ in entries], device=device, dtype=torch.long),
+                torch.tensor([s for _, s in entries], device=device, dtype=torch.long),
+            )
+            for vl, entries in by_vl_raw.items()
+        ]
+        identity_scales = n_u == len(eff_wins)
+        scale_idx = (
+            None
+            if identity_scales
+            else torch.tensor([win_to_u[w] for w in eff_wins], device=device, dtype=torch.long)
+        )
+        pair_i_list = self._pair_i.tolist()
+        pair_j_list = self._pair_j.tolist()
+        distinct = (
+            torch.tensor(
+                [eff_wins[i] != eff_wins[j] for i, j in zip(pair_i_list, pair_j_list)],
+                device=device,
+                dtype=torch.bool,
+            ).view(-1, 1, 1)
+            if pair_i_list
+            else None
+        )
+        plan = (sorted_cuts, n_u, ind, vl_groups, scale_idx, distinct)
+        if len(self._plan_cache) >= 64:
+            self._plan_cache.clear()
+        self._plan_cache[key] = plan
+        return plan
 
     def forward(
         self,
@@ -442,7 +558,9 @@ class FourierInnovationRidge(nn.Module):
             torch.no_grad(),
             torch.amp.autocast(device_type=x.device.type, enabled=False),
         ):
-            b = x.size(0)
+            b, k, _, _ = x.shape
+            c = k - 1
+            h = queries.size(1)
             w_max = min(t_len, max(self.windows))
             th = context[:, -w_max:, 0].float()
             tf = queries[..., 0].float()
@@ -462,18 +580,9 @@ class FourierInnovationRidge(nn.Module):
             global_usable = oh[:, 1:].any(dim=-1) & has_fut_any
             has_fut = (of_t & global_usable[:, None]).any(dim=-1, keepdim=True)
 
-            # Deduplicate effective window lengths and partition [-w_max:0] into disjoint slices.
-            eff_wins = [min(w_max, win) for win in self.windows]
-            unique_wins = list(dict.fromkeys(eff_wins))
-            cuts = {0}
-            val_lens: dict[int, int] = {}
-            for w in unique_wins:
-                cuts.add(w)
-                if w >= 8:
-                    vl = max(2, min(w // 4, 64))
-                    val_lens[w] = vl
-                    cuts.add(vl)
-            sorted_cuts = sorted(cuts)
+            sorted_cuts, n_u, ind, vl_groups, scale_idx, distinct = self._window_plan(
+                w_max, x.device
+            )
 
             y_obs_all = oh[:, 0]
             x_obs_all = oh[:, 1:].transpose(1, 2)
@@ -481,132 +590,127 @@ class FourierInnovationRidge(nn.Module):
                 x_obs_all = x_obs_all & has_fut_any[:, None, :]
             wy_all = y_obs_all.float()
             wx_all = (y_obs_all[..., None] & x_obs_all).float()
+            dh_x_all = dh[:, 1:].transpose(1, 2)
             dy_all = dh[:, 0] * wy_all
-            dx_all = dh[:, 1:].transpose(1, 2) * wx_all
+            dx_all = dh_x_all * wx_all
 
-            # Touch each timestep in [-w_max:0] at most once across all scales and OOS splits.
-            slice_list: list[tuple[torch.Tensor, ...]] = []
-            cut_to_idx = {c: idx for idx, c in enumerate(sorted_cuts)}
-            for lo, hi in zip(sorted_cuts[:-1], sorted_cuts[1:]):
-                s0, s1 = w_max - hi, w_max - lo
-                slice_list.append(
-                    self._slice_stats(
-                        dy_all[:, s0:s1],
-                        wy_all[:, s0:s1],
-                        dx_all[:, s0:s1],
-                        wx_all[:, s0:s1],
+            # Touch each timestep in [-w_max:0] once, then sum slices via ONE indicator matmul.
+            slice_flat = torch.stack(
+                [
+                    self._slice_stats_flat(
+                        dy_all[:, w_max - hi : w_max - lo],
+                        wy_all[:, w_max - hi : w_max - lo],
+                        dx_all[:, w_max - hi : w_max - lo],
+                        wx_all[:, w_max - hi : w_max - lo],
                     )
-                )
+                    for lo, hi in zip(sorted_cuts[:-1], sorted_cuts[1:])
+                ],
+                dim=0,
+            )  # (S, B, F)
 
-            def sum_slices(lo_cut: int, hi_cut: int) -> tuple[torch.Tensor, ...]:
-                i0, i1 = cut_to_idx[lo_cut], cut_to_idx[hi_cut]
-                if i1 - i0 == 1:
-                    return slice_list[i0]
-                return tuple(
-                    sum(slice_list[idx][field] for idx in range(i0, i1))
-                    for field in range(len(slice_list[0]))
-                )
+            n_sys = ind.size(0)
+            sys_flat = (ind @ slice_flat.flatten(1)).view(n_sys * b, -1)
 
-            # Assemble all (full + oos_tr) ridge systems and solve in ONE batched call.
-            grams: list[torch.Tensor] = []
-            rhss: list[torch.Tensor] = []
-            win_meta: dict[int, tuple] = {}
-            for w in unique_wins:
-                full_stats = sum_slices(0, w)
-                g_f, r_f, _, dxm_f, vy_f, has_hist_w = self._stats_to_system(full_stats)
-                usable = has_hist_w & has_fut_any if self.usable_only else has_hist_w
-                full_idx = len(grams)
-                grams.append(g_f)
-                rhss.append(r_f)
+            # Unpack and solve ALL (full + oos_tr) systems in ONE vectorized pass.
+            gram, rhs, dy_mean, dx_mean, var_y, has_hist, n_y = self._unpack_systems(
+                sys_flat, c
+            )
+            usable_sys = (
+                has_hist & has_fut_any.repeat(n_sys, 1) if self.usable_only else has_hist
+            )
+            betas_sys = (_solve_spd(gram, rhs) * usable_sys.float()).view(n_sys, b, c)
+            usable_sys_3d = usable_sys.view(n_sys, b, c)
+            dy_mean_3d = dy_mean.view(n_sys, b, 1)
+            dx_mean_3d = dx_mean.view(n_sys, b, c)
+            n_y_3d = n_y.view(n_sys, b, 1)
 
-                tr_info = None
-                if w in val_lens:
-                    vl = val_lens[w]
-                    tr_stats = sum_slices(vl, w)
-                    g_t, r_t, dym_t, dxm_t, _, tr_has = self._stats_to_system(tr_stats)
-                    usable_tr = usable & tr_has
-                    tr_idx = len(grams)
-                    grams.append(g_t)
-                    rhss.append(r_t)
-                    tr_info = (tr_idx, vl, tr_stats[0], dym_t, dxm_t, usable_tr)
-                win_meta[w] = (full_idx, usable, r_f, dxm_f, vy_f, tr_info)
+            # Vectorized full-window metrics and horizon deltas across all unique scales.
+            betas_u = betas_sys[:n_u]  # (n_u, B, C)
+            usable_u = usable_sys_3d[:n_u]  # (n_u, B, C)
+            rhs_u = rhs.view(n_sys, b, c)[:n_u]
+            vy_u = var_y.view(n_sys, b, 1)[:n_u]
+            var_res_u = (
+                vy_u
+                - (betas_u * rhs_u).sum(dim=-1, keepdim=True)
+                - self.ridge_lambda * betas_u.square().sum(dim=-1, keepdim=True)
+            ).clamp_min(0.0)
+            r2_u = (1.0 - var_res_u / vy_u.clamp_min(1e-6)).clamp(0.0, 1.0)
+            resid_u = var_res_u.sqrt().clamp_max(5.0)
 
-            betas_all = _solve_spd(torch.cat(grams, dim=0), torch.cat(rhss, dim=0)).split(
-                b, dim=0
+            fut_mask_u = (of_t.unsqueeze(0) & usable_u.unsqueeze(2)).float()
+            dxf_u = (df_cov_t.unsqueeze(0) - dx_mean_3d[:n_u].unsqueeze(2)) * fut_mask_u
+            deltas_u = (
+                torch.bmm(dxf_u.reshape(n_u * b, h, c), betas_u.reshape(n_u * b, c, 1))
+                .view(n_u, b, h, 1)
+                .clamp(-10.0, 10.0)
             )
 
-            cache: dict[int, tuple[torch.Tensor, ...]] = {}
-            dh_x_all = dh[:, 1:].transpose(1, 2)
-            for w, (full_idx, usable, r_f, dxm_f, vy_f, tr_info) in win_meta.items():
-                beta = betas_all[full_idx] * usable.float()
-                var_res = (
-                    vy_f
-                    - (beta * r_f.squeeze(-1)).sum(dim=-1, keepdim=True)
-                    - self.ridge_lambda * beta.square().sum(dim=-1, keepdim=True)
-                ).clamp_min(0.0)
-                r2 = (1.0 - var_res / vy_f.clamp_min(1e-6)).clamp(0.0, 1.0)
-                resid_std = var_res.sqrt().clamp_max(5.0)
-
-                oos_r2 = torch.zeros_like(r2)
-                if tr_info is not None:
-                    tr_idx, vl, tr_count, dym_t, dxm_t, usable_tr = tr_info
-                    beta_tr = betas_all[tr_idx] * usable_tr.float()
-                    oos_r2 = self._eval_oos(
-                        dh[:, 0, -vl:],
-                        dh_x_all[:, -vl:],
-                        wy_all[:, -vl:],
-                        wx_all[:, -vl:],
-                        tr_count,
-                        dym_t,
-                        dxm_t,
-                        usable_tr,
-                        beta_tr,
-                    )
-
-                fut_mask = (of_t & usable[:, None]).float()
-                dxf_c = (df_cov_t - dxm_f.unsqueeze(1)) * fut_mask
-                delta = torch.bmm(dxf_c, beta.unsqueeze(-1)).clamp(-10.0, 10.0)
-                cache[w] = (delta, r2, resid_std, oos_r2, beta)
-
-            deltas: list[torch.Tensor] = []
-            betas: list[torch.Tensor] = []
-            feat_parts: list[torch.Tensor] = []
-            for w in eff_wins:
-                delta, r2, resid_std, oos_r2, beta = cache[w]
-                deltas.append(delta)
-                betas.append(beta)
-                feat_parts.extend(
+            # Group OOS validation by unique val_len so shared tails (e.g. 256 & 2048 -> 64) run together.
+            oos_u = torch.zeros((n_u, b, 1), device=x.device, dtype=torch.float32)
+            for vl, u_ids, s_ids in vl_groups:
+                m = u_ids.size(0)
+                oos_batch = self._eval_oos(
+                    dh[:, 0, -vl:].repeat(m, 1),
+                    dh_x_all[:, -vl:].repeat(m, 1, 1),
+                    wy_all[:, -vl:].repeat(m, 1),
+                    wx_all[:, -vl:].repeat(m, 1, 1),
+                    n_y_3d.index_select(0, s_ids).reshape(m * b, 1),
+                    dy_mean_3d.index_select(0, s_ids).reshape(m * b, 1),
+                    dx_mean_3d.index_select(0, s_ids).reshape(m * b, c),
                     (
-                        delta,
-                        r2[:, None].expand_as(delta),
-                        resid_std[:, None].expand_as(delta),
-                        oos_r2[:, None].expand_as(delta),
-                    )
-                )
+                        usable_u.index_select(0, u_ids)
+                        & usable_sys_3d.index_select(0, s_ids)
+                    ).reshape(m * b, c),
+                    betas_sys.index_select(0, s_ids).reshape(m * b, c),
+                ).view(m, b, 1)
+                oos_u.index_copy_(0, u_ids, oos_batch)
 
-            # Pairwise cross-window disagreements (|delta_i - delta_j| and 1 - cos(beta_i, beta_j)).
-            norms = [bt.norm(dim=-1, keepdim=True) for bt in betas]
-            n_scales = len(eff_wins)
-            for i in range(n_scales):
-                for j in range(i + 1, n_scales):
-                    if eff_wins[i] == eff_wins[j]:
-                        zeros = torch.zeros_like(deltas[i])
-                        feat_parts.extend((zeros, zeros))
-                    else:
-                        abs_diff = (deltas[i] - deltas[j]).abs().clamp_max(10.0)
-                        both = (norms[i] > 1e-6) & (norms[j] > 1e-6)
-                        cos_ij = (
-                            (betas[i] * betas[j]).sum(dim=-1, keepdim=True)
-                            / (norms[i] * norms[j]).clamp_min(1e-8)
-                        ).clamp(-1.0, 1.0)
-                        beta_disagree = torch.where(
-                            both, 1.0 - cos_ij, torch.zeros_like(cos_ij)
-                        )
-                        feat_parts.extend(
-                            (abs_diff, beta_disagree[:, None].expand_as(abs_diff))
-                        )
+            scale_scalars_u = torch.cat((r2_u, resid_u, oos_u), dim=-1)  # (n_u, B, 3)
+            if scale_idx is None:
+                deltas, betas, scale_scalars = deltas_u, betas_u, scale_scalars_u
+            else:
+                deltas = deltas_u.index_select(0, scale_idx)
+                betas = betas_u.index_select(0, scale_idx)
+                scale_scalars = scale_scalars_u.index_select(0, scale_idx)
+
+            n_scales = len(self.windows)
+            scale_feats = (
+                torch.cat(
+                    (deltas, scale_scalars.unsqueeze(2).expand(-1, -1, h, -1)), dim=-1
+                )
+                .permute(1, 2, 0, 3)
+                .reshape(b, h, 4 * n_scales)
+            )
+
+            parts = [scale_feats]
+            if distinct is not None:
+                pi, pj = self._pair_i, self._pair_j
+                abs_diff = (
+                    deltas.index_select(0, pi) - deltas.index_select(0, pj)
+                ).abs().clamp_max(10.0)
+                norms = betas.norm(dim=-1, keepdim=True)
+                ni, nj = norms.index_select(0, pi), norms.index_select(0, pj)
+                both = (ni > 1e-6) & (nj > 1e-6)
+                cos_ij = (
+                    (betas.index_select(0, pi) * betas.index_select(0, pj)).sum(
+                        dim=-1, keepdim=True
+                    )
+                    / (ni * nj).clamp_min(1e-8)
+                ).clamp(-1.0, 1.0)
+                beta_disagree = torch.where(
+                    both & distinct, 1.0 - cos_ij, torch.zeros_like(cos_ij)
+                )
+                pair_feats = (
+                    torch.cat(
+                        (abs_diff, beta_disagree.unsqueeze(2).expand(-1, -1, h, -1)),
+                        dim=-1,
+                    )
+                    .permute(1, 2, 0, 3)
+                    .reshape(b, h, 2 * pi.numel())
+                )
+                parts.append(pair_feats)
 
             has_fut_f = has_fut.float()
-            feat_parts.append(has_fut_f)
-            feats = torch.cat(feat_parts, dim=-1) * has_fut_f
+            parts.append(has_fut_f)
+            feats = torch.cat(parts, dim=-1) * has_fut_f
         return self.proj(feats.to(self.proj[0].weight.dtype))

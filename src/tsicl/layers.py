@@ -141,11 +141,16 @@ class TemporalLatentDecoder(nn.Module):
         bk, m, d = kv.shape
         h = q_coords.size(1)
 
-        content = self.score_proj(kv).transpose(1, 2).unsqueeze(2)  # (BK, nhead, 1, M)
-        kv_time = (
-            self.time_score_proj(kv).view(bk, m, self.nhead, 2).permute(0, 2, 3, 1)
-        )  # (BK, nhead, 2, M)
-        v = self.v_proj(kv).view(bk, m, self.nhead, self.head_dim).transpose(1, 2)  # (BK, nhead, M, hd)
+        # Project score, time-score, and value from `kv` in one GEMM while keeping distinct weights.
+        w_all = torch.cat(
+            (self.score_proj.weight, self.time_score_proj.weight, self.v_proj.weight),
+            dim=0,
+        )
+        proj = F.linear(kv, w_all)
+        score_raw, time_raw, v_raw = proj.split((self.nhead, 2 * self.nhead, d), dim=-1)
+        content = score_raw.transpose(1, 2).unsqueeze(2)  # (BK, nhead, 1, M)
+        kv_time = time_raw.view(bk, m, self.nhead, 2).permute(0, 2, 3, 1)  # (BK, nhead, 2, M)
+        v = v_raw.view(bk, m, self.nhead, self.head_dim).transpose(1, 2)  # (BK, nhead, M, hd)
 
         # Compute temporal features and distance bias on the minimal unique batch axis (1 on uniform grids, else B).
         q_uniform = q_coords.size(0) == 1 or q_coords.stride(0) == 0
@@ -191,13 +196,11 @@ class TemporalLatentDecoder(nn.Module):
         else:
             out = self.out_proj(torch.matmul(weights, v).transpose(1, 2).reshape(bk, h, d))
 
-        q_time_emb = self.query_time_proj(tf.to(out.dtype))  # (bt, H, D)
+        q_residual = self.query_bias.to(out.dtype) + self.query_time_proj(tf.to(out.dtype))
         if bt == 1 or bt == bk:
-            return out + self.query_bias.to(out.dtype) + q_time_emb
+            return out + q_residual
         group = bk // bt
-        return (out.view(bt, group, h, d) + q_time_emb[:, None]).view(bk, h, d) + self.query_bias.to(
-            out.dtype
-        )
+        return (out.view(bt, group, h, d) + q_residual[:, None]).view(bk, h, d)
 
 
 def ordered_quantiles(

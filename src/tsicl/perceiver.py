@@ -61,7 +61,7 @@ class PerceiverConfig:
         if self.nb_quantiles > 1 and self.start_quantile == self.end_quantile:
             raise ValueError("Multiple quantiles require distinct endpoints.")
         n = self.latent_checkpoint_threshold
-        if type(n) is not int or n < 0:
+        if isinstance(n, bool) or not isinstance(n, int) or n < 0:
             raise ValueError("Checkpoint threshold must be a nonnegative integer.")
         if not isinstance(self.innovation_ridge, bool):
             raise ValueError("innovation_ridge must be a boolean.")
@@ -170,19 +170,7 @@ class Perceiver(nn.Module):
         x, observed = self._align(normalized, covars, queries.size(1))
         valid = observed.any(dim=-1)  # (B, K), one decision per channel
         has_cov = valid[:, 1:].any(dim=1)
-        if x.size(2) > length:
-            if (
-                context.size(0) > 1
-                and context.stride(0) == 0
-                and queries.stride(0) == 0
-            ):
-                steps = torch.cat((context[:1], queries[:1]), dim=1).expand(
-                    context.size(0), -1, -1
-                )
-            else:
-                steps = torch.cat((context, queries), dim=1)
-        else:
-            steps = context
+        steps = self._join_steps(context, queries) if x.size(2) > length else context
 
         values, last_target = self._embed(x, observed, length)
         latents, anchors, state = self._encode(
@@ -262,7 +250,17 @@ class Perceiver(nn.Module):
         return normalized, covars, detrender, scaler
 
     @staticmethod
-    def _align(series, series_covar, horizon):
+    def _join_steps(context: torch.Tensor, queries: torch.Tensor) -> torch.Tensor:
+        """Concatenate history and query coordinates while preserving stride(0) == 0."""
+        batch = context.size(0)
+        if batch > 1 and context.stride(0) == 0 and queries.stride(0) == 0:
+            return torch.cat((context[:1], queries[:1]), dim=1).expand(batch, -1, -1)
+        return torch.cat((context, queries), dim=1)
+
+    @staticmethod
+    def _align(
+        series: torch.Tensor, series_covar: torch.Tensor | None, horizon: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Place the target first and keep a separate observation mask for every channel."""
         length = series.size(1)
         # Only the target history enters the model. Query labels are never inputs.
@@ -283,7 +281,9 @@ class Perceiver(nn.Module):
         x = torch.asinh(channels.masked_fill(~observed.unsqueeze(-1), 0))
         return x, observed
 
-    def _embed(self, x, observed, length):
+    def _embed(
+        self, x: torch.Tensor, observed: torch.Tensor, length: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Embed scalar values and retain the last observed target."""
         values = self.joint(x)
         index = torch.arange(1, length + 1, device=x.device)
@@ -291,7 +291,14 @@ class Perceiver(nn.Module):
         last_target = x[torch.arange(x.size(0), device=x.device), 0, last_index, :]
         return values, last_target[:, None]
 
-    def _encode(self, values, observed, steps, context, queries):
+    def _encode(
+        self,
+        values: torch.Tensor,
+        observed: torch.Tensor,
+        steps: torch.Tensor,
+        context: torch.Tensor,
+        queries: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """Compress each channel separately via a shared causal time-frequency Gabor grid."""
         batch, k, total, _ = values.shape
         length = context.size(1)
@@ -314,54 +321,45 @@ class Perceiver(nn.Module):
             )
             return z_chunk, anc_chunk, c_chunk, s_chunk
 
-        # Bound both sequence memory (B*K*T) and time-frequency grid memory (B*K*n_hist*M),
-        # chunking along batch so all K channels of a sample keep sharing time kernels.
+        # Bound sequence (B*K*T) and grid (B*K*n_hist*M) memory along batch so K channels
+        # keep sharing time kernels. Inference needs no saved activations, so use larger chunks.
+        grad_on = torch.is_grad_enabled()
+        channel_cap = 48 if grad_on else 128
+        token_cap = 131_072 if grad_on else 524_288
         total_tokens = batch * k * total
-        batch_chunk = max(1, min(48 // max(k, 1), 131072 // max(k * total, 1)))
-        use_ckpt = (
-            self.training
-            and torch.is_grad_enabled()
-            and (batch * k >= 32 or total_tokens >= 65536)
+        batch_chunk = max(
+            1, min(channel_cap // max(k, 1), token_cap // max(k * total, 1))
         )
-        if batch <= batch_chunk:
+        use_ckpt = (
+            self.training and grad_on and (batch * k >= 32 or total_tokens >= 65_536)
+        )
+
+        def run_chunk(x, t, w, q):
             if use_ckpt:
-                z, anchors, c_raw, s_raw = checkpoint(
-                    encode,
-                    tokens,
-                    steps,
-                    weights,
-                    queries,
-                    use_reentrant=False,
-                    preserve_rng_state=False,
+                return checkpoint(
+                    encode, x, t, w, q, use_reentrant=False, preserve_rng_state=False
                 )
-            else:
-                z, anchors, c_raw, s_raw = encode(tokens, steps, weights, queries)
+            return encode(x, t, w, q)
+
+        if batch <= batch_chunk:
+            z, anchors, c_raw, s_raw = run_chunk(tokens, steps, weights, queries)
         else:
-            parts = []
-            for start in range(0, batch, batch_chunk):
-                stop = min(batch, start + batch_chunk)
-                x_c = tokens[start * k : stop * k]
-                t_c = steps[start:stop]
-                w_c = weights[start * k : stop * k]
-                q_c = queries[start:stop]
-                if use_ckpt:
-                    parts.append(
-                        checkpoint(
-                            encode,
-                            x_c,
-                            t_c,
-                            w_c,
-                            q_c,
-                            use_reentrant=False,
-                            preserve_rng_state=False,
-                        )
-                    )
-                else:
-                    parts.append(encode(x_c, t_c, w_c, q_c))
+            parts = [
+                run_chunk(
+                    tokens[start * k : stop * k],
+                    steps[start:stop],
+                    weights[start * k : stop * k],
+                    queries[start:stop],
+                )
+                for start in range(0, batch, batch_chunk)
+                for stop in (min(batch, start + batch_chunk),)
+            ]
             z, anchors, c_raw, s_raw = (torch.cat(rows) for rows in zip(*parts))
         return z.unflatten(0, (batch, k)), anchors, (c_raw, s_raw)
 
-    def _mix(self, z, valid, has_cov):
+    def _mix(
+        self, z: torch.Tensor, valid: torch.Tensor, has_cov: torch.Tensor
+    ) -> torch.Tensor:
         """Alternate attention across channels and across latent positions."""
         batch, k = z.shape[:2]
         checkpoint_blocks = (
@@ -376,7 +374,13 @@ class Perceiver(nn.Module):
                 z = block(z, valid, has_cov)
         return z
 
-    def _decode(self, z, queries, anchors, state):
+    def _decode(
+        self,
+        z: torch.Tensor,
+        queries: torch.Tensor,
+        anchors: torch.Tensor,
+        state: tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
         """Reconstruct each channel at the H query times, summing temporal and harmonic reads."""
         batch, k = z.shape[:2]
         zt = self.lat_ln(z.flatten(0, 1))
@@ -384,7 +388,16 @@ class Perceiver(nn.Module):
         q_spec = self.bank.decode(zt[:, self.m_time :], state, queries)
         return (q_time + q_spec).unflatten(0, (batch, k))
 
-    def _read(self, decoded, values, observed, valid, has_cov, context, queries):
+    def _read(
+        self,
+        decoded: torch.Tensor,
+        values: torch.Tensor,
+        observed: torch.Tensor,
+        valid: torch.Tensor,
+        has_cov: torch.Tensor,
+        context: torch.Tensor,
+        queries: torch.Tensor,
+    ) -> torch.Tensor:
         """Read covariates at each horizon and retrieve two views of target history."""
         length = context.size(1)
         mask = observed[:, 0, :length]
