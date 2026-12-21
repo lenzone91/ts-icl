@@ -89,7 +89,7 @@ class Perceiver(nn.Module):
             num_blocks=self.m_low,
         )
         d_tok = self.bank.d_grid
-        self.role_emb = nn.Parameter(torch.randn(2, d_tok) * 0.2)
+        self.role_emb = nn.Parameter(torch.randn(2, d) * 0.2)
         self.query_emb = nn.Parameter(torch.randn(d) * 0.2)
         self.horizon_read = HorizonRead(d, cfg.nhead, cfg.dropout)
         self.lat_blocks = nn.ModuleList(
@@ -162,6 +162,10 @@ class Perceiver(nn.Module):
         latents, anchors, state = self._encode(
             values, observed, steps, context, queries
         )
+        # Assign target/covariate roles after the shared Gabor analysis.
+        k = latents.size(1)
+        role = torch.cat((self.role_emb[:1], self.role_emb[1:].expand(k - 1, -1)))
+        latents = latents + role.to(latents.dtype)[None, :, None, :]
         latents = self._mix(latents, valid)  # (B, K, M, D)
         decoded = self._decode(latents, queries, anchors, state)  # (B, K, H, D)
         forecast = self._read(decoded, values, observed, valid, context, queries)
@@ -263,9 +267,7 @@ class Perceiver(nn.Module):
         batch, k, total, _ = values.shape
         length = context.size(1)
         has_future = total > length
-        role = torch.cat((self.role_emb[:1], self.role_emb[1:2].expand(k - 1, -1)))
-        role = role[None, :, None, :]
-        tokens = (values + role).flatten(0, 1)
+        tokens = values.flatten(0, 1)
         seen = observed.flatten(0, 1)
         grid = across_channels(steps, k)
         query_grid = across_channels(queries, k)

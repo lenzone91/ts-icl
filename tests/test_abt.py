@@ -14,7 +14,7 @@ def test_num_latents_must_be_divisible_by_three(num_latents):
 
 def test_abt_capacity_and_branches():
     model = Perceiver(PerceiverConfig())
-    assert model.count_parameters() == 22_069_863
+    assert model.count_parameters() == 22_070_631
     assert (model.m_low, model.m_spec) == (32, 64)
     assert (model.bank.n_global, model.bank.n_recent, model.bank.n_fut) == (12, 12, 8)
     for name in (
@@ -31,6 +31,39 @@ def test_abt_capacity_and_branches():
         "high_bank",
     ):
         assert not hasattr(model, name)
+
+
+def test_roles_only_enter_after_gabor_analysis():
+    """Identical input histories share coefficients and receive different roles at mixing."""
+    torch.manual_seed(42)
+    model = Perceiver(PerceiverConfig(
+        d_model=160, nhead=4, d_ff=192, num_latents=24, num_latent_layers=1,
+    )).eval()
+    t = torch.arange(-95.0, 1.0).view(1, -1, 1)
+    q = torch.arange(1.0, 13.0).view(1, -1, 1)
+    y = torch.sin(2 * torch.pi * t / 24)
+    cov = y[:, None].expand(-1, 2, -1, -1)
+    bank_outputs, mix_inputs = [], []
+    bank_hook = model.bank.register_forward_hook(
+        lambda module, args, output: bank_outputs.append(output)
+    )
+    mix_hook = model.lat_blocks[0].register_forward_pre_hook(
+        lambda module, args: mix_inputs.append(args[0])
+    )
+    try:
+        model(y, t, q, series_covar=cov).square().mean().backward()
+    finally:
+        bank_hook.remove()
+        mix_hook.remove()
+
+    z, _, (c, s) = bank_outputs[0]
+    for v in (z, c, s):
+        torch.testing.assert_close(v, v[:1].expand_as(v))
+    role = model.role_emb[[0, 1, 1]]
+    torch.testing.assert_close(mix_inputs[0][0], z + role[:, None, :])
+    grad = model.role_emb.grad
+    assert grad is not None and torch.isfinite(grad).all()
+    assert (grad.abs().sum(dim=-1) > 0).all()
 
 
 def test_abt_mixed_channels_and_checkpoint(tmp_path):
