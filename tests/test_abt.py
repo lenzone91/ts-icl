@@ -14,9 +14,18 @@ def test_num_latents_must_be_divisible_by_three(num_latents):
 
 def test_abt_capacity_and_branches():
     model = Perceiver(PerceiverConfig())
-    assert model.count_parameters() == 22_070_631
+    assert model.count_parameters() == 18_639_078
     assert (model.m_low, model.m_spec) == (32, 64)
+    assert (model.bank.d_val, model.bank.d_grid) == (32, 128)
     assert (model.bank.n_global, model.bank.n_recent, model.bank.n_fut) == (12, 12, 8)
+    assert [blk.channel_attn is not None for blk in model.lat_blocks] == [
+        True,
+        False,
+        True,
+        False,
+    ]
+    assert not hasattr(model.bank, "freq_shift_head")
+    assert not hasattr(model.low_dec, "q_proj")
     for name in (
         "val_enc",
         "trend_proj",

@@ -424,7 +424,7 @@ def test_fourier_innovation_ridge_invariants_and_regime_break(tmp_path):
     )
     model = Perceiver(cfg)
     assert model.innovation_ridge is not None
-    assert model.innovation_ridge.num_features == 22
+    assert model.innovation_ridge.num_features == 19
     pipe = TSICL.from_model(model, device="cpu")
 
     # 1. NaN-padded future covariates must match past-only bit-for-bit.
@@ -551,8 +551,10 @@ def test_per_channel_clock_is_invariant_to_inserted_empty_dates():
     s0 = torch.ones(1, 5, dtype=torch.bool)
     w0 = GatedCausalGaborBank._per_channel_quadrature_dt(t0, s0)
 
-    # Exact match with original _quadrature_dt on complete grids.
-    torch.testing.assert_close(w0, GatedCausalGaborBank._quadrature_dt(t0))
+    # Exact match with uniform trapezoidal weights on complete grids.
+    diffs = (t0[:, 1:] - t0[:, :-1]).abs().clamp(min=1e-4)
+    ref_w0 = (0.5 * (torch.cat((diffs[:, :1], diffs), dim=1) + torch.cat((diffs, diffs[:, -1:]), dim=1))).clamp(0.1, 10.0)
+    torch.testing.assert_close(w0, ref_w0)
 
     # Insert an unobserved timestamp at t = -1.
     t1 = torch.tensor([[[-12.0], [-11.0], [-10.0], [-9.0], [-1.0], [0.0]]])

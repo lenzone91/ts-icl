@@ -11,12 +11,18 @@ from torch.utils.checkpoint import checkpoint
 
 from .covariates import ChannelBlock, HorizonRead
 from .layers import (
-    PreNormCrossBlock,
-    across_channels,
+    FeedForward,
+    LowDecoder,
+    RMSNorm,
     ordered_quantiles,
 )
 from .normalization import LinearDetrender, Standardizer
-from .retrieval import CovariateRetrieval, FourierInnovationRidge, PeriodicRetrieval
+from .retrieval import (
+    CovariateRetrieval,
+    FourierInnovationRidge,
+    PeriodicRetrieval,
+    fused_target_read,
+)
 from .temporal import GatedCausalGaborBank, TimeGrid
 
 
@@ -79,26 +85,33 @@ class Perceiver(nn.Module):
         self.m_low = cfg.num_latents // 3
         self.m_spec = cfg.num_latents - self.m_low
 
-        self.low_dec = PreNormCrossBlock(
-            d, cfg.nhead, cfg.d_ff, dropout=cfg.dropout, use_temporal_bias=True
-        )
-        self.low_dec_ln = nn.LayerNorm(d)
+        self.low_dec = LowDecoder(d, cfg.nhead, dropout=cfg.dropout)
+        self.low_dec_ln = RMSNorm(d)
         self.bank = GatedCausalGaborBank(
             d,
             num_latents=self.m_spec,
             num_blocks=self.m_low,
         )
-        d_tok = self.bank.d_grid
+        d_tok = self.bank.d_val
         self.role_emb = nn.Parameter(torch.randn(2, d) * 0.2)
-        self.query_emb = nn.Parameter(torch.randn(d) * 0.2)
         self.horizon_read = HorizonRead(d, cfg.nhead, cfg.dropout)
         self.lat_blocks = nn.ModuleList(
-            ChannelBlock(d, cfg.nhead, cfg.d_ff, cfg.dropout)
-            for _ in range(cfg.num_latent_layers)
+            ChannelBlock(
+                d,
+                cfg.nhead,
+                cfg.d_ff,
+                cfg.dropout,
+                mix_channels=(i % 2 == 0),
+            )
+            for i in range(cfg.num_latent_layers)
         )
-        self.lat_ln = nn.LayerNorm(d)
+        self.lat_ln = RMSNorm(d)
 
-        self.out_ln = nn.LayerNorm(d)
+        # Apply the horizon FFN once after HorizonRead collapses K -> 1.
+        self.post_ff_norm = RMSNorm(d)
+        self.post_ff = FeedForward(d, cfg.d_ff, dropout=cfg.dropout)
+
+        self.out_ln = RMSNorm(d)
         self.head = nn.Sequential(
             nn.Linear(d, d * 2),
             nn.GELU(),
@@ -156,7 +169,20 @@ class Perceiver(nn.Module):
         )
         x, observed = self._align(normalized, covars, queries.size(1))
         valid = observed.any(dim=-1)  # (B, K), one decision per channel
-        steps = torch.cat((context, queries), dim=1) if x.size(2) > length else context
+        has_cov = valid[:, 1:].any(dim=1)
+        if x.size(2) > length:
+            if (
+                context.size(0) > 1
+                and context.stride(0) == 0
+                and queries.stride(0) == 0
+            ):
+                steps = torch.cat((context[:1], queries[:1]), dim=1).expand(
+                    context.size(0), -1, -1
+                )
+            else:
+                steps = torch.cat((context, queries), dim=1)
+        else:
+            steps = context
 
         values, last_target = self._embed(x, observed, length)
         latents, anchors, state = self._encode(
@@ -164,18 +190,25 @@ class Perceiver(nn.Module):
         )
         # Assign target/covariate roles after the shared Gabor analysis.
         k = latents.size(1)
-        role = torch.cat((self.role_emb[:1], self.role_emb[1:].expand(k - 1, -1)))
-        latents = latents + role.to(latents.dtype)[None, :, None, :]
-        latents = self._mix(latents, valid)  # (B, K, M, D)
+        if k == 1:
+            latents = latents + self.role_emb[:1].to(latents.dtype)[None, :, None, :]
+        else:
+            role = torch.cat((self.role_emb[:1], self.role_emb[1:].expand(k - 1, -1)))
+            latents = latents + role.to(latents.dtype)[None, :, None, :]
+        latents = self._mix(latents, valid, has_cov)  # (B, K, M, D)
         decoded = self._decode(latents, queries, anchors, state)  # (B, K, H, D)
-        forecast = self._read(decoded, values, observed, valid, context, queries)
+        forecast = self._read(
+            decoded, values, observed, valid, has_cov, context, queries
+        )
         if self.innovation_ridge is not None:
             ridge_feat = self.innovation_ridge(x, observed, context, queries)
             if ridge_feat is not None:
                 forecast = forecast + ridge_feat
+        forecast = forecast + self.post_ff(self.post_ff_norm(forecast))
         logits = self.head(self.out_ln(forecast))
-        offsets = ordered_quantiles(logits, self.quantile_anchor, self.gap_scale)
-        preds_asinh = (last_target + offsets).float()
+        preds_asinh = ordered_quantiles(
+            logits, self.quantile_anchor, self.gap_scale, offset=last_target
+        )
 
         with torch.amp.autocast(device_type=series.device.type, enabled=False):
             if labels is not None:
@@ -205,25 +238,21 @@ class Perceiver(nn.Module):
             series_f = series.float()
             context_f = context.float()
             detrender = LinearDetrender()
-            detrender.fit(series_f, context_f)
-            detrended = detrender.transform(series_f, context_f)
-            scaler = Standardizer.fit(detrended)
-            normalized = scaler.normalize(detrended)
+            normalized, scaler = detrender.fit_and_standardize(series_f, context_f)
             covars = None
             if series_covar is not None and series_covar.size(1):
                 covars = series_covar.float()
                 length = series.size(1)
                 # Future scenarios must never change historical keys, even through scaling.
                 history = covars[:, :, :length]
-                stats = Standardizer.fit(history, dim=2, eps=1e-7)
+                stats, has_past, _ = Standardizer.fit_with_stats(
+                    history, dim=2, eps=1e-7
+                )
                 if covars.size(2) > length:
-                    has_past = torch.isfinite(history).any(dim=2, keepdim=True)
-                    scenario = covars[:, :, length:]
-                    future = Standardizer.fit(scenario, dim=2, eps=1e-7)
                     # Centering a single observation or a constant scenario would erase its level.
-                    low = scenario.nan_to_num(nan=torch.inf).amin(dim=2, keepdim=True)
-                    high = scenario.nan_to_num(nan=-torch.inf).amax(dim=2, keepdim=True)
-                    varies = high > low
+                    future, _, varies = Standardizer.fit_with_stats(
+                        covars[:, :, length:], dim=2, eps=1e-7
+                    )
                     use_future = ~has_past & varies
                     stats = Standardizer(
                         torch.where(use_future, future.mean, stats.mean),
@@ -269,14 +298,10 @@ class Perceiver(nn.Module):
         has_future = total > length
         tokens = values.flatten(0, 1)
         seen = observed.flatten(0, 1)
-        grid = across_channels(steps, k)
-        query_grid = across_channels(queries, k)
 
         # Query rows may be interleaved or permuted. Only the chronological
         # history has neighbor-based per-channel integration weights.
-        hist_weights = self.bank._per_channel_quadrature_dt(
-            across_channels(context, k), seen[:, :length]
-        )
+        hist_weights = self.bank._per_channel_quadrature_dt(context, seen[:, :length])
         if has_future:
             fut_weights = seen[:, length:].unsqueeze(-1).to(hist_weights.dtype)
             weights = torch.cat((hist_weights, fut_weights), dim=1)
@@ -289,29 +314,54 @@ class Perceiver(nn.Module):
             )
             return z_chunk, anc_chunk, c_chunk, s_chunk
 
-        # Bound time-frequency grid memory by processing channel groups sequentially.
-        chunk = 12
-        use_ckpt = self.training and torch.is_grad_enabled()
-        if use_ckpt or tokens.size(0) > chunk:
-            parts = [
-                checkpoint(
-                    encode, x, t, w, q, use_reentrant=False, preserve_rng_state=False
+        # Bound both sequence memory (B*K*T) and time-frequency grid memory (B*K*n_hist*M),
+        # chunking along batch so all K channels of a sample keep sharing time kernels.
+        total_tokens = batch * k * total
+        batch_chunk = max(1, min(48 // max(k, 1), 131072 // max(k * total, 1)))
+        use_ckpt = (
+            self.training
+            and torch.is_grad_enabled()
+            and (batch * k >= 32 or total_tokens >= 65536)
+        )
+        if batch <= batch_chunk:
+            if use_ckpt:
+                z, anchors, c_raw, s_raw = checkpoint(
+                    encode,
+                    tokens,
+                    steps,
+                    weights,
+                    queries,
+                    use_reentrant=False,
+                    preserve_rng_state=False,
                 )
-                if use_ckpt
-                else encode(x, t, w, q)
-                for x, t, w, q in zip(
-                    tokens.split(chunk),
-                    grid.split(chunk),
-                    weights.split(chunk),
-                    query_grid.split(chunk),
-                )
-            ]
-            z, anchors, c_raw, s_raw = (torch.cat(rows) for rows in zip(*parts))
+            else:
+                z, anchors, c_raw, s_raw = encode(tokens, steps, weights, queries)
         else:
-            z, anchors, c_raw, s_raw = encode(tokens, grid, weights, query_grid)
+            parts = []
+            for start in range(0, batch, batch_chunk):
+                stop = min(batch, start + batch_chunk)
+                x_c = tokens[start * k : stop * k]
+                t_c = steps[start:stop]
+                w_c = weights[start * k : stop * k]
+                q_c = queries[start:stop]
+                if use_ckpt:
+                    parts.append(
+                        checkpoint(
+                            encode,
+                            x_c,
+                            t_c,
+                            w_c,
+                            q_c,
+                            use_reentrant=False,
+                            preserve_rng_state=False,
+                        )
+                    )
+                else:
+                    parts.append(encode(x_c, t_c, w_c, q_c))
+            z, anchors, c_raw, s_raw = (torch.cat(rows) for rows in zip(*parts))
         return z.unflatten(0, (batch, k)), anchors, (c_raw, s_raw)
 
-    def _mix(self, z, valid):
+    def _mix(self, z, valid, has_cov):
         """Alternate attention across channels and across latent positions."""
         batch, k = z.shape[:2]
         checkpoint_blocks = (
@@ -321,38 +371,44 @@ class Perceiver(nn.Module):
         )
         for block in self.lat_blocks:
             if checkpoint_blocks:
-                z = checkpoint(block, z, valid, use_reentrant=False)
+                z = checkpoint(block, z, valid, has_cov, use_reentrant=False)
             else:
-                z = block(z, valid)
+                z = block(z, valid, has_cov)
         return z
 
     def _decode(self, z, queries, anchors, state):
         """Reconstruct each channel at the H query times, summing temporal and harmonic reads."""
         batch, k = z.shape[:2]
         zt = self.lat_ln(z.flatten(0, 1))
-        query_steps = across_channels(queries, k)
-        query = self.query_emb.expand(*query_steps.shape[:2], -1)
-        q_low = self.low_dec_ln(
-            self.low_dec(
-                query,
-                zt[:, : self.m_low],
-                q_coords=query_steps,
-                kv_coords=anchors,
-            )
-        )
-        q_spec = self.bank.decode(zt[:, self.m_low :], state, query_steps)
+        q_low = self.low_dec_ln(self.low_dec(zt[:, : self.m_low], queries, anchors))
+        q_spec = self.bank.decode(zt[:, self.m_low :], state, queries)
         return (q_low + q_spec).unflatten(0, (batch, k))
 
-    def _read(self, decoded, values, observed, valid, context, queries):
+    def _read(self, decoded, values, observed, valid, has_cov, context, queries):
         """Read covariates at each horizon and retrieve two views of target history."""
         length = context.size(1)
         mask = observed[:, 0, :length]
-        # Zero inputs can still produce nonzero embeddings through learned biases.
         cov_observed = observed[:, 1:]
-        cov = values[:, 1:].masked_fill(~cov_observed[..., None], 0)
-        direct = self.direct_proj(cov[:, :, length:]) if values.size(2) > length else 0
-        q = self.horizon_read(decoded, valid, direct)
+        cov_raw = values[:, 1:]
+        # Only mask the future slice needed by direct_proj; history is pooled with cov_observed.
+        if values.size(2) > length and cov_raw.size(1) > 0:
+            cov_fut = cov_raw[:, :, length:].masked_fill(
+                ~cov_observed[:, :, length:, None], 0
+            )
+            direct = self.direct_proj(cov_fut)
+        else:
+            direct = 0
+        q = self.horizon_read(decoded, valid, direct, has_cov=has_cov)
         target = values[:, 0, :length]
-        by_covariates = self.retrieve(q, target, cov, cov_observed, mask)
-        by_period = self.periodic_read(target, context, queries, mask)
-        return q + (by_covariates + by_period)
+        retrieved = fused_target_read(
+            self.retrieve,
+            self.periodic_read,
+            q,
+            target,
+            cov_raw,
+            cov_observed,
+            context,
+            queries,
+            mask,
+        )
+        return q + retrieved

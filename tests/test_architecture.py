@@ -12,8 +12,9 @@ def test_default_scalar_encoder_and_feed_forward_width():
     assert not hasattr(model, "val_enc")
     assert model.joint[0].in_features == 1
     assert model.joint[0].out_features == 64
-    assert model.joint[-1].out_features == model.bank.d_grid
+    assert model.joint[-1].out_features == model.bank.d_val
     assert all(m.fc1.out_features == 2 * m.fc2.in_features for m in model.modules() if isinstance(m, FeedForward))
+    assert all(m.fc1.bias is None and m.fc2.bias is None for m in model.modules() if isinstance(m, FeedForward))
 
 
 @pytest.mark.parametrize("size, anchor", [(1, 0), (4, 0), (4, 3), (99, 49)])

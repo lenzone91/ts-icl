@@ -136,21 +136,18 @@ class TSICL:
         if coords_c is None:
             if query_coords is not None or coords_covar is not None:
                 raise ValueError("Custom query and covariate coordinates require coords_c.")
-            # Anchor shorter histories at the same forecast origin as full windows.
-            origin = self.max_context_length
-            grid = (
-                torch.linspace(
-                    0.0,
-                    1.0,
-                    origin + self.max_target_length,
-                    dtype=torch.float32,
-                    device=series.device,
-                )
-                .view(1, -1, 1)
+            # Build uniform integer steps directly on target device with stride(0) == 0.
+            ctx_len = min(context, lookback)
+            coords_c = (
+                torch.arange(-ctx_len + 1, 1, dtype=torch.float32, device=self.device)
+                .view(1, ctx_len, 1)
                 .expand(batch, -1, -1)
             )
-            coords_c = grid[:, origin - min(context, lookback) : origin]
-            future_coords = grid[:, origin : origin + horizon]
+            future_coords = (
+                torch.arange(1, horizon + 1, dtype=torch.float32, device=self.device)
+                .view(1, horizon, 1)
+                .expand(batch, -1, -1)
+            )
         else:
             if (
                 coords_c.shape != series.shape
@@ -170,12 +167,14 @@ class TSICL:
             covariates = covariates[:, :, first:]
         if series.device != self.device:
             series = series.to(self.device, non_blocking=True)
-            coords_c = coords_c.to(self.device, non_blocking=True)
-            future_coords = future_coords.to(self.device, non_blocking=True)
             if covariates is not None:
                 covariates = covariates.to(self.device, non_blocking=True)
             if labels is not None:
                 labels = labels.to(self.device, non_blocking=True)
+        if coords_c.device != self.device:
+            coords_c = coords_c.to(self.device, non_blocking=True)
+        if future_coords.device != self.device:
+            future_coords = future_coords.to(self.device, non_blocking=True)
         return _ForecastInputs(
             series,
             coords_c,
@@ -261,6 +260,7 @@ class TSICL:
         horizon: int,
         lookback: int,
         denormalize: bool,
+        keep_indices: list[int] | None = None,
     ) -> torch.Tensor:
         """Extend history with block medians in original units and refit each window."""
         context = series.shape[1]
@@ -278,7 +278,7 @@ class TSICL:
 
             data = self._prepare(series, current_covars, length, lookback)
             quantiles = self._predict(data)
-            forecasts.append(quantiles)
+            forecasts.append(quantiles if keep_indices is None else quantiles[..., keep_indices])
             if start + length < horizon:
                 series = torch.cat((series, quantiles[..., self._median : self._median + 1]), dim=1)
                 if current_covars is not None and not known_future:
@@ -308,26 +308,31 @@ class TSICL:
         channels = 1 + (0 if covars is None else covars.shape[1])
         cost = channels * (series.shape[1] + min(horizon, self.max_target_length))
         rows = batch_size if self.token_budget is None else min(batch_size, max(1, self.token_budget // cost))
+        keep = sorted(set(point_indices) | set(quantile_indices))
+        remap = {idx: pos for pos, idx in enumerate(keep)}
+        point_pos = [remap[i] for i in point_indices]
+        quant_pos = [remap[i] for i in quantile_indices]
         outputs = []
         start = 0
         while start < len(series):
             end = min(start + rows, len(series))
             try:
-                full = self._rollout(
+                kept = self._rollout(
                     series[start:end].to(self.device),
                     covars[start:end].to(self.device) if covars is not None else None,
                     horizon,
                     lookback,
                     denormalize,
+                    keep_indices=keep,
                 )
             except torch.cuda.OutOfMemoryError:
                 if rows == 1:
                     raise
                 rows //= 2
             else:
-                point = full[..., point_indices].mean(dim=-1, keepdim=True)
-                outputs.append(torch.cat((point, full[..., quantile_indices]), dim=-1).cpu())
-                del full, point
+                point = kept[..., point_pos].mean(dim=-1, keepdim=True)
+                outputs.append(torch.cat((point, kept[..., quant_pos]), dim=-1).cpu())
+                del kept, point
                 start = end
                 continue
             # The failed call's traceback has been released before retrying.

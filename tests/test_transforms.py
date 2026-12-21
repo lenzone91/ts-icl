@@ -33,6 +33,7 @@ def test_pooled_gabor_projection_matches_per_timestamp_projection():
     t = torch.arange(-40.0, 17.0).view(1, -1, 1).expand(2, -1, -1)
     w = (torch.rand_like(t) > 0.2).float()
     _, _, state = bank(x, t, w)
+    lifted = (bank.in_proj(state[0]), bank.in_proj(state[1]))
     omega = bank.omega[None, None, :]
     tau = (2 * torch.pi / omega) * bank.raw_q.exp().clamp(2, 24)
     win = (t / tau).clamp_max(0).exp() * w
@@ -49,13 +50,13 @@ def test_pooled_gabor_projection_matches_per_timestamp_projection():
     cy = (wt * sin_t) @ projected - s_mean * (wt @ projected)
     det = (xx * yy - xy.square()).clamp_min(0.05**2)
     reference = ((yy * cx - xy * cy) / det, (xx * cy - xy * cx) / det)
-    torch.testing.assert_close(state, reference, atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(lifted, reference, atol=1e-5, rtol=1e-4)
     inputs = (x, bank.in_proj.weight, bank.raw_q)
 
     def grads(outputs):
         return torch.autograd.grad(sum(o.square().sum() for o in outputs), inputs)
 
-    torch.testing.assert_close(grads(state), grads(reference), atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(grads(lifted), grads(reference), atol=1e-5, rtol=1e-4)
 
 
 def _reference_ridge(h, phase, weights):
@@ -79,7 +80,7 @@ def test_ridge_last_history_anchor_on_irregular_grid():
     torch.manual_seed(38)
     bank = GatedCausalGaborBank(64, 16, num_blocks=8, grid_dim=12, recent_window=24)
     length = 177
-    x = torch.randn(3, length + 8, bank.d_grid)
+    x = torch.randn(3, length + 8, bank.d_val)
     t = (torch.rand(3, length + 8, 1) + 0.5).cumsum(1)
     t = t - t[:, length - 1:length]
     history = t[:, :length]
@@ -96,7 +97,7 @@ def test_ridge_last_history_anchor_on_irregular_grid():
     weights = (mass / mass.sum(dim=1, keepdim=True).clamp_min(1e-6)).transpose(1, 2)
     h = bank.in_proj(bank.in_norm(x[:, :length]))
     ref = _reference_ridge(h, history * bank.omega, weights)
-    torch.testing.assert_close(state, ref, atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close((bank.in_proj(state[0]), bank.in_proj(state[1])), ref, atol=1e-5, rtol=1e-4)
 
 
 def test_ridge_anchor_after_long_gap_has_no_artificial_weight_floor():
@@ -131,9 +132,13 @@ def test_semigroup_block_projections_match_naive_causal_anchors(hist_len, recent
     h = bank.in_norm(x)
     omega = bank.omega.float().view(1, 1, bank.M)
     tau = ((2.0 * torch.pi / omega) * bank.raw_q.exp().clamp(2.0, 24.0).view(1, 1, bank.M)).clamp(min=1.0)
-    c_all, s_all, mu_all, anchors, _, box_mean, box_peak, _ = bank._causal_block_projections(
-        h, t.float(), w.float(), omega, tau, history_length=hist_len
+    triples, c_last, s_last, anchors_u, _, _, box_mean, box_peak, _ = bank._causal_block_projections(
+        h, bank._unique_time(t).float(), w.float(), omega, tau, history_length=hist_len
     )
+    anchors = anchors_u.expand(2, -1, -1)
+    mu_all = triples[:, :, :, 0].transpose(1, 2)
+    c_loc = triples[:, :, :, 1].transpose(1, 2)
+    s_loc = triples[:, :, :, 2].transpose(1, 2)
 
     # Reconstruct exact disjoint block slices used by uniform or multi-scale D1 partitioning.
     n_blk = bank.n_hist
@@ -166,8 +171,11 @@ def test_semigroup_block_projections_match_naive_causal_anchors(hist_len, recent
         denom = win.sum(dim=1, keepdim=True).clamp(min=1e-6).transpose(1, 2)
         wt = win.transpose(1, 2) / denom
         torch.testing.assert_close(mu_all[:, k], wt @ hk, atol=1e-4, rtol=1e-4)
-        ref = _reference_ridge(hk, tk * omega, wt)
-        torch.testing.assert_close((c_all[:, k], s_all[:, k]), ref, atol=1e-4, rtol=1e-4)
+        ref = _reference_ridge(hk, (tk - t_anc) * omega, wt)
+        torch.testing.assert_close((c_loc[:, k], s_loc[:, k]), ref, atol=1e-4, rtol=1e-4)
+        if k == n_blk - 1:
+            ref_global = _reference_ridge(hk, tk * omega, wt)
+            torch.testing.assert_close((c_last, s_last), ref_global, atol=1e-4, rtol=1e-4)
 
         # Verify non-decaying block mean and absolute peak (D2) over [lo, hi).
         obs_b = (w[:, lo:hi] > 0).float()
@@ -198,8 +206,8 @@ def test_gabor_decode_frequency_shift_and_damping_gradients():
 
     (out.square().mean() + z_all.square().mean()).backward()
     for name in (
-        "freq_shift_head",
-        "decay_head",
+        "ctrl_head",
+        "delta_pair",
         "kv",
         "box_proj",
         "fut_box_proj",
@@ -228,8 +236,12 @@ def test_gabor_anchor_phase_recentering_matches_local_frame():
     omega = bank.omega.float().view(1, 1, bank.M)
     tau = ((2.0 * torch.pi / omega) * bank.raw_q.exp().clamp(2.0, 24.0).view(1, 1, bank.M)).clamp(min=1.0)
 
-    c_all, s_all, _, anchors, *_ = bank._causal_block_projections(x, t, w, omega, tau, history_length=hist_len)
-    c_loc, s_loc = bank._recenter_phase(c_all, s_all, anchors, omega)
+    triples, _, _, anchors_u, *_ = bank._causal_block_projections(
+        x, bank._unique_time(t), w, omega, tau, history_length=hist_len
+    )
+    anchors = anchors_u.expand(2, -1, -1)
+    c_loc = triples[:, :, :, 1].transpose(1, 2)
+    s_loc = triples[:, :, :, 2].transpose(1, 2)
 
     # Compare against explicit local-frame projections at each historical anchor.
     seg = hist_len // bank.n_hist
@@ -247,10 +259,11 @@ def test_gabor_anchor_phase_recentering_matches_local_frame():
 
     # Shifting timestamps by an arbitrary constant offset leaves recentered quadratures unchanged.
     shift = -17.3
-    c_s, s_s, _, anc_s, *_ = bank._causal_block_projections(x, t + shift, w, omega, tau, history_length=hist_len)
-    c_loc_s, s_loc_s = bank._recenter_phase(c_s, s_s, anc_s, omega)
-    torch.testing.assert_close(c_loc, c_loc_s, atol=1e-4, rtol=1e-4)
-    torch.testing.assert_close(s_loc, s_loc_s, atol=1e-4, rtol=1e-4)
+    triples_s, *_ = bank._causal_block_projections(
+        x, bank._unique_time(t + shift), w, omega, tau, history_length=hist_len
+    )
+    torch.testing.assert_close(c_loc, triples_s[:, :, :, 1].transpose(1, 2), atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(s_loc, triples_s[:, :, :, 2].transpose(1, 2), atol=1e-4, rtol=1e-4)
 
 
 def test_axial_gabor_causality_future_isolation_and_empty_channel_safety():
@@ -303,3 +316,95 @@ def test_axial_gabor_causality_future_isolation_and_empty_channel_safety():
         early = anchors[0, : bank.n_hist, 0] < -15.5
         assert early.any()
         torch.testing.assert_close(z[:, : bank.n_hist][:, early], z_pert[:, : bank.n_hist][:, early])
+
+
+def test_linear_detrender_fused_standardize_and_timegrid_stride():
+    """Verify algebraic R^2 detrender + fused Standardizer and stride-0 TimeGrid preservation."""
+    from tsicl.normalization import LinearDetrender
+
+    torch.manual_seed(3)
+    t = torch.arange(64.0).view(1, 64, 1).expand(4, -1, -1)
+    q = torch.arange(64.0, 72.0).view(1, 8, 1).expand(4, -1, -1)
+    ctx_g, q_g = TimeGrid.from_coords(t, q)
+    assert ctx_g.stride(0) == 0 and q_g.stride(0) == 0
+    torch.testing.assert_close(ctx_g[0], torch.arange(-63.0, 1.0).unsqueeze(-1))
+    torch.testing.assert_close(q_g[0], torch.arange(1.0, 9.0).unsqueeze(-1))
+
+    # Row 0: strong linear trend; Row 1: pure noise; Row 2: constant; Row 3: sparse NaNs + trend.
+    x = torch.stack(
+        (
+            2.0 * ctx_g[0] + 5.0 + 0.1 * torch.randn(64, 1),
+            torch.randn(64, 1),
+            torch.full((64, 1), 7.0),
+            -3.0 * ctx_g[0] + 10.0,
+        )
+    )
+    x[3, ::3] = torch.nan
+
+    d1 = LinearDetrender()
+    d1.fit(x, ctx_g)
+    det = d1.transform(x, ctx_g)
+    s1 = Standardizer.fit(det)
+    ref = s1.normalize(det)
+
+    d2 = LinearDetrender()
+    got, s2 = d2.fit_and_standardize(x, ctx_g)
+    torch.testing.assert_close(d2.slope, d1.slope)
+    torch.testing.assert_close(s2.mean, s1.mean)
+    torch.testing.assert_close(s2.std, s1.std, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(got, ref, equal_nan=True, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("c_cov,t_len", [(1, 128), (2, 128), (4, 300)])
+def test_innovation_ridge_slice_stats_match_per_window_summary(c_cov, t_len):
+    """Verify disjoint-slice sufficient stats, batched solves, and window dedup match _scale_summary."""
+    from tsicl.retrieval import FourierInnovationRidge
+
+    torch.manual_seed(17 + c_cov)
+    ridge = FourierInnovationRidge(32, windows=(32, 256, 2048), usable_only=True).eval()
+    b, h = 3, 16
+    x = torch.randn(b, 1 + c_cov, t_len + h, 1)
+    obs = torch.rand(b, 1 + c_cov, t_len + h) > 0.15
+    obs[:, 0, t_len:] = False
+    obs[:, :, -1] = True
+    if c_cov >= 2:
+        obs[1, 2, t_len:] = False  # Past-only covariate in sample 1.
+    ctx = torch.arange(-float(t_len - 1), 1.0).view(1, t_len, 1).expand(b, -1, -1)
+    qry = torch.arange(1.0, float(h + 1)).view(1, h, 1).expand(b, -1, -1)
+
+    actual = ridge(x.masked_fill(~obs.unsqueeze(-1), 0.0), obs, ctx, qry)
+
+    # Rebuild reference by invoking _scale_summary independently per window.
+    w_max = min(t_len, 2048)
+    xh = x[:, :, t_len - w_max : t_len, 0]
+    oh = obs[:, :, t_len - w_max : t_len]
+    xf = x[:, 1:, t_len:, 0]
+    of = obs[:, 1:, t_len:]
+    bh, bf = ridge._harmonic_baselines(xh, oh, ctx[:, -w_max:, 0], qry[..., 0])
+    dh = xh - bh
+    df = xf - bf[:, 1:]
+    has_fut_any = of.any(dim=-1)
+    global_usable = oh[:, 1:].any(dim=-1) & has_fut_any
+    has_fut = (of.transpose(1, 2) & global_usable[:, None]).any(dim=-1, keepdim=True)
+    deltas, betas, parts = [], [], []
+    for win in ridge.windows:
+        w = min(w_max, win)
+        d_w, r2_w, rs_w, oos_w, b_w = ridge._scale_summary(
+            dh[:, :, -w:], oh[:, :, -w:], df, of, has_fut_any
+        )
+        deltas.append(d_w)
+        betas.append(b_w)
+        parts.extend((d_w, r2_w[:, None].expand_as(d_w), rs_w[:, None].expand_as(d_w), oos_w[:, None].expand_as(d_w)))
+    for i in range(3):
+        for j in range(i + 1, 3):
+            ad = (deltas[i] - deltas[j]).abs().clamp_max(10.0)
+            ni, nj = betas[i].norm(dim=-1, keepdim=True), betas[j].norm(dim=-1, keepdim=True)
+            both = (ni > 1e-6) & (nj > 1e-6)
+            cos_ij = ((betas[i] * betas[j]).sum(dim=-1, keepdim=True) / (ni * nj).clamp_min(1e-8)).clamp(-1.0, 1.0)
+            bd = torch.where(both, 1.0 - cos_ij, torch.zeros_like(cos_ij))
+            parts.extend((ad, bd[:, None].expand_as(ad)))
+    parts.append(has_fut.float())
+    feats = torch.cat(parts, dim=-1).masked_fill(~has_fut, 0.0)
+    expected = ridge.proj(feats)
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
+

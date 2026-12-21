@@ -16,14 +16,23 @@ class Standardizer:
     std: torch.Tensor
 
     @classmethod
+    def fit_with_stats(
+        cls, x: torch.Tensor, dim: int = 1, *, eps: float = 0.0
+    ) -> tuple["Standardizer", torch.Tensor, torch.Tensor]:
+        """Fit mean/std in one mask pass and also return `(has_obs, varies)`."""
+        obs = torch.isfinite(x)
+        count = obs.sum(dim=dim, keepdim=True)
+        denom = count.clamp_min(1).to(x.dtype)
+        mean = torch.where(obs, x, 0.0).sum(dim=dim, keepdim=True) / denom
+        dx = torch.where(obs, x - mean, 0.0)
+        variance = dx.square().sum(dim=dim, keepdim=True) / denom
+        scale = variance.sqrt() + eps
+        scaler = cls(mean, torch.where(scale < CONSTANT_STD_TOL, 1.0, scale))
+        return scaler, count > 0, variance > 0
+
+    @classmethod
     def fit(cls, x: torch.Tensor, dim: int = 1, *, eps: float = 0.0) -> "Standardizer":
-        mean = x.nanmean(dim=dim, keepdim=True)
-        variance = (x - mean).square().nanmean(dim=dim, keepdim=True)
-        scale = torch.nan_to_num(variance.sqrt(), nan=0.0) + eps
-        return cls(
-            torch.nan_to_num(mean, nan=0.0),
-            torch.where(scale < CONSTANT_STD_TOL, 1.0, scale),
-        )
+        return cls.fit_with_stats(x, dim=dim, eps=eps)[0]
 
     def normalize(self, x: torch.Tensor) -> torch.Tensor:
         return (x - self.mean) / self.std
@@ -46,8 +55,9 @@ class LinearDetrender:
         self.slope = torch.empty((1,))
         self.t_mean = torch.empty((1,))
 
-    def fit(self, X: torch.Tensor, coords: torch.Tensor, *, valid: torch.Tensor | None = None) -> None:
-        """Fit per-series slopes on context values `X` and timestamps `coords` `(B, T, 1)`."""
+    def _fit_centered(
+        self, X: torch.Tensor, coords: torch.Tensor, *, valid: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if valid is None:
             valid = torch.isfinite(X)
         n = valid.sum(dim=1, keepdim=True).float()
@@ -60,17 +70,33 @@ class LinearDetrender:
         dt = torch.where(valid, t - t_mean, 0.0)
         dx = torch.where(valid, x - x_mean, 0.0)
 
-        var_t = dt.square().sum(dim=1, keepdim=True) / count
-        var_x = dx.square().sum(dim=1, keepdim=True) / count
-        cov = (dt * dx).sum(dim=1, keepdim=True) / count
+        s_tt = dt.square().sum(dim=1, keepdim=True)
+        s_xx = dx.square().sum(dim=1, keepdim=True)
+        s_tx = (dt * dx).sum(dim=1, keepdim=True)
 
-        slope = torch.where(var_t > 0, cov / var_t.clamp_min(1e-30), 0.0)
-        var_res = (var_x - slope * cov).clamp_min(0.0)
-
-        # Strict inequality guarantees constant contexts (var_x == 0) are never detrended.
-        applied = (var_res.sqrt() < self.threshold * var_x.sqrt()) & (n >= 2)
+        slope = torch.where(s_tt > 0, s_tx / s_tt.clamp_min(1e-30), 0.0)
+        # Equivalent to sqrt(var_res) < threshold * sqrt(var_x) without sqrt or /count.
+        # Strict inequality guarantees constant contexts (s_xx == 0) are never detrended.
+        applied = (slope * s_tx > (1.0 - self.threshold**2) * s_xx) & (n >= 2)
         self.slope = torch.where(applied, slope, 0.0)
         self.t_mean = t_mean
+        return valid, count, x_mean, dx, dt
+
+    def fit(self, X: torch.Tensor, coords: torch.Tensor, *, valid: torch.Tensor | None = None) -> None:
+        """Fit per-series slopes on context values `X` and timestamps `coords` `(B, T, 1)`."""
+        self._fit_centered(X, coords, valid=valid)
+
+    def fit_and_standardize(
+        self, X: torch.Tensor, coords: torch.Tensor, *, valid: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, Standardizer]:
+        """Fit detrender + Standardizer jointly, reusing centered `(dx, dt)` and `x_mean`."""
+        valid, count, x_mean, dx, dt = self._fit_centered(X, coords, valid=valid)
+        res = dx - self.slope * dt
+        scale = (res.square().sum(dim=1, keepdim=True) / count).sqrt()
+        std = torch.where(scale < CONSTANT_STD_TOL, 1.0, scale)
+        scaler = Standardizer(x_mean, std)
+        normalized = torch.where(valid, res / std, X.float()).to(X.dtype)
+        return normalized, scaler
 
     def _trend(self, coords: torch.Tensor) -> torch.Tensor:
         return self.slope * (coords.float() - self.t_mean)
