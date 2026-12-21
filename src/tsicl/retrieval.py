@@ -57,20 +57,22 @@ class PeriodicRetrieval(_TargetRead):
 
 
 class FourierInnovationRidge(nn.Module):
-    """Closed-form multivariate ridge on calendar-harmonic innovations."""
+    """Multi-scale closed-form multivariate ridge on calendar-harmonic innovations."""
 
     def __init__(
         self,
         d_model: int,
         *,
-        window: int = 2048,
+        windows: tuple[int, ...] = (32, 256, 2048),
         harmonic_lambda: float = 0.05,
         ridge_lambda: float = 0.1,
-        use_direct: bool = True,
-        use_proj: bool = True,
-        usable_only: bool = False,
+        usable_only: bool = True,
     ) -> None:
         super().__init__()
+        if not windows or any(int(w) < 1 for w in windows):
+            raise ValueError(
+                "windows must be a non-empty sequence of positive integers."
+            )
         periods = torch.tensor(
             [
                 2.0,
@@ -93,19 +95,26 @@ class FourierInnovationRidge(nn.Module):
             ]
         )
         self.register_buffer("omega", 2.0 * math.pi / periods)
-        self.window = window
+        self.windows = tuple(int(w) for w in windows)
         self.harmonic_lambda = harmonic_lambda
         self.ridge_lambda = ridge_lambda
-        self.use_direct = use_direct
-        self.use_proj = use_proj
         self.usable_only = usable_only
-        # Bias-free projection masked by future observation keeps NaN-padded futures
-        # strictly identical to past-only inputs.
-        if use_proj:
-            self.proj: nn.Linear | None = nn.Linear(4, d_model, bias=False)
-            nn.init.normal_(self.proj.weight, std=0.01)
-        else:
-            self.proj = None
+
+        n_scales = len(self.windows)
+        n_pairs = n_scales * (n_scales - 1) // 2
+        # Per scale: (delta, r2, resid_std, oos_r2).
+        # Per pair: (delta_i - delta_j, |delta_i - delta_j|, 1 - cos(beta_i, beta_j)).
+        # Global: has_fut.
+        self.num_features = 4 * n_scales + 3 * n_pairs + 1
+        # Bias-free MLP masked by future observation keeps NaN-padded futures
+        # strictly identical to past-only inputs (0 -> 0).
+        hidden = 64
+        self.proj = nn.Sequential(
+            nn.Linear(self.num_features, hidden, bias=False),
+            nn.GELU(),
+            nn.Linear(hidden, d_model, bias=False),
+        )
+        nn.init.normal_(self.proj[-1].weight, std=0.01)
 
     def _harmonic_baselines(
         self,
@@ -151,84 +160,186 @@ class FourierInnovationRidge(nn.Module):
             base_f[start:stop] = torch.bmm(pf, theta).squeeze(-1).view(bs, k, h)
         return base_h, base_f
 
+    def _fit_ridge(
+        self,
+        dy: torch.Tensor,
+        dx: torch.Tensor,
+        y_obs: torch.Tensor,
+        x_obs: torch.Tensor,
+        usable: torch.Tensor,
+        eye: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Solve centered ridge on a history slice and return (beta, dy_mean, dx_mean, dy_c, dx_c)."""
+        wy = y_obs.float()
+        denom = wy.sum(dim=1, keepdim=True).clamp_min(1.0)
+        dy_mean = (dy * wy).sum(dim=1, keepdim=True) / denom
+        dy_c = (dy - dy_mean) * wy
+
+        wx = (y_obs[..., None] & x_obs).float()
+        dx_denom = wx.sum(dim=1, keepdim=True).clamp_min(1.0)
+        dx_mean = (dx * wx).sum(dim=1, keepdim=True) / dx_denom
+        dx_c = (dx - dx_mean) * wx
+
+        gram = torch.bmm(dx_c.transpose(1, 2), dx_c) / denom[..., None]
+        rhs = torch.bmm(dx_c.transpose(1, 2), dy_c.unsqueeze(-1)) / denom[..., None]
+        beta = torch.linalg.solve(gram + self.ridge_lambda * eye, rhs).squeeze(-1)
+        beta = beta.masked_fill(~usable, 0.0)
+        return beta, dy_mean, dx_mean, dy_c, dx_c
+
+    def _scale_summary(
+        self,
+        dh_w: torch.Tensor,
+        oh_w: torch.Tensor,
+        df_cov: torch.Tensor,
+        of: torch.Tensor,
+        has_fut_any: torch.Tensor,
+        eye: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute (delta, r2, resid_std, oos_r2, beta) for one history window."""
+        w = dh_w.size(-1)
+        has_hist = oh_w[:, 1:].any(dim=-1)
+        usable = has_hist & has_fut_any if self.usable_only else has_hist
+
+        y_obs = oh_w[:, 0]
+        x_obs = oh_w[:, 1:].transpose(1, 2)
+        if self.usable_only:
+            x_obs = x_obs & usable[:, None, :]
+        dy = dh_w[:, 0].masked_fill(~y_obs, 0.0)
+        dx = dh_w[:, 1:].transpose(1, 2).masked_fill(~x_obs, 0.0)
+
+        beta, _, dx_mean, dy_c, dx_c = self._fit_ridge(
+            dy, dx, y_obs, x_obs, usable, eye
+        )
+        wy = y_obs.float()
+        denom = wy.sum(dim=1, keepdim=True).clamp_min(1.0)
+        dy_hat = torch.bmm(dx_c, beta.unsqueeze(-1)).squeeze(-1) * wy
+        var_y = dy_c.square().sum(dim=1, keepdim=True) / denom
+        var_res = ((dy_c - dy_hat) * wy).square().sum(dim=1, keepdim=True) / denom
+        r2 = (1.0 - var_res / var_y.clamp_min(1e-6)).clamp(0.0, 1.0)
+        resid_std = var_res.sqrt().clamp_max(5.0)
+
+        # Recent out-of-sample reliability: fit strictly on the earlier part of the window
+        # and evaluate R^2 on the most recent tail (in [-1, 1]; negative signals regime break).
+        oos_r2 = torch.zeros_like(r2)
+        if w >= 8:
+            val_len = max(2, min(w // 4, 64))
+            tr_len = w - val_len
+            y_obs_tr, y_obs_val = y_obs[:, :tr_len], y_obs[:, tr_len:]
+            x_obs_tr, x_obs_val = x_obs[:, :tr_len], x_obs[:, tr_len:]
+            tr_has_hist = x_obs_tr.any(dim=1)
+            usable_tr = usable & tr_has_hist
+            beta_tr, dy_mean_tr, dx_mean_tr, _, _ = self._fit_ridge(
+                dy[:, :tr_len],
+                dx[:, :tr_len],
+                y_obs_tr,
+                x_obs_tr,
+                usable_tr,
+                eye,
+            )
+            wy_val = y_obs_val.float()
+            val_count = wy_val.sum(dim=1, keepdim=True)
+            tr_count = y_obs_tr.float().sum(dim=1, keepdim=True)
+            val_denom = val_count.clamp_min(1.0)
+            dy_val = (dy[:, tr_len:] - dy_mean_tr) * wy_val
+            wx_val = (y_obs_val[..., None] & x_obs_val & usable_tr[:, None, :]).float()
+            dx_val = (dx[:, tr_len:] - dx_mean_tr) * wx_val
+            dy_val_hat = torch.bmm(dx_val, beta_tr.unsqueeze(-1)).squeeze(-1) * wy_val
+            mse_base = dy_val.square().sum(dim=1, keepdim=True) / val_denom
+            mse_pred = ((dy_val - dy_val_hat) * wy_val).square().sum(
+                dim=1, keepdim=True
+            ) / val_denom
+            valid_oos = (tr_count >= 2.0) & (val_count >= 2.0) & (mse_base > 1e-6)
+            raw_oos = (1.0 - mse_pred / mse_base.clamp_min(1e-6)).clamp(-1.0, 1.0)
+            oos_r2 = torch.where(valid_oos, raw_oos, oos_r2)
+
+        fut_mask = of.transpose(1, 2) & usable[:, None]
+        has_fut = fut_mask.any(dim=-1, keepdim=True)
+        dxf_c = (df_cov.transpose(1, 2) - dx_mean).masked_fill(~fut_mask, 0.0)
+        delta = (dxf_c * beta[:, None]).sum(dim=-1, keepdim=True).clamp(-10.0, 10.0)
+        delta = delta.masked_fill(~has_fut, 0.0)
+        return delta, r2, resid_std, oos_r2, beta
+
     def forward(
         self,
         x: torch.Tensor,
         observed: torch.Tensor,
         context: torch.Tensor,
         queries: torch.Tensor,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    ) -> torch.Tensor | None:
         t_len = context.size(1)
         if x.size(1) <= 1 or x.size(2) <= t_len:
-            return None, None
+            return None
         with (
             torch.no_grad(),
             torch.amp.autocast(device_type=x.device.type, enabled=False),
         ):
-            w = min(t_len, self.window)
-            th = context[:, -w:, 0].float()
+            w_max = min(t_len, max(self.windows))
+            th = context[:, -w_max:, 0].float()
             tf = queries[..., 0].float()
-            xh = x[:, :, t_len - w : t_len, 0].float()
-            oh = observed[:, :, t_len - w : t_len]
+            xh = x[:, :, t_len - w_max : t_len, 0].float()
+            oh = observed[:, :, t_len - w_max : t_len]
             xf = x[:, 1:, t_len:, 0].float()
             of = observed[:, 1:, t_len:]
-            has_hist = oh[:, 1:].any(dim=-1)
 
             base_h, base_f = self._harmonic_baselines(xh, oh, th, tf)
             dh = xh - base_h
             df_cov = xf - base_f[:, 1:]
 
-            y_obs = oh[:, 0]
-            x_obs = oh[:, 1:].transpose(1, 2)
-            usable = has_hist & of.any(dim=-1) if self.usable_only else has_hist
-            if self.usable_only:
-                x_obs = x_obs & usable[:, None, :]
-            dy = dh[:, 0].masked_fill(~y_obs, 0.0)
-            dx = dh[:, 1:].transpose(1, 2).masked_fill(~x_obs, 0.0)
-
-            wy = y_obs.float()
-            denom = wy.sum(dim=1, keepdim=True).clamp_min(1.0)
-            dy_c = (dy - (dy * wy).sum(dim=1, keepdim=True) / denom) * wy
-
-            wx = (y_obs[..., None] & x_obs).float()
-            dx_denom = wx.sum(dim=1, keepdim=True).clamp_min(1.0)
-            dx_mean = (dx * wx).sum(dim=1, keepdim=True) / dx_denom
-            dx_c = (dx - dx_mean) * wx
-
-            c = dx_c.size(-1)
-            gram = torch.bmm(dx_c.transpose(1, 2), dx_c) / denom[..., None]
-            rhs = torch.bmm(dx_c.transpose(1, 2), dy_c.unsqueeze(-1)) / denom[..., None]
+            c = x.size(1) - 1
             eye = torch.eye(c, device=x.device, dtype=torch.float32)
-            beta = torch.linalg.solve(gram + self.ridge_lambda * eye, rhs).squeeze(-1)
-            beta = beta.masked_fill(~usable, 0.0)
+            has_fut_any = of.any(dim=-1)
+            global_usable = oh[:, 1:].any(dim=-1) & has_fut_any
+            has_fut = (of.transpose(1, 2) & global_usable[:, None]).any(
+                dim=-1, keepdim=True
+            )
 
-            dy_hat = torch.bmm(dx_c, beta.unsqueeze(-1)).squeeze(-1) * wy
-            var_y = dy_c.square().sum(dim=1, keepdim=True) / denom
-            var_res = ((dy_c - dy_hat) * wy).square().sum(dim=1, keepdim=True) / denom
-            r2 = (1.0 - var_res / var_y.clamp_min(1e-6)).clamp(0.0, 1.0)
-            resid_std = var_res.sqrt().clamp_max(5.0)
-
-            fut_mask = of.transpose(1, 2) & usable[:, None]
-            has_fut = fut_mask.any(dim=-1, keepdim=True)
-            dxf_c = (df_cov.transpose(1, 2) - dx_mean).masked_fill(~fut_mask, 0.0)
-            ridge_delta = (dxf_c * beta[:, None]).sum(dim=-1, keepdim=True)
-            ridge_delta = ridge_delta.masked_fill(~has_fut, 0.0)
-
-            feats = None
-            if self.proj is not None:
-                feats = torch.cat(
+            deltas: list[torch.Tensor] = []
+            betas: list[torch.Tensor] = []
+            feat_parts: list[torch.Tensor] = []
+            for win in self.windows:
+                w = min(w_max, win)
+                delta, r2, resid_std, oos_r2, beta = self._scale_summary(
+                    dh[:, :, -w:],
+                    oh[:, :, -w:],
+                    df_cov,
+                    of,
+                    has_fut_any,
+                    eye,
+                )
+                deltas.append(delta)
+                betas.append(beta)
+                feat_parts.extend(
                     (
-                        ridge_delta,
-                        r2[:, None].expand_as(ridge_delta),
-                        resid_std[:, None].expand_as(ridge_delta),
-                        has_fut.float(),
-                    ),
-                    dim=-1,
-                ).masked_fill(~has_fut, 0.0)
-        direct_out = ridge_delta if self.use_direct else None
-        proj_out = (
-            self.proj(feats.to(self.proj.weight.dtype))
-            if self.proj is not None and feats is not None
-            else None
-        )
-        return direct_out, proj_out
+                        delta,
+                        r2[:, None].expand_as(delta),
+                        resid_std[:, None].expand_as(delta),
+                        oos_r2[:, None].expand_as(delta),
+                    )
+                )
+
+            # Pairwise cross-window disagreements (signed delta, |delta|, and 1 - cos(beta)).
+            n_scales = len(self.windows)
+            for i in range(n_scales):
+                for j in range(i + 1, n_scales):
+                    diff = (deltas[i] - deltas[j]).clamp(-10.0, 10.0)
+                    norm_i = betas[i].norm(dim=-1, keepdim=True)
+                    norm_j = betas[j].norm(dim=-1, keepdim=True)
+                    both = (norm_i > 1e-6) & (norm_j > 1e-6)
+                    cos_ij = (
+                        (betas[i] * betas[j]).sum(dim=-1, keepdim=True)
+                        / (norm_i * norm_j).clamp_min(1e-8)
+                    ).clamp(-1.0, 1.0)
+                    beta_disagree = torch.where(
+                        both, 1.0 - cos_ij, torch.zeros_like(cos_ij)
+                    )
+                    feat_parts.extend(
+                        (
+                            diff,
+                            diff.abs(),
+                            beta_disagree[:, None].expand_as(diff),
+                        )
+                    )
+
+            feat_parts.append(has_fut.float())
+            feats = torch.cat(feat_parts, dim=-1).masked_fill(~has_fut, 0.0)
+        return self.proj(feats.to(self.proj[0].weight.dtype))

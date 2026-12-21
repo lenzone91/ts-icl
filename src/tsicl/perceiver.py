@@ -38,12 +38,10 @@ class PerceiverConfig:
 
     latent_checkpoint_threshold: int = 4096
     experiment: str = "N18Ridge"
-    innovation_ridge: bool = False
-    ridge_window: int = 2048
-    ridge_direct: bool = True
-    ridge_proj: bool = True
-    ridge_usable_only: bool = False
-    per_channel_dt: bool = False
+    innovation_ridge: bool = True
+    ridge_windows: tuple[int, ...] = (32, 256, 2048)
+    ridge_usable_only: bool = True
+    per_channel_dt: bool = True
 
     def __post_init__(self):
         if self.num_latents < 12 or self.num_latent_layers < 1:
@@ -62,14 +60,12 @@ class PerceiverConfig:
             raise ValueError("Checkpoint threshold must be a nonnegative integer.")
         if not isinstance(self.innovation_ridge, bool):
             raise ValueError("innovation_ridge must be a boolean.")
-        if type(self.ridge_window) is not int or self.ridge_window < 1:
-            raise ValueError("ridge_window must be a positive integer.")
-        for flag in (
-            "ridge_direct",
-            "ridge_proj",
-            "ridge_usable_only",
-            "per_channel_dt",
-        ):
+        self.ridge_windows = tuple(int(w) for w in self.ridge_windows)
+        if not self.ridge_windows or any(w < 1 for w in self.ridge_windows):
+            raise ValueError(
+                "ridge_windows must be a non-empty sequence of positive integers."
+            )
+        for flag in ("ridge_usable_only", "per_channel_dt"):
             if not isinstance(getattr(self, flag), bool):
                 raise ValueError(f"{flag} must be a boolean.")
 
@@ -126,9 +122,7 @@ class Perceiver(nn.Module):
         self.innovation_ridge = (
             FourierInnovationRidge(
                 d,
-                window=cfg.ridge_window,
-                use_direct=cfg.ridge_direct,
-                use_proj=cfg.ridge_proj,
+                windows=cfg.ridge_windows,
                 usable_only=cfg.ridge_usable_only,
             )
             if cfg.innovation_ridge
@@ -171,16 +165,13 @@ class Perceiver(nn.Module):
         latents = self._mix(latents, valid)  # (B, K, M, D)
         decoded = self._decode(latents, queries, anchors, state)  # (B, K, H, D)
         forecast = self._read(decoded, values, observed, valid, context, queries)
-        ridge_delta = 0.0
         if self.innovation_ridge is not None:
-            delta, ridge_feat = self.innovation_ridge(x, observed, context, queries)
-            if delta is not None:
-                ridge_delta = delta
+            ridge_feat = self.innovation_ridge(x, observed, context, queries)
             if ridge_feat is not None:
                 forecast = forecast + ridge_feat
         logits = self.head(self.out_ln(forecast))
         offsets = ordered_quantiles(logits, self.quantile_anchor, self.gap_scale)
-        preds_asinh = (last_target + ridge_delta + offsets).float()
+        preds_asinh = (last_target + offsets).float()
 
         with torch.amp.autocast(device_type=series.device.type, enabled=False):
             if labels is not None:

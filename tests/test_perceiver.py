@@ -403,8 +403,16 @@ def test_observation_masks_are_independent_across_channels(model):
     torch.testing.assert_close(actual, pred)
 
 
-def test_fourier_innovation_ridge_invariants_and_impulse(tmp_path):
+def test_fourier_innovation_ridge_invariants_and_regime_break(tmp_path):
     torch.manual_seed(0)
+    default_cfg = PerceiverConfig()
+    assert default_cfg.max_context_length == 8192
+    assert default_cfg.innovation_ridge is True
+    assert default_cfg.ridge_windows == (32, 256, 2048)
+    assert default_cfg.ridge_usable_only is True
+    assert default_cfg.per_channel_dt is True
+    assert not hasattr(default_cfg, "ridge_direct")
+
     cfg = PerceiverConfig(
         d_model=32,
         nhead=4,
@@ -412,10 +420,11 @@ def test_fourier_innovation_ridge_invariants_and_impulse(tmp_path):
         num_latents=12,
         num_latent_layers=1,
         innovation_ridge=True,
-        ridge_window=128,
+        ridge_windows=(32, 256, 2048),
     )
     model = Perceiver(cfg)
     assert model.innovation_ridge is not None
+    assert model.innovation_ridge.num_features == 22
     pipe = TSICL.from_model(model, device="cpu")
 
     # 1. NaN-padded future covariates must match past-only bit-for-bit.
@@ -427,7 +436,7 @@ def test_fourier_innovation_ridge_invariants_and_impulse(tmp_path):
         pipe.forecast(history, past, prediction_length=8),
     )
 
-    # 2. Linear impulse recovery, permutation invariance, gradients, and checkpoint roundtrip.
+    # 2. Permutation invariance, gradients, and checkpoint roundtrip.
     t = torch.arange(136.0).view(1, -1, 1)
     x1 = torch.randn(1, 136, 1)
     x2 = torch.randn(1, 136, 1)
@@ -437,16 +446,6 @@ def test_fourier_innovation_ridge_invariants_and_impulse(tmp_path):
     base = model(y[:, :128], t[:, :128], t[:, 128:], series_covar=cov)
     perm = model(y[:, :128], t[:, :128], t[:, 128:], series_covar=cov[:, [2, 0, 1]])
     torch.testing.assert_close(perm, base, atol=1e-4, rtol=1e-4)
-
-    shock_pos = cov.clone()
-    shock_pos[:, 0, 130] += 3.0
-    pos_out = model(y[:, :128], t[:, :128], t[:, 128:], series_covar=shock_pos)
-    shock_dist = cov.clone()
-    shock_dist[:, 2, 130] += 3.0
-    dist_out = model(y[:, :128], t[:, :128], t[:, 128:], series_covar=shock_dist)
-    pos_shift = (pos_out[:, 2] - base[:, 2]).mean().item()
-    dist_shift = (dist_out[:, 2] - base[:, 2]).abs().mean().item()
-    assert pos_shift > 0.5 and pos_shift > 3.0 * dist_shift
 
     pred, target = model(
         y[:, :128],
@@ -465,10 +464,55 @@ def test_fourier_innovation_ridge_invariants_and_impulse(tmp_path):
     torch.save(pipe.checkpoint_payload(model.state_dict()), path)
     restored = TSICL(path, device="cpu")
     assert restored.forecaster.cfg.innovation_ridge is True
-    assert restored.forecaster.cfg.ridge_window == 128
+    assert restored.forecaster.cfg.ridge_windows == (32, 256, 2048)
     torch.testing.assert_close(
         restored.forecaster(y[:, :128], t[:, :128], t[:, 128:], series_covar=cov), base
     )
+
+    # 3. Regime inversion: short window keeps positive OOS R^2 while long window turns
+    # negative and cross-window cosine disagreement spikes near 2.0.
+    ridge = model.innovation_ridge
+    t_long = torch.arange(-299.0, 25.0).view(1, -1, 1)
+    ctx, q = t_long[:, :300], t_long[:, 300:]
+    x_sig = torch.randn(1, 324, 1)
+    y_stat = 1.5 * x_sig
+    y_break = torch.cat((1.5 * x_sig[:, :268], -1.5 * x_sig[:, 268:]), dim=1)
+
+    def inspect_scales(y_series):
+        y_pad = torch.cat((y_series[:, :300], torch.full((1, 24, 1), torch.nan)), dim=1)
+        arr = torch.stack((y_pad, x_sig), dim=1)
+        obs = torch.isfinite(arr[..., 0])
+        oh = obs[:, :, :300]
+        base_h, base_f = ridge._harmonic_baselines(
+            arr[:, :, :300, 0], oh, ctx[..., 0], q[..., 0]
+        )
+        dh = arr[:, :, :300, 0] - base_h
+        df = arr[:, 1:, 300:, 0] - base_f[:, 1:]
+        of = obs[:, 1:, 300:]
+        eye = torch.eye(1)
+        s32 = ridge._scale_summary(
+            dh[:, :, -32:], oh[:, :, -32:], df, of, of.any(-1), eye
+        )
+        s256 = ridge._scale_summary(
+            dh[:, :, -256:], oh[:, :, -256:], df, of, of.any(-1), eye
+        )
+        return s32, s256
+
+    (d32_s, _, _, oos32_s, b32_s), (d256_s, _, _, oos256_s, b256_s) = inspect_scales(
+        y_stat
+    )
+    assert oos32_s.item() > 0.5 and oos256_s.item() > 0.5
+    cos_stat = (b32_s * b256_s).sum() / (b32_s.norm() * b256_s.norm())
+    assert 1.0 - cos_stat.item() < 0.05
+
+    (d32_b, _, _, oos32_b, b32_b), (d256_b, _, _, oos256_b, b256_b) = inspect_scales(
+        y_break
+    )
+    assert b32_b.item() < 0.0 and b256_b.item() > 0.0
+    assert oos32_b.item() > 0.5 and oos256_b.item() < 0.0
+    cos_break = (b32_b * b256_b).sum() / (b32_b.norm() * b256_b.norm())
+    assert 1.0 - cos_break.item() > 1.9
+    assert (d32_b - d256_b).abs().mean().item() > 1.0
 
 
 def test_usable_only_ridge_is_invariant_to_past_only_duplicate():
@@ -476,9 +520,7 @@ def test_usable_only_ridge_is_invariant_to_past_only_duplicate():
     torch.manual_seed(0)
     from tsicl.retrieval import FourierInnovationRidge
 
-    ridge = FourierInnovationRidge(
-        32, window=128, use_direct=True, use_proj=True, usable_only=True
-    )
+    ridge = FourierInnovationRidge(32, windows=(32, 128), usable_only=True)
     t = torch.arange(-127.0, 25.0).view(1, -1, 1)
     ctx, q = t[:, :128], t[:, 128:]
     x1 = torch.randn(1, 152, 1)
@@ -487,28 +529,17 @@ def test_usable_only_ridge_is_invariant_to_past_only_duplicate():
     y_pad = torch.cat((y[:, :128], torch.full((1, 24, 1), torch.nan)), dim=1)
     cov_base = torch.stack((y_pad, x1, x2), dim=1)
     obs_base = torch.isfinite(cov_base[..., 0])
-    d_base, f_base = ridge(cov_base.nan_to_num(0.0), obs_base, ctx, q)
+    f_base = ridge(cov_base.nan_to_num(0.0), obs_base, ctx, q)
 
     # Add a past-only exact duplicate of x1 (NaN in future).
     dup = x1.clone()
     dup[:, 128:] = torch.nan
     cov_dup = torch.stack((y_pad, x1, x2, dup), dim=1)
     obs_dup = torch.isfinite(cov_dup[..., 0])
-    d_dup, f_dup = ridge(cov_dup.nan_to_num(0.0), obs_dup, ctx, q)
-    torch.testing.assert_close(d_dup, d_base, atol=1e-6, rtol=1e-5)
+    f_dup = ridge(cov_dup.nan_to_num(0.0), obs_dup, ctx, q)
+    assert f_base is not None and f_dup is not None
+    assert f_base.isfinite().all() and f_dup.isfinite().all()
     torch.testing.assert_close(f_dup, f_base, atol=1e-6, rtol=1e-5)
-
-    # Direct-only and proj-only modes return exactly the requested branch.
-    proj_only = FourierInnovationRidge(
-        32, window=128, use_direct=False, use_proj=True, usable_only=True
-    )
-    d_p, f_p = proj_only(cov_base.nan_to_num(0.0), obs_base, ctx, q)
-    assert d_p is None and f_p is not None and f_p.isfinite().all()
-    direct_only = FourierInnovationRidge(
-        32, window=128, use_direct=True, use_proj=False, usable_only=True
-    )
-    d_d, f_d = direct_only(cov_base.nan_to_num(0.0), obs_base, ctx, q)
-    assert d_d is not None and f_d is None and d_d.isfinite().all()
 
 
 def test_per_channel_clock_is_invariant_to_inserted_empty_dates():
