@@ -12,8 +12,8 @@ from torch.utils.checkpoint import checkpoint
 from .covariates import ChannelBlock, HorizonRead
 from .layers import (
     FeedForward,
-    LowDecoder,
     RMSNorm,
+    TemporalLatentDecoder,
     ordered_quantiles,
 )
 from .normalization import LinearDetrender, Standardizer
@@ -82,15 +82,15 @@ class Perceiver(nn.Module):
         self.cfg = cfg
         d = cfg.d_model
 
-        self.m_low = cfg.num_latents // 3
-        self.m_spec = cfg.num_latents - self.m_low
+        self.m_time = cfg.num_latents // 3
+        self.m_spec = cfg.num_latents - self.m_time
 
-        self.low_dec = LowDecoder(d, cfg.nhead, dropout=cfg.dropout)
-        self.low_dec_ln = RMSNorm(d)
+        self.time_dec = TemporalLatentDecoder(d, cfg.nhead, dropout=cfg.dropout)
+        self.time_dec_ln = RMSNorm(d)
         self.bank = GatedCausalGaborBank(
             d,
             num_latents=self.m_spec,
-            num_blocks=self.m_low,
+            num_blocks=self.m_time,
         )
         d_tok = self.bank.d_val
         self.role_emb = nn.Parameter(torch.randn(2, d) * 0.2)
@@ -380,9 +380,9 @@ class Perceiver(nn.Module):
         """Reconstruct each channel at the H query times, summing temporal and harmonic reads."""
         batch, k = z.shape[:2]
         zt = self.lat_ln(z.flatten(0, 1))
-        q_low = self.low_dec_ln(self.low_dec(zt[:, : self.m_low], queries, anchors))
-        q_spec = self.bank.decode(zt[:, self.m_low :], state, queries)
-        return (q_low + q_spec).unflatten(0, (batch, k))
+        q_time = self.time_dec_ln(self.time_dec(zt[:, : self.m_time], queries, anchors))
+        q_spec = self.bank.decode(zt[:, self.m_time :], state, queries)
+        return (q_time + q_spec).unflatten(0, (batch, k))
 
     def _read(self, decoded, values, observed, valid, has_cov, context, queries):
         """Read covariates at each horizon and retrieve two views of target history."""

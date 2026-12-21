@@ -9,6 +9,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def signed_time_features(coords: torch.Tensor) -> torch.Tensor:
+    """Signed linear + log-compressed time coordinates for past (<= 0) and future (> 0)."""
+    a = coords.float()
+    return torch.cat((a / 8192.0, a.sign() * torch.log1p(a.abs()) / 9.0), dim=-1)
+
+
 def safe_key_mask(mask: torch.Tensor) -> torch.Tensor:
     """Keep a fallback key for empty rows so softmax never sees only -inf.
 
@@ -95,13 +101,13 @@ class MultiheadCrossAttention(nn.Module):
         return self.out_proj(out.transpose(1, 2).reshape(B, Nq, D))
 
 
-class LowDecoder(nn.Module):
-    """Temporal cross-attention from a learned constant query with Gaussian distance bias.
+class TemporalLatentDecoder(nn.Module):
+    """Horizon-conditioned cross-attention over temporal anchor latents with Gaussian distance bias.
 
-    Because the content query is independent of the horizon step, `(norm_q, q_proj, k_proj)`
-    collapse algebraically into a single `(D -> nhead)` scoring projection, temporal bias is
-    computed once per unique time grid rather than per channel, and `out_proj` is folded into
-    values before the horizon matmul whenever `H > 64` and `nhead * M < D`.
+    The query at each horizon step is `query_bias + query_time_proj(phi(t_q))` where `phi` is the
+    2D signed linear+log time coordinate. Algebraically factoring the content query collapses
+    `(q_proj, k_proj)` into a constant `(D -> nhead)` score projection plus a rank-2 horizon-aware
+    `(D -> 2*nhead)` score projection, while preserving `out_proj` folding into values for `H > 64`.
     """
 
     def __init__(self, d_model: int, nhead: int, dropout: float = 0.0) -> None:
@@ -113,9 +119,13 @@ class LowDecoder(nn.Module):
         self.head_dim = d_model // nhead
         self.dropout = dropout
         self.score_proj = nn.Linear(d_model, nhead, bias=False)
+        self.time_score_proj = nn.Linear(d_model, 2 * nhead, bias=False)
         self.v_proj = nn.Linear(d_model, d_model, bias=False)
         self.out_proj = nn.Linear(d_model, d_model, bias=False)
         self.query_bias = nn.Parameter(torch.randn(d_model) * 0.2)
+        self.query_time_proj = nn.Linear(2, d_model, bias=False)
+        nn.init.normal_(self.time_score_proj.weight, std=0.02)
+        nn.init.normal_(self.query_time_proj.weight, std=0.02)
         # Multi-scale Gaussian temporal affinity `-exp(log_slope_h) * ((t_q - t_kv) / span)^2`:
         # spans from near-global (0.5) to sharp local (~200) across heads.
         init_slopes = torch.logspace(math.log10(0.5), math.log10(200.0), nhead, dtype=torch.float32)
@@ -127,14 +137,17 @@ class LowDecoder(nn.Module):
         q_coords: torch.Tensor,
         kv_coords: torch.Tensor,
     ) -> torch.Tensor:
-        """Decode `(BK, H, D)` from pre-normalized anchor latents `kv` `(BK, M, D)`."""
+        """Decode `(BK, H, D)` from pre-normalized temporal anchor latents `kv` `(BK, M, D)`."""
         bk, m, d = kv.shape
         h = q_coords.size(1)
 
         content = self.score_proj(kv).transpose(1, 2).unsqueeze(2)  # (BK, nhead, 1, M)
+        kv_time = (
+            self.time_score_proj(kv).view(bk, m, self.nhead, 2).permute(0, 2, 3, 1)
+        )  # (BK, nhead, 2, M)
         v = self.v_proj(kv).view(bk, m, self.nhead, self.head_dim).transpose(1, 2)  # (BK, nhead, M, hd)
 
-        # Compute temporal distance bias on the minimal unique batch axis (1 on uniform grids, else B).
+        # Compute temporal features and distance bias on the minimal unique batch axis (1 on uniform grids, else B).
         q_uniform = q_coords.size(0) == 1 or q_coords.stride(0) == 0
         k_uniform = kv_coords.size(0) == 1 or kv_coords.stride(0) == 0
         if q_uniform and k_uniform:
@@ -145,6 +158,7 @@ class LowDecoder(nn.Module):
             qc = q_coords.expand(bt, -1, -1).float()
             kc = kv_coords.expand(bt, -1, -1).float()
 
+        tf = signed_time_features(qc).to(content.dtype)  # (bt, H, 2)
         span = (kc.amax(dim=1, keepdim=True) - kc.amin(dim=1, keepdim=True)).clamp(min=1e-4)
         distance = ((qc - kc.transpose(1, 2)) / span).square()
         # Remove the row constant before rounding logits to BF16.
@@ -153,12 +167,18 @@ class LowDecoder(nn.Module):
         bias = (-slopes * distance.unsqueeze(1)).to(content.dtype)  # (bt, nhead, H, M)
 
         if bt == 1 or bt == bk:
-            logits = content + bias
+            time_score = torch.matmul(tf[:, None], kv_time)  # (BK, nhead, H, M)
+            logits = content + time_score + bias
         else:
             group = bk // bt
-            logits = (content.view(bt, group, self.nhead, 1, m) + bias.unsqueeze(1)).view(
-                bk, self.nhead, h, m
+            time_score = torch.matmul(
+                tf[:, None, None], kv_time.view(bt, group, self.nhead, 2, m)
             )
+            logits = (
+                content.view(bt, group, self.nhead, 1, m)
+                + time_score
+                + bias.unsqueeze(1)
+            ).view(bk, self.nhead, h, m)
 
         weights = F.softmax(logits, dim=-1, dtype=torch.float32).to(v.dtype)
         if self.training and self.dropout > 0.0:
@@ -170,7 +190,14 @@ class LowDecoder(nn.Module):
             out = torch.bmm(weights.transpose(1, 2).reshape(bk, h, self.nhead * m), u)
         else:
             out = self.out_proj(torch.matmul(weights, v).transpose(1, 2).reshape(bk, h, d))
-        return self.query_bias.to(out.dtype) + out
+
+        q_time_emb = self.query_time_proj(tf.to(out.dtype))  # (bt, H, D)
+        if bt == 1 or bt == bk:
+            return out + self.query_bias.to(out.dtype) + q_time_emb
+        group = bk // bt
+        return (out.view(bt, group, h, d) + q_time_emb[:, None]).view(bk, h, d) + self.query_bias.to(
+            out.dtype
+        )
 
 
 def ordered_quantiles(

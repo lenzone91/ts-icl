@@ -8,7 +8,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .layers import RMSNorm, safe_key_mask
+from .layers import RMSNorm, safe_key_mask, signed_time_features
 
 
 class TimeGrid:
@@ -245,8 +245,7 @@ class GatedCausalGaborBank(nn.Module):
     @staticmethod
     def _time_features(anchors: torch.Tensor) -> torch.Tensor:
         """Signed linear + log-compressed coordinates supporting both past (<= 0) and future (> 0)."""
-        a = anchors.float()
-        return torch.cat((a / 8192.0, a.sign() * torch.log1p(a.abs()) / 9.0), dim=-1)
+        return signed_time_features(anchors)
 
     def _segment_blocks(
         self,

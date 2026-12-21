@@ -58,25 +58,36 @@ def test_horizon_read_single_covariate_shortcut_matches_sdpa():
         torch.testing.assert_close(ga, ge, atol=1e-5, rtol=1e-4)
 
 
-def test_low_decoder_reordered_horizon_matmul_matches_standard():
-    """Verify W_o @ V reordering for H > 64 matches standard W_o(attn @ V)."""
-    from tsicl.layers import LowDecoder
+def test_temporal_latent_decoder_reordered_horizon_matmul_and_broadcasting():
+    """Verify W_o @ V reordering for H > 64, permutation invariance, and non-uniform grids."""
+    from tsicl.layers import TemporalLatentDecoder
 
     torch.manual_seed(13)
-    dec = LowDecoder(64, 4, 0.0)
+    dec = TemporalLatentDecoder(64, 4, 0.0)
     kv = torch.randn(6, 8, 64, requires_grad=True)
-    # Mix uniform and non-uniform batch time coordinates.
+    # 1. Uniform grid (bt == 1): split H=96 into two H=48 chunks (standard path).
     q_coords = torch.arange(1.0, 97.0).view(1, 96, 1).expand(2, -1, -1)
     kv_coords = torch.linspace(-63.0, 96.0, 8).view(1, 8, 1).expand(2, -1, -1)
 
     fast = dec(kv, q_coords, kv_coords)
-    # Reference by splitting H=96 into two H=48 chunks (which take the non-reordered path).
     ref = torch.cat(
         (dec(kv, q_coords[:, :48], kv_coords), dec(kv, q_coords[:, 48:], kv_coords)),
         dim=1,
     )
     torch.testing.assert_close(fast, ref, atol=1e-5, rtol=1e-5)
-    fast.square().mean().backward()
+
+    # 2. Permutation invariance along horizon H.
+    perm = torch.randperm(96)
+    torch.testing.assert_close(dec(kv, q_coords[:, perm], kv_coords), fast[:, perm], atol=1e-5, rtol=1e-5)
+
+    # 3. Non-uniform batch grid (1 < bt == B < BK): matches per-sample bt == BK evaluation.
+    q_var = torch.stack((torch.arange(1.0, 97.0), torch.arange(1.0, 97.0) * 1.5), dim=0).unsqueeze(-1)
+    kv_var = torch.stack((torch.linspace(-63.0, 96.0, 8), torch.linspace(-120.0, 144.0, 8)), dim=0).unsqueeze(-1)
+    grouped = dec(kv, q_var, kv_var)
+    per_chan = dec(kv, q_var.repeat_interleave(3, dim=0), kv_var.repeat_interleave(3, dim=0))
+    torch.testing.assert_close(grouped, per_chan, atol=1e-5, rtol=1e-5)
+
+    grouped.square().mean().backward()
     for p in dec.parameters():
         assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().max() > 0
 
