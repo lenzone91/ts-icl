@@ -361,7 +361,7 @@ def test_innovation_ridge_slice_stats_match_per_window_summary(c_cov, t_len):
     from tsicl.retrieval import FourierInnovationRidge
 
     torch.manual_seed(17 + c_cov)
-    ridge = FourierInnovationRidge(32, windows=(32, 256, 2048), usable_only=True).eval()
+    ridge = FourierInnovationRidge(32, windows=(32, 256, 2048)).eval()
     b, h = 3, 16
     x = torch.randn(b, 1 + c_cov, t_len + h, 1)
     obs = torch.rand(b, 1 + c_cov, t_len + h) > 0.15

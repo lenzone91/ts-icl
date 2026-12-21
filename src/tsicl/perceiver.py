@@ -44,9 +44,7 @@ class PerceiverConfig:
 
     latent_checkpoint_threshold: int = 4096
     experiment: str = "N18Ridge"
-    innovation_ridge: bool = True
     ridge_windows: tuple[int, ...] = (32, 256, 2048)
-    ridge_usable_only: bool = True
 
     def __post_init__(self):
         if self.num_latents < 12 or self.num_latent_layers < 1:
@@ -63,15 +61,11 @@ class PerceiverConfig:
         n = self.latent_checkpoint_threshold
         if isinstance(n, bool) or not isinstance(n, int) or n < 0:
             raise ValueError("Checkpoint threshold must be a nonnegative integer.")
-        if not isinstance(self.innovation_ridge, bool):
-            raise ValueError("innovation_ridge must be a boolean.")
         self.ridge_windows = tuple(int(w) for w in self.ridge_windows)
         if not self.ridge_windows or any(w < 1 for w in self.ridge_windows):
             raise ValueError(
                 "ridge_windows must be a non-empty sequence of positive integers."
             )
-        if not isinstance(self.ridge_usable_only, bool):
-            raise ValueError("ridge_usable_only must be a boolean.")
 
 
 class Perceiver(nn.Module):
@@ -132,15 +126,7 @@ class Perceiver(nn.Module):
         self.direct_proj = nn.Linear(d_tok, d, bias=False)
         self.retrieve = CovariateRetrieval(d, d_tok)
         self.periodic_read = PeriodicRetrieval(d, d_tok)
-        self.innovation_ridge = (
-            FourierInnovationRidge(
-                d,
-                windows=cfg.ridge_windows,
-                usable_only=cfg.ridge_usable_only,
-            )
-            if cfg.innovation_ridge
-            else None
-        )
+        self.innovation_ridge = FourierInnovationRidge(d, windows=cfg.ridge_windows)
 
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
@@ -188,10 +174,9 @@ class Perceiver(nn.Module):
         forecast = self._read(
             decoded, values, observed, valid, has_cov, context, queries
         )
-        if self.innovation_ridge is not None:
-            ridge_feat = self.innovation_ridge(x, observed, context, queries)
-            if ridge_feat is not None:
-                forecast = forecast + ridge_feat
+        ridge_feat = self.innovation_ridge(x, observed, context, queries)
+        if ridge_feat is not None:
+            forecast = forecast + ridge_feat
         forecast = forecast + self.post_ff(self.post_ff_norm(forecast))
         logits = self.head(self.out_ln(forecast))
         preds_asinh = ordered_quantiles(

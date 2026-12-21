@@ -181,7 +181,6 @@ class FourierInnovationRidge(nn.Module):
         windows: tuple[int, ...] = (32, 256, 2048),
         harmonic_lambda: float = 0.05,
         ridge_lambda: float = 0.1,
-        usable_only: bool = True,
     ) -> None:
         super().__init__()
         if not windows or any(int(w) < 1 for w in windows):
@@ -216,7 +215,6 @@ class FourierInnovationRidge(nn.Module):
         self.windows = tuple(int(w) for w in windows)
         self.harmonic_lambda = harmonic_lambda
         self.ridge_lambda = ridge_lambda
-        self.usable_only = usable_only
 
         n_scales = len(self.windows)
         pair_i = [i for i in range(n_scales) for j in range(i + 1, n_scales)]
@@ -414,9 +412,7 @@ class FourierInnovationRidge(nn.Module):
         b, _, w = dh_w.shape
         c = dh_w.size(1) - 1
         y_obs = oh_w[:, 0]
-        x_obs = oh_w[:, 1:].transpose(1, 2)
-        if self.usable_only:
-            x_obs = x_obs & has_fut_any[:, None, :]
+        x_obs = oh_w[:, 1:].transpose(1, 2) & has_fut_any[:, None, :]
         wy = y_obs.float()
         wx = (y_obs[..., None] & x_obs).float()
         dy = dh_w[:, 0] * wy
@@ -435,11 +431,7 @@ class FourierInnovationRidge(nn.Module):
             flat = full_flat
 
         gram, rhs, dy_mean, dx_mean, var_y, has_hist, n_y = self._unpack_systems(flat, c)
-        usable_all = (
-            has_hist & has_fut_any.repeat(flat.size(0) // b, 1)
-            if self.usable_only
-            else has_hist
-        )
+        usable_all = has_hist & has_fut_any.repeat(flat.size(0) // b, 1)
         betas = _solve_spd(gram, rhs) * usable_all.float()
 
         beta = betas[:b]
@@ -585,9 +577,7 @@ class FourierInnovationRidge(nn.Module):
             )
 
             y_obs_all = oh[:, 0]
-            x_obs_all = oh[:, 1:].transpose(1, 2)
-            if self.usable_only:
-                x_obs_all = x_obs_all & has_fut_any[:, None, :]
+            x_obs_all = oh[:, 1:].transpose(1, 2) & has_fut_any[:, None, :]
             wy_all = y_obs_all.float()
             wx_all = (y_obs_all[..., None] & x_obs_all).float()
             dh_x_all = dh[:, 1:].transpose(1, 2)
@@ -615,9 +605,7 @@ class FourierInnovationRidge(nn.Module):
             gram, rhs, dy_mean, dx_mean, var_y, has_hist, n_y = self._unpack_systems(
                 sys_flat, c
             )
-            usable_sys = (
-                has_hist & has_fut_any.repeat(n_sys, 1) if self.usable_only else has_hist
-            )
+            usable_sys = has_hist & has_fut_any.repeat(n_sys, 1)
             betas_sys = (_solve_spd(gram, rhs) * usable_sys.float()).view(n_sys, b, c)
             usable_sys_3d = usable_sys.view(n_sys, b, c)
             dy_mean_3d = dy_mean.view(n_sys, b, 1)

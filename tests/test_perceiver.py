@@ -407,9 +407,9 @@ def test_fourier_innovation_ridge_invariants_and_regime_break(tmp_path):
     torch.manual_seed(0)
     default_cfg = PerceiverConfig()
     assert default_cfg.max_context_length == 8192
-    assert default_cfg.innovation_ridge is True
     assert default_cfg.ridge_windows == (32, 256, 2048)
-    assert default_cfg.ridge_usable_only is True
+    assert not hasattr(default_cfg, "innovation_ridge")
+    assert not hasattr(default_cfg, "ridge_usable_only")
     assert not hasattr(default_cfg, "per_channel_dt")
     assert not hasattr(default_cfg, "ridge_direct")
 
@@ -419,7 +419,6 @@ def test_fourier_innovation_ridge_invariants_and_regime_break(tmp_path):
         d_ff=64,
         num_latents=12,
         num_latent_layers=1,
-        innovation_ridge=True,
         ridge_windows=(32, 256, 2048),
     )
     model = Perceiver(cfg)
@@ -463,7 +462,6 @@ def test_fourier_innovation_ridge_invariants_and_regime_break(tmp_path):
     path = tmp_path / "n18_innov_ridge.ckpt"
     torch.save(pipe.checkpoint_payload(model.state_dict()), path)
     restored = TSICL(path, device="cpu")
-    assert restored.forecaster.cfg.innovation_ridge is True
     assert restored.forecaster.cfg.ridge_windows == (32, 256, 2048)
     torch.testing.assert_close(
         restored.forecaster(y[:, :128], t[:, :128], t[:, 128:], series_covar=cov), base
@@ -520,7 +518,7 @@ def test_usable_only_ridge_is_invariant_to_past_only_duplicate():
     torch.manual_seed(0)
     from tsicl.retrieval import FourierInnovationRidge
 
-    ridge = FourierInnovationRidge(32, windows=(32, 128), usable_only=True)
+    ridge = FourierInnovationRidge(32, windows=(32, 128))
     t = torch.arange(-127.0, 25.0).view(1, -1, 1)
     ctx, q = t[:, :128], t[:, 128:]
     x1 = torch.randn(1, 152, 1)

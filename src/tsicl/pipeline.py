@@ -49,14 +49,9 @@ class TSICL:
         # The two experimental heads have identical shapes but different semantics.
         if config.get("monotone_quantiles", True) is not True or not config.get("share_scalar_basis", True):
             raise ValueError("Incompatible experimental checkpoint. Load it with its original model definition.")
-        cfg_kwargs = {
-            f.name: config[f.name]
-            for f in fields(PerceiverConfig)
-            if f.name in config
-        }
-        if "innovation_ridge" not in config:
-            cfg_kwargs["innovation_ridge"] = False
-        cfg = PerceiverConfig(**cfg_kwargs)
+        cfg = PerceiverConfig(
+            **{f.name: config[f.name] for f in fields(PerceiverConfig) if f.name in config}
+        )
         model = Perceiver(cfg)
         model.load_state_dict(checkpoint["ema"], strict=True)
         self._init_model(model.eval(), device, token_budget)
