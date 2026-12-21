@@ -227,24 +227,112 @@ def validate_covar_inputs(
     return _standardize_covar_list(parsed)
 
 
+def _parse_dict_static_covariates(samples: list[dict]) -> torch.Tensor | None:
+    """Align optional `'static_covariates'` dicts or 1D vectors across samples into `(B, S)`."""
+    raw = [sample.get("static_covariates") for sample in samples]
+    if all(v is None for v in raw):
+        return None
+    if any(isinstance(v, dict) for v in raw):
+        if not all(v is None or isinstance(v, dict) for v in raw):
+            raise ValueError("Cannot mix dict and non-dict 'static_covariates' across samples.")
+        rows = [
+            {k: _to_float_tensor(torch.as_tensor(val), name=f"static_covariates[{k!r}]").reshape(-1) for k, val in (row or {}).items()}
+            for row in raw
+        ]
+        for row in rows:
+            if any(v.numel() != 1 for v in row.values()):
+                raise ValueError("Expected scalar values in 'static_covariates' dicts.")
+        keys = list(dict.fromkeys(k for row in rows for k in row))
+        if not keys:
+            return None
+        out = torch.full((len(samples), len(keys)), torch.nan, dtype=torch.float32)
+        for i, row in enumerate(rows):
+            for j, key in enumerate(keys):
+                if key in row:
+                    out[i, j] = row[key].item()
+        return out
+    vecs = [
+        None if v is None else _to_float_tensor(v, name="static_covariates").reshape(-1)
+        for v in raw
+    ]
+    first = next(v for v in vecs if v is not None)
+    if any(v is not None and v.numel() != first.numel() for v in vecs):
+        raise ValueError("All 'static_covariates' vectors must share the same feature count.")
+    out = first.new_full((len(samples), first.numel()), torch.nan)
+    for i, v in enumerate(vecs):
+        if v is not None:
+            out[i] = v
+    return out
+
+
+def validate_static_inputs(
+    static_covars: list | torch.Tensor | np.ndarray | None,
+    num_samples: int,
+    num_var: int,
+    *,
+    is_ragged: bool,
+) -> torch.Tensor | list[torch.Tensor] | None:
+    """Validate optional static covariates into `(B*V, S)` or `list[(V, S)]`."""
+    if static_covars is None:
+        return None
+    if isinstance(static_covars, list):
+        if len(static_covars) == 0:
+            raise ValueError("`static_covars` list must not be empty.")
+        if any(isinstance(x, dict) for x in static_covars):
+            if not all(isinstance(x, dict) for x in static_covars):
+                raise ValueError("Cannot mix dict and non-dict elements in `static_covars`.")
+            parsed = _parse_dict_static_covariates(static_covars)
+            if parsed is None:
+                return None
+        else:
+            rows = [_to_float_tensor(x, name="static_covars").reshape(-1) for x in static_covars]
+            if len({r.numel() for r in rows}) != 1:
+                raise ValueError("All elements in `static_covars` list must share the same feature count.")
+            parsed = torch.stack(rows, dim=0)
+    else:
+        parsed = _to_float_tensor(static_covars, name="static_covars")
+        if parsed.ndim == 1:
+            parsed = parsed.unsqueeze(0)
+        elif parsed.ndim == 3 and parsed.shape[-1] == 1:
+            parsed = parsed.squeeze(-1)
+        elif parsed.ndim != 2:
+            raise ValueError(f"Expected 1D-2D static covariate tensor, got shape {tuple(parsed.shape)}.")
+    _validate_nonempty_finite(parsed, name="Static covariate")
+    if is_ragged:
+        if len(parsed) != num_samples:
+            raise ValueError("Number of static covariate samples does not match number of target samples.")
+        return [parsed[i : i + 1].repeat(num_var, 1) for i in range(num_samples)]
+    if len(parsed) == num_samples:
+        return parsed.repeat_interleave(num_var, dim=0) if num_var > 1 else parsed
+    if len(parsed) == num_samples * num_var:
+        return parsed
+    raise ValueError(
+        f"Incompatible batch sizes between static_covars ({parsed.shape}) and inputs ({num_samples} x {num_var})."
+    )
+
+
 def adapt_inputs(
     inputs,
     covars: list | torch.Tensor | np.ndarray | None = None,
     prediction_length: int | None = None,
-) -> tuple[
-    list[torch.Tensor] | torch.Tensor,
-    list[torch.Tensor] | torch.Tensor | None,
-    int,
-]:
+    *,
+    static_covars: list | torch.Tensor | np.ndarray | None = None,
+    return_static: bool = False,
+):
     """Preprocess raw target and covariate inputs into standardized TS-ICL tensors.
 
-    Returns `(std_inputs, std_covars, num_var)`.
+    Returns `(std_inputs, std_covars, num_var)`, or `(std_inputs, std_covars, std_static, num_var)`
+    when `return_static=True`.
     """
     if isinstance(inputs, list) and inputs and all(isinstance(d, dict) for d in inputs):
         if any(k in d for d in inputs for k in ("past_covariates", "future_covariates")):
             if covars is not None:
                 raise ValueError("Covariates were provided both in `inputs` dicts and via the `covars` argument.")
             covars = inputs
+        if any("static_covariates" in d for d in inputs):
+            if static_covars is not None:
+                raise ValueError("Static covariates were provided both in `inputs` dicts and via `static_covars`.")
+            static_covars = inputs
 
     std_inputs, num_var = validate_target_inputs(inputs)
 
@@ -258,8 +346,16 @@ def adapt_inputs(
         expected_past_lengths=expected_past_lengths,
         expected_future_length=prediction_length,
     )
+    std_static = validate_static_inputs(
+        static_covars,
+        num_samples=len(expected_past_lengths),
+        num_var=num_var,
+        is_ragged=isinstance(std_inputs, list),
+    )
 
     if std_covars is None:
+        if return_static:
+            return std_inputs, None, std_static, num_var
         return std_inputs, None, num_var
 
     if isinstance(std_inputs, torch.Tensor) and isinstance(std_covars, torch.Tensor):
@@ -278,4 +374,6 @@ def adapt_inputs(
     else:
         raise ValueError("Inconsistent alignment between inputs and covars: only one has uniform lengths.")
 
+    if return_static:
+        return std_inputs, std_covars, std_static, num_var
     return std_inputs, std_covars, num_var

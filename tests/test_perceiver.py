@@ -596,3 +596,67 @@ def test_per_channel_clock_is_invariant_to_inserted_empty_dates():
     assert pred.isfinite().all() and (pred.diff(dim=-1) >= 0).all()
     (pred - tgt).square().mean().backward()
     assert model.head[-1].weight.grad.isfinite().all()
+
+
+def test_cutoff_context_summary_anchor_gate_and_static_covariates(model):
+    """Verify cutoff micro-EMAs, Proposition 2 invariance, anchor_gate/context_proj grads, and static covariates."""
+    pipe = TSICL.from_model(model, device="cpu")
+    history = torch.randn(2, 48, 1)
+    history[0] = history[0].abs()  # nonnegative series
+    history[0, ::4] = 0.0  # sparse/intermittent zeros
+    labels = torch.randn(2, 8, 1)
+    static = torch.tensor([[5.0, -2.0, 1.0], [0.0, 3.0, float("nan")]])
+
+    pred, tgt = pipe.forward_train(history, labels, static_covars=static)
+    assert pred.isfinite().all() and (pred.diff(dim=-1) >= 0).all()
+    (pred - tgt).square().mean().backward()
+    for mod in (model.anchor_gate, model.context_proj, model.static_enc, model.static_proj):
+        grads = [p.grad for p in mod.parameters() if p.grad is not None]
+        assert grads and all(g.isfinite().all() for g in grads)
+        assert any(g.abs().max() > 0 for g in grads)
+
+    model.eval()
+    with torch.no_grad():
+        # Static permutation invariance.
+        p_base = pipe.forecast(history, prediction_length=8, static_covars=static, squeeze_output=False)[1]
+        p_perm = pipe.forecast(history, prediction_length=8, static_covars=static[:, [2, 0, 1]], squeeze_output=False)[1]
+        torch.testing.assert_close(p_base, p_perm, atol=1e-5, rtol=1e-5)
+
+        # All-NaN static covariates match static_covars=None bit-for-bit.
+        p_none = pipe.forecast(history, prediction_length=8, squeeze_output=False)[1]
+        p_nan = pipe.forecast(
+            history, prediction_length=8, static_covars=torch.full_like(static, torch.nan), squeeze_output=False
+        )[1]
+        torch.testing.assert_close(p_nan, p_none)
+
+        # Constant static covariate levels are preserved (5.0 vs 0.0 -> distinct forecasts).
+        p_s5 = pipe.forecast(history[:1], prediction_length=8, static_covars=torch.tensor([[5.0]]), squeeze_output=False)[1]
+        p_s0 = pipe.forecast(history[:1], prediction_length=8, static_covars=torch.tensor([[0.0]]), squeeze_output=False)[1]
+        assert not torch.allclose(p_s5, p_s0)
+
+        # Dict static_covariates matches tensor static_covars.
+        d_samples = [
+            {"target": history[0], "static_covariates": {"a": 5.0, "b": -2.0, "c": 1.0}},
+            {"target": history[1], "static_covariates": {"b": 3.0, "a": 0.0}},
+        ]
+        p_dict = pipe.forecast(d_samples, prediction_length=8, squeeze_output=False)[1]
+        torch.testing.assert_close(p_dict, p_base, atol=1e-5, rtol=1e-5)
+
+        # Cutoff micro-EMAs in _context_summary are invariant to inserting an empty timestamp.
+        from tsicl.normalization import LinearDetrender
+
+        t0 = torch.tensor([[[-12.0], [-11.0], [-10.0], [-9.0], [0.0]]])
+        y0 = torch.tensor([[[1.0], [2.0], [1.5], [3.0], [5.0]]])
+        t1 = torch.tensor([[[-12.0], [-11.0], [-10.0], [-9.0], [-1.0], [0.0]]])
+        y1 = torch.tensor([[[1.0], [2.0], [1.5], [3.0], [float("nan")], [5.0]]])
+        n0, _, d0, s0 = model._normalize(y0, t0, None)
+        n1, _, d1, s1 = model._normalize(y1, t1, None)
+        x0, o0 = model._align(n0, None, 1)
+        x1, o1 = model._align(n1, None, 1)
+        _, _, li0 = model._embed(x0, o0, 5)
+        _, _, li1 = model._embed(x1, o1, 6)
+        c0 = model._context_summary(y0, x0, o0, t0, li0, d0, s0)
+        c1 = model._context_summary(y1, x1, o1, t1, li1, d1, s1)
+        # First 6 features are cutoff stats + micro-EMAs (strictly invariant to empty timestamp).
+        torch.testing.assert_close(c0[:, :6], c1[:, :6], atol=1e-6, rtol=1e-6)
+        assert isinstance(d0, LinearDetrender)

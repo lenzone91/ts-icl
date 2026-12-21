@@ -49,3 +49,16 @@ def test_disjoint_channel_names_and_missing_segments():
     _, covars, _ = adapt_inputs(samples, prediction_length=2)
     assert covars.shape == (2, 2, 5, 1)
     assert covars.isfinite().sum(2).squeeze(-1).tolist() == [[3, 2], [2, 0]]
+
+
+def test_static_covariates_dict_alignment_and_ragged_lists():
+    samples = [
+        {"target": torch.zeros(3), "static_covariates": {"store": 10.0, "tier": 2.0}},
+        {"target": torch.zeros(5), "static_covariates": {"tier": 1.0}},
+    ]
+    targets, covars, statics, num_var = adapt_inputs(samples, prediction_length=2, return_static=True)
+    assert covars is None and num_var == 1
+    assert isinstance(targets, list) and isinstance(statics, list)
+    assert statics[0].shape == (1, 2) and statics[1].shape == (1, 2)
+    torch.testing.assert_close(statics[0][0], torch.tensor([10.0, 2.0]))
+    torch.testing.assert_close(statics[1][0], torch.tensor([torch.nan, 1.0]), equal_nan=True)

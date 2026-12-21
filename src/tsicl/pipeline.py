@@ -25,6 +25,7 @@ class _ForecastInputs:
     future_coords: torch.Tensor
     covariates: torch.Tensor | None
     labels: torch.Tensor | None
+    static_covariates: torch.Tensor | None = None
 
 
 class TSICL:
@@ -123,6 +124,7 @@ class TSICL:
         lookback: int,
         *,
         labels: torch.Tensor | None = None,
+        static_covars: torch.Tensor | None = None,
         coords_c: torch.Tensor | None = None,
         query_coords: torch.Tensor | None = None,
         coords_covar: torch.Tensor | None = None,
@@ -170,6 +172,8 @@ class TSICL:
                 covariates = covariates.to(self.device, non_blocking=True)
             if labels is not None:
                 labels = labels.to(self.device, non_blocking=True)
+        if static_covars is not None and static_covars.device != self.device:
+            static_covars = static_covars.to(self.device, non_blocking=True)
         if coords_c.device != self.device:
             coords_c = coords_c.to(self.device, non_blocking=True)
         if future_coords.device != self.device:
@@ -180,6 +184,7 @@ class TSICL:
             future_coords,
             covariates,
             labels,
+            static_covars,
         )
 
     def _autocast(self, device: torch.device) -> torch.amp.autocast:
@@ -195,6 +200,7 @@ class TSICL:
                 data.coords,
                 data.future_coords,
                 series_covar=data.covariates,
+                static_covars=data.static_covariates,
             )
         return raw.float()
 
@@ -211,6 +217,7 @@ class TSICL:
         target_fut: torch.Tensor,
         covariates: torch.Tensor | None = None,
         *,
+        static_covars: torch.Tensor | None = None,
         coords_c: torch.Tensor | None = None,
         query_coords: torch.Tensor | None = None,
         coords_covar: torch.Tensor | None = None,
@@ -229,6 +236,10 @@ class TSICL:
             covariates.ndim != 4 or covariates.shape[-1] != 1 or covariates.shape[0] != series_c.shape[0]
         ):
             raise ValueError("covariates must have shape (B, C, T or T + H, 1).")
+        if static_covars is not None and (
+            static_covars.ndim not in (2, 3) or static_covars.shape[0] != series_c.shape[0]
+        ):
+            raise ValueError("static_covars must have shape (B, S) or (B, S, 1).")
         horizon = target_fut.shape[1]
         if not 0 < horizon <= self.max_target_length:
             raise ValueError(f"Training horizon must be between 1 and {self.max_target_length}.")
@@ -239,6 +250,7 @@ class TSICL:
                 horizon,
                 self.max_context_length,
                 labels=target_fut,
+                static_covars=static_covars,
                 prevalidated=_prevalidated,
                 coords_c=coords_c,
                 query_coords=query_coords,
@@ -250,6 +262,7 @@ class TSICL:
                 data.coords,
                 data.future_coords,
                 series_covar=data.covariates,
+                static_covars=data.static_covariates,
                 labels=data.labels,
                 return_asinh=return_asinh,
             )
@@ -263,6 +276,7 @@ class TSICL:
         denormalize: bool,
         keep_indices: list[int] | None = None,
         prevalidated: bool = False,
+        static_covars: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Extend history with block medians in original units and refit each window."""
         context = series.shape[1]
@@ -279,7 +293,12 @@ class TSICL:
                 current_covars = covariates[:, :, : context + start + length]
 
             data = self._prepare(
-                series, current_covars, length, lookback, prevalidated=prevalidated
+                series,
+                current_covars,
+                length,
+                lookback,
+                static_covars=static_covars,
+                prevalidated=prevalidated,
             )
             quantiles = self._predict(data)
             forecasts.append(quantiles if keep_indices is None else quantiles[..., keep_indices])
@@ -302,6 +321,7 @@ class TSICL:
         denormalize: bool,
         quantile_indices: list[int],
         point_indices: list[int],
+        static_covars: torch.Tensor | None = None,
     ) -> torch.Tensor:
         context = series.shape[1]
         self._check_covariate_length(covars, context, horizon)
@@ -333,6 +353,9 @@ class TSICL:
                     denormalize,
                     keep_indices=keep,
                     prevalidated=True,
+                    static_covars=static_covars[start:end].to(self.device, non_blocking=True)
+                    if static_covars is not None
+                    else None,
                 )
             except torch.cuda.OutOfMemoryError:
                 if rows == 1:
@@ -360,6 +383,8 @@ class TSICL:
         denormalize: bool = True,
         point_estimator: Literal["mean", "median"] = "mean",
         squeeze_output: bool = True,
+        *,
+        static_covars=None,
     ):
         """Forecast from TS-ICL tensors, arrays, DataFrames, ragged lists or covariate dicts.
 
@@ -379,10 +404,16 @@ class TSICL:
             raise ValueError("point_estimator must be mean or median.")
         # The mean estimator always averages model deciles, independent of requested quantiles.
         point_indices = [self._median] if point_estimator == "median" else self._deciles
-        series, covars, num_var = adapt_inputs(inputs, covars, prediction_length)
+        series, covars, static_c, num_var = adapt_inputs(
+            inputs,
+            covars,
+            prediction_length,
+            static_covars=static_covars,
+            return_static=True,
+        )
         self.forecaster.eval()
 
-        def run(x, c):
+        def run(x, c, s):
             return self._predict_rows(
                 x,
                 c,
@@ -392,6 +423,7 @@ class TSICL:
                 denormalize,
                 indices,
                 point_indices,
+                static_covars=s,
             )
 
         def split(raw):
@@ -399,25 +431,28 @@ class TSICL:
             return (point.squeeze(), quantiles.squeeze()) if squeeze_output else (point, quantiles)
 
         if isinstance(series, torch.Tensor):
-            out = run(series, covars).unflatten(0, (-1, num_var))
+            out = run(series, covars, static_c).unflatten(0, (-1, num_var))
             return split(out)
 
         # Batch matching shapes together, then restore the caller’s sample order.
         buckets = defaultdict(list)
         for i, x in enumerate(series):
             cov = None if covars is None else covars[i]
+            stat = None if static_c is None else static_c[i]
             key = (
                 x.shape[1],
                 x.device,
                 None if cov is None else (cov.shape[1:], cov.device),
+                None if stat is None else (stat.shape[1:], stat.device),
             )
-            buckets[key].append((i, x, cov))
+            buckets[key].append((i, x, cov, stat))
         results = {}
         for group in buckets.values():
-            xs = torch.cat([x for _, x, _ in group])
-            cs = torch.cat([c for _, _, c in group]) if group[0][2] is not None else None
-            raw = run(xs, cs)
-            for (i, _, _), item in zip(group, raw.split([len(x) for _, x, _ in group]), strict=True):
+            xs = torch.cat([x for _, x, _, _ in group])
+            cs = torch.cat([c for _, _, c, _ in group]) if group[0][2] is not None else None
+            ss = torch.cat([s for _, _, _, s in group]) if group[0][3] is not None else None
+            raw = run(xs, cs, ss)
+            for (i, _, _, _), item in zip(group, raw.split([len(x) for _, x, _, _ in group]), strict=True):
                 results[i] = split(item)
         return (
             [results[i][0] for i in range(len(series))],

@@ -111,6 +111,29 @@ class Perceiver(nn.Module):
             nn.GELU(),
             nn.Linear(d * 2, cfg.nb_quantiles),
         )
+        # Horizon-conditioned gate on the `last_target` anchor offset (high persistence prior at init).
+        self.anchor_gate = nn.Linear(d, 1)
+        nn.init.zeros_(self.anchor_gate.weight)
+        with torch.no_grad():
+            self.anchor_gate.bias.fill_(2.0)
+
+        # High-resolution cutoff summary (6 scalars) + global target context summary (8 scalars).
+        self.context_proj = nn.Sequential(
+            nn.Linear(14, 64),
+            nn.GELU(),
+            nn.Linear(64, d),
+        )
+        nn.init.normal_(self.context_proj[-1].weight, std=0.01)
+        nn.init.zeros_(self.context_proj[-1].bias)
+
+        # Permutation-invariant DeepSets encoder for optional static covariates (B, S).
+        self.static_enc = nn.Sequential(
+            nn.Linear(1, 64),
+            nn.GELU(),
+            nn.Linear(64, 64),
+        )
+        self.static_proj = nn.Linear(128, d, bias=False)
+        nn.init.normal_(self.static_proj.weight, std=0.01)
         self.start_quantile = cfg.start_quantile
         self.end_quantile = cfg.end_quantile
         self.nb_quantiles = cfg.nb_quantiles
@@ -138,6 +161,7 @@ class Perceiver(nn.Module):
         future_coords: torch.Tensor,
         *,
         series_covar: torch.Tensor | None = None,
+        static_covars: torch.Tensor | None = None,
         labels: torch.Tensor | None = None,
         return_asinh: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
@@ -158,7 +182,10 @@ class Perceiver(nn.Module):
         has_cov = valid[:, 1:].any(dim=1)
         steps = self._join_steps(context, queries) if x.size(2) > length else context
 
-        values, last_target = self._embed(x, observed, length)
+        values, last_target, last_index = self._embed(x, observed, length)
+        ctx_summary = self._context_summary(
+            series, x, observed, context, last_index, detrender, scaler
+        )
         latents, anchors, state, anchor_mask = self._encode(
             values, observed, steps, context, queries
         )
@@ -184,10 +211,18 @@ class Perceiver(nn.Module):
         ridge_feat = self.innovation_ridge(x, observed, context, queries)
         if ridge_feat is not None:
             forecast = forecast + ridge_feat
+        forecast = forecast + self.context_proj(
+            ctx_summary.to(self.context_proj[0].weight.dtype)
+        )[:, None, :]
+        static_feat = self._encode_static(static_covars)
+        if static_feat is not None:
+            forecast = forecast + static_feat
         forecast = forecast + self.post_ff(self.post_ff_norm(forecast))
-        logits = self.head(self.out_ln(forecast))
+        out_h = self.out_ln(forecast)
+        logits = self.head(out_h)
+        anchor_scale = torch.sigmoid(self.anchor_gate(out_h))
         preds_asinh = ordered_quantiles(
-            logits, self.quantile_anchor, self.gap_scale, offset=last_target
+            logits, self.quantile_anchor, self.gap_scale, offset=anchor_scale * last_target
         )
 
         with torch.amp.autocast(device_type=series.device.type, enabled=False):
@@ -301,13 +336,98 @@ class Perceiver(nn.Module):
 
     def _embed(
         self, x: torch.Tensor, observed: torch.Tensor, length: int
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Embed scalar values and retain the last observed target."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Embed scalar values and retain the last observed target and its index."""
         values = self.joint(x)
         index = torch.arange(1, length + 1, device=x.device)
         last_index = (observed[:, 0, :length] * index).amax(dim=-1).sub(1).clamp_min(0)
         last_target = x[torch.arange(x.size(0), device=x.device), 0, last_index, :]
-        return values, last_target[:, None]
+        return values, last_target[:, None], last_index
+
+    def _context_summary(
+        self,
+        series: torch.Tensor,
+        x: torch.Tensor,
+        observed: torch.Tensor,
+        context: torch.Tensor,
+        last_index: torch.Tensor,
+        detrender: LinearDetrender,
+        scaler: Standardizer,
+    ) -> torch.Tensor:
+        """Compute scale-invariant cutoff micro-EMAs (6) + global target statistics (8) in FP32."""
+        with (
+            torch.no_grad(),
+            torch.amp.autocast(device_type=series.device.type, enabled=False),
+        ):
+            b, length, _ = series.shape
+            obs_y = observed[:, 0, :length]
+            x_y = x[:, 0, :length, 0].float()
+            t_y = context[..., 0].float()
+            series_f = series[..., 0].float()
+            b_idx = torch.arange(b, device=x.device)
+
+            # High-resolution cutoff features (invariant to inserted unobserved timestamps).
+            last_val = x_y[b_idx, last_index]
+            last_t = t_y[b_idx, last_index]
+            last_age = torch.log1p((-last_t).clamp_min(0.0)) / 8.0
+            w_y = self.bank._per_channel_quadrature_dt(context, obs_y)[..., 0].float()
+            dt_last = (t_y - last_t[:, None]).clamp_max(0.0)
+            taus = x_y.new_tensor((0.5, 1.5, 4.0)).view(1, 3, 1)
+            ew = (dt_last[:, None, :] / taus).clamp_min(-40.0).exp() * w_y[:, None, :]
+            emas = (ew * x_y[:, None, :]).sum(dim=-1) / ew.sum(dim=-1).clamp_min(1e-6)
+            spike = last_val - emas[:, 2]
+
+            # Global scale/trend/domain context from target history only.
+            obs_count = obs_y.float().sum(dim=1).clamp_min(1.0)
+            det_applied = detrender.applied.view(b).float()
+            det_r2 = detrender.r2.view(b).float()
+            det_slope = torch.asinh(detrender.norm_slope.view(b).float())
+            zero_frac = ((series_f == 0.0) & obs_y).float().sum(dim=1) / obs_count
+            nonneg = ((series_f >= 0.0) | ~obs_y).all(dim=1).float()
+            zero_floor = (
+                torch.asinh((-scaler.mean.view(b) / scaler.std.view(b)).clamp(-1e4, 1e4))
+                * nonneg
+            )
+            obs_ratio = obs_count / float(length)
+            log_obs = torch.log1p(obs_count) / 9.0
+
+            return torch.stack(
+                (
+                    last_val,
+                    last_age,
+                    emas[:, 0],
+                    emas[:, 1],
+                    emas[:, 2],
+                    spike,
+                    det_applied,
+                    det_r2,
+                    det_slope,
+                    zero_frac,
+                    nonneg,
+                    zero_floor,
+                    obs_ratio,
+                    log_obs,
+                ),
+                dim=-1,
+            )
+
+    def _encode_static(self, static_covars: torch.Tensor | None) -> torch.Tensor | None:
+        """Encode optional static covariates `(B, S)` or `(B, S, 1)` via masked DeepSets pooling."""
+        if static_covars is None:
+            return None
+        s = static_covars[..., 0] if static_covars.ndim == 3 else static_covars
+        if s.size(1) == 0:
+            return None
+        obs = torch.isfinite(s)
+        has_s = obs.any(dim=1, keepdim=True)
+        s_val = torch.asinh(s.float().masked_fill(~obs, 0.0)).unsqueeze(-1)
+        dtype = self.static_enc[0].weight.dtype
+        h = self.static_enc(s_val.to(dtype))
+        obs_f = obs.to(dtype).unsqueeze(-1)
+        h_mean = (h * obs_f).sum(dim=1) / obs_f.sum(dim=1).clamp_min(1.0)
+        h_peak = (h.abs() * obs_f).amax(dim=1)
+        feat = self.static_proj(torch.cat((h_mean, h_peak), dim=-1))
+        return feat.masked_fill(~has_s, 0.0)[:, None, :]
 
     def _encode(
         self,
