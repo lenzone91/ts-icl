@@ -8,6 +8,17 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .layers import safe_key_mask
+
+
+def _history_age(context: torch.Tensor) -> torch.Tensor:
+    """Log-compressed age `log1p(|t_k|)` for history timestamps `t_k <= 0`, preserving stride-0."""
+    batch = context.size(0)
+    uniform = batch > 1 and context.stride(0) == 0
+    ctx_u = context[:1, :, 0] if uniform else context[..., 0]
+    age = torch.log1p((-ctx_u.float()).clamp_min(0.0))
+    return age.expand(batch, -1) if uniform else age
+
 
 class _TargetRead(nn.Module):
     def __init__(self, d: int, d_in: int | None = None) -> None:
@@ -22,47 +33,88 @@ class _TargetRead(nn.Module):
         key: torch.Tensor,
         target: torch.Tensor,
         mask: torch.Tensor,
+        *,
+        scale: float | None = None,
     ) -> torch.Tensor:
         v = self.value(target)
         z = F.scaled_dot_product_attention(
             query.to(v)[:, None],
             key.to(v)[:, None],
             v[:, None],
-            attn_mask=mask[:, None, None],
+            attn_mask=safe_key_mask(mask)[:, None, None],
+            scale=scale,
         )
         return self.out(z[:, 0])
 
 
 class CovariateRetrieval(_TargetRead):
-    """Match each forecast query to the mean observed covariate embedding at each past step."""
+    """Per-channel identity-preserving, usable-only covariate retrieval with recency decay."""
 
     def __init__(self, d: int, d_in: int | None = None) -> None:
         super().__init__(d, d_in)
         d_in = d if d_in is None else d_in
-        # Bias-free key projection keeps NaN-padded futures identical to past-only inputs.
+        # Bias-free per-channel key projection keeps unobserved entries strictly zero.
         self.key = nn.Linear(d_in, 16, bias=False)
-        self.query = nn.Linear(d, 16)
+        self.channel_gate = nn.Linear(d, 1)
+        nn.init.zeros_(self.channel_gate.weight)
+        nn.init.zeros_(self.channel_gate.bias)
+        self.q_ctrl = nn.Linear(d, 2)
+        nn.init.zeros_(self.q_ctrl.weight)
+        with torch.no_grad():
+            self.q_ctrl.bias.copy_(torch.tensor([0.0, -2.0]))
 
     def query_key(
         self,
         q: torch.Tensor,
         cov_raw: torch.Tensor,
         observed: torch.Tensor,
+        context: torch.Tensor,
         length: int,
+        cov_latents: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        obs_f = observed.to(cov_raw.dtype)
-        pooled = (cov_raw * obs_f.unsqueeze(-1)).sum(dim=1) / obs_f.sum(
-            dim=1
-        ).clamp_min(1.0).unsqueeze(-1)
-        query = self.query(q)
-        if pooled.size(1) > length:
-            query = query + self.key(pooled[:, length:])
-        return query, self.key(pooled[:, :length])
+        """Build per-channel query/key tensors `(B, H, C*16+1)` and `(B, T, C*16+1)`."""
+        b, c, total, _ = cov_raw.shape
+        horizon = q.size(1)
+        dtype = cov_raw.dtype
+        obs_past = observed[:, :, :length]
+        obs_fut = observed[:, :, length:]
+        # Usable-only (Prop. 1): past-only and future-only channels never dilute matching.
+        usable = obs_past.any(dim=-1) & obs_fut.any(dim=-1)  # (B, C)
+        if cov_latents is not None:
+            w_c = F.softplus(self.channel_gate(cov_latents).squeeze(-1).float())
+        else:
+            w_c = torch.ones((b, c), device=cov_raw.device, dtype=torch.float32)
+        w_c = w_c * usable.float()
+
+        obs_fut_u = obs_fut & usable[:, :, None]  # (B, C, H)
+        has_fut_step = obs_fut_u.any(dim=1)  # (B, H)
+        active_w = (obs_fut_u.float() * w_c[:, :, None]).sum(dim=1).clamp_min(1e-6)  # (B, H)
+
+        k_all = self.key(cov_raw) * observed.to(dtype).unsqueeze(-1)  # (B, C, total, 16)
+        k_past = k_all[:, :, :length]
+        k_fut = k_all[:, :, length:]
+
+        ctrl = self.q_ctrl(q).float()
+        has_f = has_fut_step.float()
+        temp = F.softplus(ctrl[..., 0]) * has_f
+        decay = F.softplus(ctrl[..., 1]) * has_f
+
+        scale_ch = (w_c / math.sqrt(16.0))[:, :, None] * (temp / active_w)[:, None, :]  # (B, C, H)
+        q_ch = (
+            (k_fut.float() * scale_ch.unsqueeze(-1))
+            .permute(0, 2, 1, 3)
+            .reshape(b, horizon, c * 16)
+        )
+        k_ch = k_past.float().permute(0, 2, 1, 3).reshape(b, length, c * 16)
+        age = _history_age(context)
+        query = torch.cat((q_ch, decay.unsqueeze(-1)), dim=-1).to(dtype)
+        key = torch.cat((k_ch, -age.unsqueeze(-1)), dim=-1).to(dtype)
+        return query, key
 
     def _univariate_mean(
         self, target: torch.Tensor, mask: torch.Tensor, horizon: int
     ) -> torch.Tensor:
-        """Exact O(1) limit when C == 0: zero keys reduce SDPA to the masked history mean."""
+        """Exact O(1) limit when no usable future covariate exists: uniform masked mean."""
         m = mask.to(target.dtype)
         mean_t = (target * m.unsqueeze(-1)).sum(dim=1, keepdim=True) / m.sum(
             dim=1, keepdim=True
@@ -75,48 +127,87 @@ class CovariateRetrieval(_TargetRead):
         target: torch.Tensor,
         cov: torch.Tensor,
         observed: torch.Tensor,
+        context: torch.Tensor,
         mask: torch.Tensor,
+        cov_latents: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if cov.size(1) == 0:
+        length = target.size(1)
+        if cov.size(1) == 0 or cov.size(2) <= length:
             return self._univariate_mean(target, mask, q.size(1))
-        query, key = self.query_key(q, cov, observed, target.size(1))
-        return self._read(query, key, target, mask)
+        query, key = self.query_key(q, cov, observed, context, length, cov_latents)
+        return self._read(query, key, target, mask, scale=1.0)
 
 
 class PeriodicRetrieval(_TargetRead):
-    """Match past and future phases with a learned weight per period."""
+    """Series-conditioned periodic phase retrieval with expanded calendar bank and recency decay."""
 
     def __init__(self, d: int, d_in: int | None = None) -> None:
         super().__init__(d, d_in)
-        periods = torch.tensor([2.0, 7.0, 12.0, 24.0, 48.0, 168.0, 365.0, 720.0])
+        periods = torch.tensor(
+            [
+                2.0,
+                4.0,
+                5.0,
+                7.0,
+                12.0,
+                14.0,
+                24.0,
+                48.0,
+                52.0,
+                60.0,
+                96.0,
+                144.0,
+                168.0,
+                288.0,
+                365.0,
+                672.0,
+            ]
+        )
         self.register_buffer("omega", 2 * torch.pi / periods)
-        self.weight = nn.Parameter(torch.ones_like(periods))
+        self.weight = nn.Parameter(torch.zeros_like(periods))
+        self.ctrl = nn.Linear(d, len(periods) + 1)
+        nn.init.zeros_(self.ctrl.weight)
+        with torch.no_grad():
+            self.ctrl.bias.zero_()
+            self.ctrl.bias[-1] = -2.0
 
     def query_key(
-        self, context: torch.Tensor, queries: torch.Tensor
+        self,
+        q: torch.Tensor,
+        context: torch.Tensor,
+        queries: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         batch = context.size(0)
+        n_p = self.omega.numel()
         uniform = batch > 1 and context.stride(0) == 0 and queries.stride(0) == 0
         ctx_u = context[:1] if uniform else context
         qry_u = queries[:1] if uniform else queries
         phase = torch.cat((ctx_u, qry_u), dim=1).float() * self.omega
         features = torch.cat((phase.sin(), phase.cos()), dim=-1)
-        key, query = features.split((context.size(1), queries.size(1)), dim=1)
-        query = query * (self.weight.repeat(2) * 4.0)
+        k_phase, q_phase = features.split((context.size(1), queries.size(1)), dim=1)
         if uniform:
-            key = key.expand(batch, -1, -1)
-            query = query.expand(batch, -1, -1)
+            k_phase = k_phase.expand(batch, -1, -1)
+            q_phase = q_phase.expand(batch, -1, -1)
+
+        ctrl = self.ctrl(q).float()
+        w_p = F.softplus(ctrl[..., :n_p] + self.weight.float()) * (4.0 / math.sqrt(2.0 * n_p))
+        decay = F.softplus(ctrl[..., n_p:])
+        q_scaled = q_phase * w_p.repeat(1, 1, 2)
+        age = _history_age(context)
+        query = torch.cat((q_scaled, decay), dim=-1)
+        key = torch.cat((k_phase, -age.unsqueeze(-1)), dim=-1)
         return query, key
 
     def forward(
         self,
+        q: torch.Tensor,
         target: torch.Tensor,
         context: torch.Tensor,
         queries: torch.Tensor,
         mask: torch.Tensor,
     ) -> torch.Tensor:
-        query, key = self.query_key(context, queries)
-        return self._read(query, key, target, mask)
+        query, key = self.query_key(q, context, queries)
+        return self._read(query, key, target, mask, scale=1.0)
 
 
 def fused_target_read(
@@ -129,28 +220,38 @@ def fused_target_read(
     context: torch.Tensor,
     queries: torch.Tensor,
     mask: torch.Tensor,
+    cov_latents: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute `retrieve(...) + periodic_read(...)` with O(1) univariate shortcut or 2-head SDPA."""
-    if cov_raw.size(1) == 0:
+    """Compute `retrieve(...) + periodic_read(...)` sharing value/output projections."""
+    length = target.size(1)
+    if cov_raw.size(1) == 0 or cov_raw.size(2) <= length:
         return retrieve._univariate_mean(target, mask, q.size(1)) + periodic_read(
-            target, context, queries, mask
+            q, target, context, queries, mask
         )
 
-    b, length, _ = target.shape
-    horizon = q.size(1)
-    q_cov, k_cov = retrieve.query_key(q, cov_raw, cov_observed, length)
-    q_per, k_per = periodic_read.query_key(context, queries)
+    q_cov, k_cov = retrieve.query_key(q, cov_raw, cov_observed, context, length, cov_latents)
+    q_per, k_per = periodic_read.query_key(q, context, queries)
 
     w_v = torch.cat((retrieve.value.weight, periodic_read.value.weight), dim=0)
     b_v = torch.cat((retrieve.value.bias, periodic_read.value.bias), dim=0)
-    v_both = F.linear(target, w_v, b_v).view(b, length, 2, 16).transpose(1, 2)
-    q_both = torch.stack((q_cov.to(v_both), q_per.to(v_both)), dim=1)
-    k_both = torch.stack((k_cov.to(v_both), k_per.to(v_both)), dim=1)
-    z = F.scaled_dot_product_attention(
-        q_both, k_both, v_both, attn_mask=mask[:, None, None]
-    )
+    v_cov, v_per = F.linear(target, w_v, b_v).chunk(2, dim=-1)
+    attn_mask = safe_key_mask(mask)[:, None, None]
+    z_cov = F.scaled_dot_product_attention(
+        q_cov.to(v_cov)[:, None],
+        k_cov.to(v_cov)[:, None],
+        v_cov[:, None],
+        attn_mask=attn_mask,
+        scale=1.0,
+    )[:, 0]
+    z_per = F.scaled_dot_product_attention(
+        q_per.to(v_per)[:, None],
+        k_per.to(v_per)[:, None],
+        v_per[:, None],
+        attn_mask=attn_mask,
+        scale=1.0,
+    )[:, 0]
     w_o = torch.cat((retrieve.out.weight, periodic_read.out.weight), dim=1)
-    return F.linear(z.transpose(1, 2).reshape(b, horizon, 32), w_o)
+    return F.linear(torch.cat((z_cov, z_per), dim=-1), w_o)
 
 
 def _solve_spd(gram: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:

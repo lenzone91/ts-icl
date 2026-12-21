@@ -124,7 +124,7 @@ def test_temporal_latent_decoder_resolves_future_anchors_when_t_gg_h_and_respect
 
 
 def test_fused_target_read_matches_separate_heads_and_univariate_shortcut():
-    """Verify O(1) univariate shortcut and 2-head fused retrieval match standalone modules."""
+    """Verify O(1) univariate shortcut, channel identity, usable_only, dynamic PeriodicRetrieval, and fused read."""
     from tsicl.retrieval import CovariateRetrieval, PeriodicRetrieval, fused_target_read
 
     torch.manual_seed(21)
@@ -140,14 +140,50 @@ def test_fused_target_read_matches_separate_heads_and_univariate_shortcut():
     # Univariate C == 0: O(1) mean shortcut vs explicit zero-key SDPA.
     empty_cov = torch.empty(2, 0, 40, 16)
     empty_obs = torch.empty(2, 0, 40, dtype=torch.bool)
-    uni_fast = ret(q, target, empty_cov, empty_obs, mask)
-    uni_ref = ret._read(ret.query(q), torch.zeros(2, 40, 16), target, mask)
+    uni_fast = ret(q, target, empty_cov, empty_obs, ctx, mask)
+    uni_ref = ret._read(torch.zeros(2, 12, 1), torch.zeros(2, 40, 1), target, mask, scale=1.0)
     torch.testing.assert_close(uni_fast, uni_ref, atol=1e-5, rtol=1e-5)
 
-    # Multivariate C == 3: fused 2-head SDPA vs separate calls.
+    # Multivariate C == 3: fused read vs separate calls, with learned channel latents.
     cov = torch.randn(2, 3, 52, 16)
     obs = torch.rand(2, 3, 52) > 0.2
-    fused = fused_target_read(ret, per, q, target, cov, obs, ctx, qry, mask)
-    separate = ret(q, target, cov, obs, mask) + per(target, ctx, qry, mask)
+    cov_lat = torch.randn(2, 3, 32)
+    fused = fused_target_read(ret, per, q, target, cov, obs, ctx, qry, mask, cov_latents=cov_lat)
+    separate = ret(q, target, cov, obs, ctx, mask, cov_latents=cov_lat) + per(q, target, ctx, qry, mask)
     torch.testing.assert_close(fused, separate, atol=1e-5, rtol=1e-5)
+
+    # Channel identity preservation: (a, b) vs (b, a) produce distinct per-channel similarities.
+    a = torch.randn(1, 1, 1, 16)
+    b_vec = torch.randn(1, 1, 1, 16)
+    past_t = torch.cat(
+        (torch.cat((a, b_vec), dim=1), torch.cat((b_vec, a), dim=1)), dim=2
+    )  # (1, C=2, T=2, 16)
+    fut_t = torch.cat((a, b_vec), dim=1)  # (1, C=2, H=1, 16)
+    cov_id = torch.cat((past_t, fut_t), dim=2)
+    obs_id = torch.ones(1, 2, 3, dtype=torch.bool)
+    ctx_id = torch.tensor([[[-1.0], [0.0]]])
+    q_id, k_id = ret.query_key(q[:1, :1], cov_id, obs_id, ctx_id, 2)
+    scores = torch.bmm(q_id, k_id.transpose(1, 2))
+    assert not torch.allclose(scores[0, 0, 0], scores[0, 0, 1])
+
+    # Proposition 1 in CovariateRetrieval: adding a past-only duplicate must not alter output.
+    dup = cov[:, :1].clone()
+    dup_obs = obs[:, :1].clone()
+    dup_obs[:, :, 40:] = False
+    cov_dup = torch.cat((cov, dup), dim=1)
+    obs_dup = torch.cat((obs, dup_obs), dim=1)
+    cov_lat_dup = torch.cat((cov_lat, torch.randn(2, 1, 32)), dim=1)
+    torch.testing.assert_close(
+        ret(q, target, cov_dup, obs_dup, ctx, mask, cov_latents=cov_lat_dup),
+        ret(q, target, cov, obs, ctx, mask, cov_latents=cov_lat),
+        atol=1e-5,
+        rtol=1e-5,
+    )
+
+    # PeriodicRetrieval adapts dynamically to q (series-conditioned weights).
+    with torch.no_grad():
+        per.ctrl.weight.normal_(std=0.2)
+        out1 = per(q, target, ctx, qry, mask)
+        out2 = per(q + 3.0, target, ctx, qry, mask)
+    assert not torch.allclose(out1, out2)
 

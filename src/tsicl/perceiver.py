@@ -172,7 +172,14 @@ class Perceiver(nn.Module):
         latents = self._mix(latents, valid, has_cov)  # (B, K, M, D)
         decoded = self._decode(latents, queries, anchors, state, anchor_mask)  # (B, K, H, D)
         forecast = self._read(
-            decoded, values, observed, valid, has_cov, context, queries
+            decoded,
+            values,
+            observed,
+            valid,
+            has_cov,
+            context,
+            queries,
+            cov_latents=latents[:, 1:].mean(dim=2) if k > 1 else None,
         )
         ridge_feat = self.innovation_ridge(x, observed, context, queries)
         if ridge_feat is not None:
@@ -411,6 +418,8 @@ class Perceiver(nn.Module):
         has_cov: torch.Tensor,
         context: torch.Tensor,
         queries: torch.Tensor,
+        *,
+        cov_latents: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Read covariates at each horizon and retrieve two views of target history."""
         length = context.size(1)
@@ -437,5 +446,6 @@ class Perceiver(nn.Module):
             context,
             queries,
             mask,
+            cov_latents=cov_latents,
         )
         return q + retrieved
