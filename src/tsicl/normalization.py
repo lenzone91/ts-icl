@@ -26,9 +26,10 @@ class Standardizer:
         mean = torch.where(obs, x, 0.0).sum(dim=dim, keepdim=True) / denom
         dx = torch.where(obs, x - mean, 0.0)
         variance = dx.square().sum(dim=dim, keepdim=True) / denom
-        scale = variance.sqrt() + eps
+        std_raw = variance.sqrt()
+        scale = std_raw + eps
         scaler = cls(mean, torch.where(scale < CONSTANT_STD_TOL, 1.0, scale))
-        return scaler, count > 0, variance > 0
+        return scaler, count > 0, std_raw >= CONSTANT_STD_TOL
 
     @classmethod
     def fit(cls, x: torch.Tensor, dim: int = 1, *, eps: float = 0.0) -> "Standardizer":
@@ -50,10 +51,14 @@ class LinearDetrender:
     Only the slope is removed; the level is handled by the subsequent `Standardizer`.
     """
 
-    def __init__(self, threshold: float = 0.5) -> None:
+    def __init__(self, threshold: float = 0.5, min_points: int = 12) -> None:
         self.threshold = threshold
+        self.min_points = min_points
         self.slope = torch.empty((1,))
         self.t_mean = torch.empty((1,))
+        self.applied = torch.empty((1,), dtype=torch.bool)
+        self.r2 = torch.empty((1,))
+        self.norm_slope = torch.empty((1,))
 
     def _fit_centered(
         self, X: torch.Tensor, coords: torch.Tensor, *, valid: torch.Tensor | None = None
@@ -75,11 +80,22 @@ class LinearDetrender:
         s_tx = (dt * dx).sum(dim=1, keepdim=True)
 
         slope = torch.where(s_tt > 0, s_tx / s_tt.clamp_min(1e-30), 0.0)
+        enough = n >= self.min_points
+        r2 = torch.where(
+            enough & (s_xx > 0),
+            (slope * s_tx / s_xx.clamp_min(1e-30)).clamp(0.0, 1.0),
+            0.0,
+        )
         # Equivalent to sqrt(var_res) < threshold * sqrt(var_x) without sqrt or /count.
-        # Strict inequality guarantees constant contexts (s_xx == 0) are never detrended.
-        applied = (slope * s_tx > (1.0 - self.threshold**2) * s_xx) & (n >= 2)
+        # Strict inequality prevents detrending constants; min_points prevents spurious fits on tiny n.
+        applied = (slope * s_tx > (1.0 - self.threshold**2) * s_xx) & enough
         self.slope = torch.where(applied, slope, 0.0)
         self.t_mean = t_mean
+        self.applied = applied
+        self.r2 = r2
+        std_t = (s_tt / count).sqrt()
+        std_x = (s_xx / count).sqrt().clamp_min(CONSTANT_STD_TOL)
+        self.norm_slope = torch.where(applied, slope * std_t / std_x, 0.0)
         return valid, count, x_mean, dx, dt
 
     def fit(self, X: torch.Tensor, coords: torch.Tensor, *, valid: torch.Tensor | None = None) -> None:

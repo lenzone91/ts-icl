@@ -353,6 +353,51 @@ def test_linear_detrender_fused_standardize_and_timegrid_stride():
     torch.testing.assert_close(s2.mean, s1.mean)
     torch.testing.assert_close(s2.std, s1.std, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(got, ref, equal_nan=True, atol=1e-4, rtol=1e-4)
+    assert d2.applied.squeeze().tolist() == [True, False, False, True]
+    assert d2.r2[0].item() > 0.99 and d2.norm_slope[0].item() > 0.9
+
+
+def test_detrender_min_points_and_near_constant_standardizer_and_covar_trend_alignment():
+    """Guard small-n OLS fits, preserve near-constant future levels, and align trended covariates."""
+    from tsicl.normalization import LinearDetrender
+    from tsicl.perceiver import Perceiver
+
+    # n == 2 or n == 11 must never trigger linear detrending, even on an exact line.
+    for n in (2, 3, 11):
+        t = torch.arange(float(n)).view(1, n, 1)
+        y = 3.0 * t + 5.0
+        ld = LinearDetrender()
+        ld.fit(y, t)
+        assert not ld.applied.any()
+        assert ld.slope.item() == 0.0
+    t12 = torch.arange(12.0).view(1, 12, 1)
+    ld12 = LinearDetrender()
+    ld12.fit(3.0 * t12 + 5.0, t12)
+    assert ld12.applied.item() is True
+    torch.testing.assert_close(ld12.slope.view(()), torch.tensor(3.0))
+
+    # Near-constant future-only covariate (std < CONSTANT_STD_TOL) keeps its level.
+    near_const = torch.tensor([[1.0, 1.0 + 1e-6]])
+    _, has_obs, varies = Standardizer.fit_with_stats(near_const, dim=1, eps=1e-7)
+    assert has_obs.item() is True and varies.item() is False
+
+    # When target is detrended, a trended covariate is also detrended on history only.
+    ctx = torch.arange(-31.0, 1.0).view(1, 32, 1)
+    qry = torch.arange(1.0, 9.0).view(1, 8, 1)
+    t_all = torch.cat((ctx, qry), dim=1)
+    y_trend = 2.0 * ctx + 0.1 * torch.sin(ctx)
+    c_trend = 5.0 * t_all + 0.2 * torch.cos(t_all)
+    c_flat = torch.sin(t_all)
+    cov = torch.stack((c_trend, c_flat), dim=1)
+    _, norm_cov, det, _ = Perceiver._normalize(y_trend, ctx, cov, qry)
+    assert det.applied.item() is True
+    # Continuation of the linear trend stays centered near 0 in the future (no runaway ramp).
+    assert norm_cov[0, 0, 32:].abs().max().item() < 3.0
+    # Changing the future scenario never changes historical normalized covariates.
+    cov_alt = cov.clone()
+    cov_alt[0, 0, 32:] += 100.0
+    _, norm_cov_alt, _, _ = Perceiver._normalize(y_trend, ctx, cov_alt, qry)
+    torch.testing.assert_close(norm_cov[:, :, :32], norm_cov_alt[:, :, :32])
 
 
 @pytest.mark.parametrize("c_cov,t_len", [(1, 128), (2, 128), (4, 300)])

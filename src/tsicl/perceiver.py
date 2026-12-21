@@ -151,7 +151,7 @@ class Perceiver(nn.Module):
         length = series.size(1)
         context, queries = TimeGrid.from_coords(coords, future_coords)
         normalized, covars, detrender, scaler = self._normalize(
-            series, context, series_covar
+            series, context, series_covar, queries
         )
         x, observed = self._align(normalized, covars, queries.size(1))
         valid = observed.any(dim=-1)  # (B, K), one decision per channel
@@ -202,6 +202,7 @@ class Perceiver(nn.Module):
         series: torch.Tensor,
         context: torch.Tensor,
         series_covar: torch.Tensor | None,
+        queries: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, LinearDetrender, Standardizer]:
         """Detrend and standardize target history and covariates in FP32."""
         with (
@@ -215,13 +216,38 @@ class Perceiver(nn.Module):
             covars = None
             if series_covar is not None and series_covar.size(1):
                 covars = series_covar.float()
+                b, c, total, _ = covars.shape
                 length = series.size(1)
+                # When the target is linearly detrended, also detrend strongly trended
+                # covariates using history-only OLS so trended pairs stay aligned.
+                cov_det = LinearDetrender()
+                ctx_bc = context_f[:, None].expand(b, c, length, 1).reshape(b * c, length, 1)
+                cov_det.fit(covars[:, :, :length].reshape(b * c, length, 1), ctx_bc)
+                gate = detrender.applied.expand(b, c, 1).reshape(b * c, 1, 1)
+                cov_det.slope = torch.where(gate, cov_det.slope, 0.0)
+                if total > length:
+                    if queries is not None:
+                        q_f = queries.float()
+                    else:
+                        q_f = (
+                            context_f[:, -1:]
+                            + torch.arange(
+                                1, total - length + 1, device=covars.device, dtype=torch.float32
+                            ).view(1, -1, 1)
+                        )
+                    steps_f = torch.cat((context_f, q_f), dim=1)
+                    steps_bc = steps_f[:, None].expand(b, c, total, 1).reshape(b * c, total, 1)
+                else:
+                    steps_bc = ctx_bc
+                covars = cov_det.transform(covars.reshape(b * c, total, 1), steps_bc).view(
+                    b, c, total, 1
+                )
                 # Future scenarios must never change historical keys, even through scaling.
                 history = covars[:, :, :length]
                 stats, has_past, _ = Standardizer.fit_with_stats(
                     history, dim=2, eps=1e-7
                 )
-                if covars.size(2) > length:
+                if total > length:
                     # Centering a single observation or a constant scenario would erase its level.
                     future, _, varies = Standardizer.fit_with_stats(
                         covars[:, :, length:], dim=2, eps=1e-7
