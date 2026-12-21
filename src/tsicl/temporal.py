@@ -347,10 +347,12 @@ class GatedCausalGaborBank(nn.Module):
         tau_b = tau.view(1, 1, 1, self.M)
         omega_b = omega.view(1, 1, 1, self.M)
 
-        w_loc = ((t_eff_blk - t_end) / tau_b).clamp(min=-30.0, max=0.0).exp() * dt_blk
+        # Both decay factors must compose as exp(a) * exp(b) = exp(a + b).
+        # A lower bound on each exponent adds spurious mass across large gaps.
+        w_loc = ((t_eff_blk - t_end) / tau_b).clamp_max(0.0).exp() * dt_blk
         angles = t_blk * omega_b
-        cos_loc = angles.cos() * w_loc
-        sin_loc = angles.sin() * w_loc
+        c, s = angles.cos(), angles.sin()
+        cos_loc, sin_loc = c * w_loc, s * w_loc
 
         weights_blk = torch.cat(
             (
@@ -365,8 +367,16 @@ class GatedCausalGaborBank(nn.Module):
             .float()
             .view(bk, n_blk, 3, self.M, d_model)
         )
+        # Accumulate uncentered moments. sin² follows from 1 - cos².
         stats_blk = torch.stack(
-            (w_loc.sum(dim=2), cos_loc.sum(dim=2), sin_loc.sum(dim=2)), dim=2
+            (
+                w_loc.sum(dim=2),
+                cos_loc.sum(dim=2),
+                sin_loc.sum(dim=2),
+                (cos_loc * c).sum(dim=2),
+                (cos_loc * s).sum(dim=2),
+            ),
+            dim=2,
         )
         return proj_blk, stats_blk, t_end, box_mean, box_peak, box_valid
 
@@ -388,7 +398,7 @@ class GatedCausalGaborBank(nn.Module):
         torch.Tensor,
         torch.Tensor,
     ]:
-        """Exact causal exponential Gabor projections at `n_hist` multi-scale anchors via semigroup scan.
+        """Ridge-regularized Gabor coefficients at all historical anchors.
 
         Historical observations `[:history_length]` are partitioned into `n_hist` disjoint, contiguous
         segments: for long histories (`hist_len * n_recent > recent_window * n_hist`), `n_global` blocks
@@ -445,28 +455,28 @@ class GatedCausalGaborBank(nn.Module):
         causal_mask = torch.tril(
             torch.ones(n_blk, n_blk, device=h.device, dtype=torch.bool)
         )
-        decay = (
-            (dt_anchors.clamp_max(0.0) / tau.view(1, 1, 1, self.M))
-            .clamp(min=-30.0)
-            .exp()
-        )
+        decay = (dt_anchors.clamp_max(0.0) / tau.view(1, 1, 1, self.M)).exp()
         decay = decay * causal_mask.view(1, n_blk, n_blk, 1)
 
-        # Compose disjoint block sums into exact causal windows across all n_hist anchors.
+        # Compose the raw sums across blocks before centering or regularizing.
         decay_m = decay.permute(0, 3, 1, 2).reshape(bk * self.M, n_blk, n_blk)
         proj_m = proj_blk.permute(0, 3, 1, 2, 4).reshape(
             bk * self.M, n_blk, 3 * d_model
         )
-        comp_proj = (
-            torch.bmm(decay_m, proj_m)
-            .view(bk, self.M, n_blk, 3, d_model)
-            .permute(0, 2, 1, 3, 4)
-        )
-
-        stats_m = stats_blk.permute(0, 3, 1, 2).reshape(bk * self.M, n_blk, 3)
-        comp_stats = (
-            torch.bmm(decay_m, stats_m).view(bk, self.M, n_blk, 3).permute(0, 2, 1, 3)
-        )
+        n_stats = stats_blk.size(2)
+        stats_m = stats_blk.permute(0, 3, 1, 2).reshape(bk * self.M, n_blk, n_stats)
+        # Keep the short reductions in FP32 before subtracting almost equal moments.
+        with torch.amp.autocast(device_type=h.device.type, enabled=False):
+            comp_proj = (
+                torch.bmm(decay_m, proj_m)
+                .view(bk, self.M, n_blk, 3, d_model)
+                .permute(0, 2, 1, 3, 4)
+            )
+            comp_stats = (
+                torch.bmm(decay_m, stats_m)
+                .view(bk, self.M, n_blk, n_stats)
+                .permute(0, 2, 1, 3)
+            )
 
         denom = comp_stats[..., 0:1].clamp(min=1e-6)
         cos_mean = comp_stats[..., 1:2] / denom
@@ -476,61 +486,22 @@ class GatedCausalGaborBank(nn.Module):
         s_sum = comp_proj[:, :, :, 1, :]
         h_sum = comp_proj[:, :, :, 2, :]
 
-        c_all = 2.0 * (c_sum - cos_mean * h_sum) / denom
-        s_all = 2.0 * (s_sum - sin_mean * h_sum) / denom
+        # One centered 2x2 system per anchor and frequency, shared by all features.
+        ridge = 0.05
+        xx_sum = comp_stats[..., 3:4]
+        yy_sum = comp_stats[..., 0:1] - xx_sum
+        xy_sum = comp_stats[..., 4:5]
+        xx = (xx_sum / denom - cos_mean.square()).clamp_min(0) + ridge
+        yy = (yy_sum / denom - sin_mean.square()).clamp_min(0) + ridge
+        xy = xy_sum / denom - cos_mean * sin_mean
+        cx = (c_sum - cos_mean * h_sum) / denom
+        cy = (s_sum - sin_mean * h_sum) / denom
+        det = (xx * yy - xy.square()).clamp_min(ridge**2)
+        c_all = (yy * cx - xy * cy) / det
+        s_all = (xx * cy - xy * cx) / det
         mu_all = h_sum / denom
         valid = comp_stats[..., 0] > 0
         return c_all, s_all, mu_all, t_anchors, valid, box_mean, box_peak, box_valid
-
-    def _cutoff_projection(
-        self,
-        h_hist: torch.Tensor,
-        t_hist: torch.Tensor,
-        dt_hist: torch.Tensor,
-        omega: torch.Tensor,
-        tau: torch.Tensor,
-        t_end_last: torch.Tensor,
-    ) -> SpectralState:
-        """Exact causal Gabor projection at the historical cutoff anchor (t = 0), lifted to d_model."""
-        bk, _, d_in = h_hist.shape
-        w = ((t_hist.clamp_max(0.0) - t_end_last) / tau).clamp(
-            min=-30.0, max=0.0
-        ).exp() * dt_hist
-        angles = t_hist * omega
-        cos_w = angles.cos() * w
-        sin_w = angles.sin() * w
-        weights = torch.cat(
-            (cos_w.transpose(1, 2), sin_w.transpose(1, 2), w.transpose(1, 2)),
-            dim=1,
-        )  # (BK, 3*M, T_hist)
-        proj = (
-            torch.bmm(weights.to(h_hist.dtype), h_hist)
-            .float()
-            .view(bk, 3, self.M, d_in)
-        )
-        denom = w.sum(dim=1).clamp(min=1e-6).unsqueeze(-1)
-        cos_mean = cos_w.sum(dim=1).unsqueeze(-1) / denom
-        sin_mean = sin_w.sum(dim=1).unsqueeze(-1) / denom
-        # Solve the regularized 2x2 covariance system in FP32, even with missing samples.
-        x, y = angles.cos(), angles.sin()
-
-        def mean(z):
-            return z.sum(dim=1).unsqueeze(-1) / denom
-
-        xx = (mean(cos_w * x) - cos_mean.square()).clamp_min(0) + 0.05
-        yy = (mean(sin_w * y) - sin_mean.square()).clamp_min(0) + 0.05
-        xy = mean(cos_w * y) - cos_mean * sin_mean
-        cx = (proj[:, 0] - cos_mean * proj[:, 2]) / denom
-        cy = (proj[:, 1] - sin_mean * proj[:, 2]) / denom
-        det = (xx * yy - xy.square()).clamp_min(0.05**2)
-        c_0 = (yy * cx - xy * cy) / det
-        s_0 = (xx * cy - xy * cx) / det
-        c_raw, s_raw = (
-            self.in_proj(torch.cat((c_0, s_0), dim=1).to(h_hist.dtype))
-            .float()
-            .chunk(2, dim=1)
-        )
-        return c_raw, s_raw
 
     def _encode_future_anchors(
         self,
@@ -658,14 +629,9 @@ class GatedCausalGaborBank(nn.Module):
         c_all, s_all, mu_all, hist_anchors, valid, box_mean, box_peak, box_valid = (
             self._causal_block_projections(h_grid, t_f, w_f, omega, tau, hist_len)
         )
-        c_raw, s_raw = self._cutoff_projection(
-            h_grid[:, :hist_len],
-            t_f[:, :hist_len],
-            w_f[:, :hist_len],
-            omega,
-            tau,
-            hist_anchors[:, -1:, :],
-        )
+        # Last history anchor in the global frame, before rotation or future slots.
+        pair = torch.cat((c_all[:, -1], s_all[:, -1]), dim=1)
+        c_raw, s_raw = self.in_proj(pair.to(h_grid.dtype)).float().chunk(2, dim=1)
 
         c_loc, s_loc = self._recenter_phase(c_all, s_all, hist_anchors, omega)
         invariants = self._cell_invariants(c_all, s_all, valid)

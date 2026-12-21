@@ -35,7 +35,7 @@ def test_pooled_gabor_projection_matches_per_timestamp_projection():
     _, _, state = bank(x, t, w)
     omega = bank.omega[None, None, :]
     tau = (2 * torch.pi / omega) * bank.raw_q.exp().clamp(2, 24)
-    win = (t / tau).clamp(-30, 0).exp() * w
+    win = (t / tau).clamp_max(0).exp() * w
     wt = (win / win.sum(dim=1, keepdim=True)).transpose(1, 2)
     projected = bank.in_proj(bank.in_norm(x))
     cos_t = torch.cos(t * omega).transpose(1, 2)
@@ -56,6 +56,64 @@ def test_pooled_gabor_projection_matches_per_timestamp_projection():
         return torch.autograd.grad(sum(o.square().sum() for o in outputs), inputs)
 
     torch.testing.assert_close(grads(state), grads(reference), atol=1e-5, rtol=1e-4)
+
+
+def _reference_ridge(h, phase, weights):
+    """Fit the two centered harmonics directly over the given prefix in float64."""
+    angles = phase.double().transpose(1, 2)
+    basis = torch.stack((angles.cos(), angles.sin()), dim=-1)
+    weights = weights.double().unsqueeze(-1)
+    values = h.double()[:, None]
+    centered = basis - (weights * basis).sum(dim=2, keepdim=True)
+    weighted_t = (weights * centered).transpose(-1, -2)
+    gram = weighted_t @ centered
+    reg = 0.05 * torch.eye(2, dtype=gram.dtype, device=h.device)
+    result = torch.linalg.solve(gram + reg, weighted_t @ values)
+    return result.to(h.dtype).unbind(dim=-2)
+
+
+def test_ridge_last_history_anchor_on_irregular_grid():
+    """The state uses the entire prefix and excludes all future covariates."""
+    from tsicl.temporal import GatedCausalGaborBank
+
+    torch.manual_seed(38)
+    bank = GatedCausalGaborBank(64, 16, num_blocks=8, grid_dim=12, recent_window=24)
+    length = 177
+    x = torch.randn(3, length + 8, bank.d_grid)
+    t = (torch.rand(3, length + 8, 1) + 0.5).cumsum(1)
+    t = t - t[:, length - 1:length]
+    history = t[:, :length]
+    obs = torch.rand(3, length) > 0.3
+    obs[1, -8:] = False
+    obs[2] = False
+    wh = bank._per_channel_quadrature_dt(history, obs)
+    w = torch.cat((wh, torch.ones_like(t[:, length:])), dim=1)
+    _, anchors, state = bank(x, t, w, history_length=length, query_steps=t[:, length:])
+    torch.testing.assert_close(anchors[:, bank.n_hist - 1], torch.zeros(3, 1))
+
+    tau = (2 * torch.pi / bank.omega) * bank.raw_q.exp().clamp(2, 24)
+    mass = wh * (history / tau).exp()
+    weights = (mass / mass.sum(dim=1, keepdim=True).clamp_min(1e-6)).transpose(1, 2)
+    h = bank.in_proj(bank.in_norm(x[:, :length]))
+    ref = _reference_ridge(h, history * bank.omega, weights)
+    torch.testing.assert_close(state, ref, atol=1e-5, rtol=1e-4)
+
+
+def test_ridge_anchor_after_long_gap_has_no_artificial_weight_floor():
+    """Very old observations should vanish even after multiple block reductions."""
+    from tsicl.temporal import GatedCausalGaborBank
+
+    torch.manual_seed(236)
+    bank = GatedCausalGaborBank(8, 8, max_period=24, num_blocks=8)
+    t = torch.arange(-2047.0, 1.0).reshape(1, -1, 1)
+    w = (t < -1500).float()
+    x = torch.randn(1, t.size(1), 8)
+    _, anchors, (c, s) = bank(x, t, w)
+    assert anchors[0, bank.n_hist - 1, 0] == 0
+    # The shortest period is two steps and its initial time constant is 16.
+    # exp(-1500/16) is below 2e-41. All values in this band should be negligible.
+    for state in (c, s):
+        torch.testing.assert_close(state[:, 0], torch.zeros_like(state[:, 0]), atol=1e-20, rtol=0)
 
 
 @pytest.mark.parametrize("hist_len, recent_window", [(37, 256), (96, 24)])
@@ -104,15 +162,12 @@ def test_semigroup_block_projections_match_naive_causal_anchors(hist_len, recent
         wk = w[:, :hi]
         hk = h[:, :hi]
         t_anc = anchors[:, k].view(2, 1, 1)
-        win = ((tk.clamp_max(0.0) - t_anc) / tau).clamp(min=-30.0, max=0.0).exp() * wk
+        win = ((tk.clamp_max(0.0) - t_anc) / tau).clamp_max(0.0).exp() * wk
         denom = win.sum(dim=1, keepdim=True).clamp(min=1e-6).transpose(1, 2)
         wt = win.transpose(1, 2) / denom
         torch.testing.assert_close(mu_all[:, k], wt @ hk, atol=1e-4, rtol=1e-4)
-        for fn, got in ((torch.cos, c_all[:, k]), (torch.sin, s_all[:, k])):
-            weighted = wt * fn(tk * omega).transpose(1, 2)
-            mass = weighted.sum(dim=-1, keepdim=True)
-            ref = 2.0 * (weighted @ hk - mass * (wt @ hk))
-            torch.testing.assert_close(got, ref, atol=1e-4, rtol=1e-4)
+        ref = _reference_ridge(hk, tk * omega, wt)
+        torch.testing.assert_close((c_all[:, k], s_all[:, k]), ref, atol=1e-4, rtol=1e-4)
 
         # Verify non-decaying block mean and absolute peak (D2) over [lo, hi).
         obs_b = (w[:, lo:hi] > 0).float()
@@ -185,13 +240,10 @@ def test_gabor_anchor_phase_recentering_matches_local_frame():
         xk = x[:, :end_idx]
         t_anc = anchors[:, k].view(2, 1, 1)
         rel = tk - t_anc
-        win = (rel / tau).clamp(min=-30.0, max=0.0).exp() * wk
+        win = (rel / tau).clamp_max(0.0).exp() * wk
         wt = win.transpose(1, 2) / win.sum(dim=1, keepdim=True).clamp(min=1e-6).transpose(1, 2)
-        for fn, got in ((torch.cos, c_loc[:, k]), (torch.sin, s_loc[:, k])):
-            weighted = wt * fn(rel * omega).transpose(1, 2)
-            mass = weighted.sum(dim=-1, keepdim=True)
-            ref = 2.0 * (weighted @ xk - mass * (wt @ xk))
-            torch.testing.assert_close(got, ref, atol=1e-4, rtol=1e-4)
+        ref = _reference_ridge(xk, rel * omega, wt)
+        torch.testing.assert_close((c_loc[:, k], s_loc[:, k]), ref, atol=1e-4, rtol=1e-4)
 
     # Shifting timestamps by an arbitrary constant offset leaves recentered quadratures unchanged.
     shift = -17.3
