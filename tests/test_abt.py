@@ -14,15 +14,15 @@ def test_num_latents_must_be_divisible_by_three(num_latents):
 
 def test_abt_capacity_and_branches():
     model = Perceiver(PerceiverConfig())
-    assert model.count_parameters() == 18_649_063
+    assert model.count_parameters() == 18_649_071
     assert (model.m_time, model.m_spec) == (32, 64)
     assert (model.bank.d_val, model.bank.d_grid) == (32, 128)
     assert (model.bank.n_global, model.bank.n_recent, model.bank.n_fut) == (12, 12, 8)
     assert [blk.channel_attn is not None for blk in model.lat_blocks] == [
-        True,
         False,
         True,
         False,
+        True,
     ]
     assert not hasattr(model.bank, "freq_shift_head")
     assert not hasattr(model.time_dec, "q_proj")
@@ -65,7 +65,7 @@ def test_roles_only_enter_after_gabor_analysis():
         bank_hook.remove()
         mix_hook.remove()
 
-    z, _, (c, s) = bank_outputs[0]
+    z, _, (c, s), _ = bank_outputs[0]
     for v in (z, c, s):
         torch.testing.assert_close(v, v[:1].expand_as(v))
     role = model.role_emb[[0, 1, 1]]

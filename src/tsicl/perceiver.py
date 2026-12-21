@@ -95,7 +95,7 @@ class Perceiver(nn.Module):
                 cfg.nhead,
                 cfg.d_ff,
                 cfg.dropout,
-                mix_channels=(i % 2 == 0),
+                mix_channels=((cfg.num_latent_layers - 1 - i) % 2 == 0),
             )
             for i in range(cfg.num_latent_layers)
         )
@@ -159,7 +159,7 @@ class Perceiver(nn.Module):
         steps = self._join_steps(context, queries) if x.size(2) > length else context
 
         values, last_target = self._embed(x, observed, length)
-        latents, anchors, state = self._encode(
+        latents, anchors, state, anchor_mask = self._encode(
             values, observed, steps, context, queries
         )
         # Assign target/covariate roles after the shared Gabor analysis.
@@ -170,7 +170,7 @@ class Perceiver(nn.Module):
             role = torch.cat((self.role_emb[:1], self.role_emb[1:].expand(k - 1, -1)))
             latents = latents + role.to(latents.dtype)[None, :, None, :]
         latents = self._mix(latents, valid, has_cov)  # (B, K, M, D)
-        decoded = self._decode(latents, queries, anchors, state)  # (B, K, H, D)
+        decoded = self._decode(latents, queries, anchors, state, anchor_mask)  # (B, K, H, D)
         forecast = self._read(
             decoded, values, observed, valid, has_cov, context, queries
         )
@@ -309,7 +309,7 @@ class Perceiver(nn.Module):
         steps: torch.Tensor,
         context: torch.Tensor,
         queries: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
         """Compress each channel separately via a shared causal time-frequency Gabor grid."""
         batch, k, total, _ = values.shape
         length = context.size(1)
@@ -327,10 +327,10 @@ class Perceiver(nn.Module):
             weights = hist_weights
 
         def encode(x, t, w, q):
-            z_chunk, anc_chunk, (c_chunk, s_chunk) = self.bank(
-                x, t, w, history_length=length, query_steps=q
+            z_chunk, anc_chunk, (c_chunk, s_chunk), mask_chunk = self.bank(
+                x, t, w, history_length=length, query_steps=q, return_mask=True
             )
-            return z_chunk, anc_chunk, c_chunk, s_chunk
+            return z_chunk, anc_chunk, c_chunk, s_chunk, mask_chunk
 
         # Bound sequence (B*K*T) and grid (B*K*n_hist*M) memory along batch so K channels
         # keep sharing time kernels. Inference needs no saved activations, so use larger chunks.
@@ -353,7 +353,7 @@ class Perceiver(nn.Module):
             return encode(x, t, w, q)
 
         if batch <= batch_chunk:
-            z, anchors, c_raw, s_raw = run_chunk(tokens, steps, weights, queries)
+            z, anchors, c_raw, s_raw, anchor_mask = run_chunk(tokens, steps, weights, queries)
         else:
             parts = [
                 run_chunk(
@@ -365,8 +365,8 @@ class Perceiver(nn.Module):
                 for start in range(0, batch, batch_chunk)
                 for stop in (min(batch, start + batch_chunk),)
             ]
-            z, anchors, c_raw, s_raw = (torch.cat(rows) for rows in zip(*parts))
-        return z.unflatten(0, (batch, k)), anchors, (c_raw, s_raw)
+            z, anchors, c_raw, s_raw, anchor_mask = (torch.cat(rows) for rows in zip(*parts))
+        return z.unflatten(0, (batch, k)), anchors, (c_raw, s_raw), anchor_mask
 
     def _mix(
         self, z: torch.Tensor, valid: torch.Tensor, has_cov: torch.Tensor
@@ -391,11 +391,14 @@ class Perceiver(nn.Module):
         queries: torch.Tensor,
         anchors: torch.Tensor,
         state: tuple[torch.Tensor, torch.Tensor],
+        anchor_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Reconstruct each channel at the H query times, summing temporal and harmonic reads."""
         batch, k = z.shape[:2]
         zt = self.lat_ln(z.flatten(0, 1))
-        q_time = self.time_dec_ln(self.time_dec(zt[:, : self.m_time], queries, anchors))
+        q_time = self.time_dec_ln(
+            self.time_dec(zt[:, : self.m_time], queries, anchors, kv_mask=anchor_mask)
+        )
         q_spec = self.bank.decode(zt[:, self.m_time :], state, queries)
         return (q_time + q_spec).unflatten(0, (batch, k))
 

@@ -126,16 +126,19 @@ class TemporalLatentDecoder(nn.Module):
         self.query_time_proj = nn.Linear(2, d_model, bias=False)
         nn.init.normal_(self.time_score_proj.weight, std=0.02)
         nn.init.normal_(self.query_time_proj.weight, std=0.02)
-        # Multi-scale Gaussian temporal affinity `-exp(log_slope_h) * ((t_q - t_kv) / span)^2`:
-        # spans from near-global (0.5) to sharp local (~200) across heads.
+        # Multi-scale Gaussian temporal affinity combining global span-normalized distance
+        # with signed log-time distance so local/future anchors stay sharp even when T >> H.
         init_slopes = torch.logspace(math.log10(0.5), math.log10(200.0), nhead, dtype=torch.float32)
         self.temporal_log_slope = nn.Parameter(init_slopes.log().view(1, nhead, 1, 1))
+        init_log_slopes = torch.logspace(math.log10(0.05), math.log10(4.0), nhead, dtype=torch.float32)
+        self.temporal_log_slope_log = nn.Parameter(init_log_slopes.log().view(1, nhead, 1, 1))
 
     def forward(
         self,
         kv: torch.Tensor,
         q_coords: torch.Tensor,
         kv_coords: torch.Tensor,
+        kv_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Decode `(BK, H, D)` from pre-normalized temporal anchor latents `kv` `(BK, M, D)`."""
         bk, m, d = kv.shape
@@ -165,11 +168,15 @@ class TemporalLatentDecoder(nn.Module):
 
         tf = signed_time_features(qc).to(content.dtype)  # (bt, H, 2)
         span = (kc.amax(dim=1, keepdim=True) - kc.amin(dim=1, keepdim=True)).clamp(min=1e-4)
-        distance = ((qc - kc.transpose(1, 2)) / span).square()
-        # Remove the row constant before rounding logits to BF16.
-        distance = distance - distance.amin(dim=-1, keepdim=True)
-        slopes = self.temporal_log_slope.exp().clamp(max=1e4)
-        bias = (-slopes * distance.unsqueeze(1)).to(content.dtype)  # (bt, nhead, H, M)
+        dist_lin = ((qc - kc.transpose(1, 2)) / span).square()
+        q_log = qc.sign() * torch.log1p(qc.abs())
+        k_log = kc.sign() * torch.log1p(kc.abs())
+        dist_log = (q_log - k_log.transpose(1, 2)).square()
+        slopes_lin = self.temporal_log_slope.exp().clamp(max=1e4)
+        slopes_log = self.temporal_log_slope_log.exp().clamp(max=1e2)
+        raw_bias = -(slopes_lin * dist_lin.unsqueeze(1) + slopes_log * dist_log.unsqueeze(1))
+        # Remove the row max before rounding logits to BF16.
+        bias = (raw_bias - raw_bias.amax(dim=-1, keepdim=True)).to(content.dtype)  # (bt, nhead, H, M)
 
         if bt == 1 or bt == bk:
             time_score = torch.matmul(tf[:, None], kv_time)  # (BK, nhead, H, M)
@@ -184,6 +191,9 @@ class TemporalLatentDecoder(nn.Module):
                 + time_score
                 + bias.unsqueeze(1)
             ).view(bk, self.nhead, h, m)
+
+        if kv_mask is not None:
+            logits = logits.masked_fill(~safe_key_mask(kv_mask)[:, None, None, :], float("-inf"))
 
         weights = F.softmax(logits, dim=-1, dtype=torch.float32).to(v.dtype)
         if self.training and self.dropout > 0.0:

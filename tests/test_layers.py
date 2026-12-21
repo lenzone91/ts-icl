@@ -92,6 +92,37 @@ def test_temporal_latent_decoder_reordered_horizon_matmul_and_broadcasting():
         assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().max() > 0
 
 
+def test_temporal_latent_decoder_resolves_future_anchors_when_t_gg_h_and_respects_mask():
+    """Verify log-time bias resolves future anchors at T=4096, H=24 and kv_mask excludes padded slots."""
+    from tsicl.layers import TemporalLatentDecoder
+
+    torch.manual_seed(29)
+    dec = TemporalLatentDecoder(64, 8, 0.0).eval()
+    # Long context T=4096 vs short horizon H=24.
+    kv = torch.zeros(1, 32, 64)
+    kv[0, 24] = torch.randn(64)
+    kv[0, 31] = torch.randn(64)
+    hist_anc = torch.linspace(-4095.0, 0.0, 24)
+    fut_anc = 1.0 + (torch.arange(8, dtype=torch.float32) + 0.5) / 8.0 * 23.0
+    kc = torch.cat((hist_anc, fut_anc)).view(1, 32, 1)
+    qc = torch.arange(1.0, 25.0).view(1, 24, 1)
+    # Zero out score/time content so only Gaussian distance bias differentiates step 1 vs step 24.
+    with torch.no_grad():
+        dec.score_proj.weight.zero_()
+        dec.time_score_proj.weight.zero_()
+        dec.query_time_proj.weight.zero_()
+        out = dec(kv, qc, kc)
+    assert (out[0, 0] - out[0, -1]).abs().max().item() > 0.05
+
+    # Masked-out anchors must have strictly zero influence on output.
+    kv_alt = kv.clone()
+    kv_alt[0, :12] = 999.0
+    mask = torch.ones(1, 32, dtype=torch.bool)
+    mask[0, :12] = False
+    with torch.no_grad():
+        torch.testing.assert_close(dec(kv, qc, kc, kv_mask=mask), dec(kv_alt, qc, kc, kv_mask=mask))
+
+
 def test_fused_target_read_matches_separate_heads_and_univariate_shortcut():
     """Verify O(1) univariate shortcut and 2-head fused retrieval match standalone modules."""
     from tsicl.retrieval import CovariateRetrieval, PeriodicRetrieval, fused_target_read
