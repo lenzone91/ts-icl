@@ -407,7 +407,7 @@ def test_fourier_innovation_ridge_invariants_and_regime_break(tmp_path):
     torch.manual_seed(0)
     default_cfg = PerceiverConfig()
     assert default_cfg.max_context_length == 8192
-    assert default_cfg.ridge_windows == (32, 256, 2048)
+    assert default_cfg.ridge_windows == [32, 256, 2048]
     assert not hasattr(default_cfg, "innovation_ridge")
     assert not hasattr(default_cfg, "ridge_usable_only")
     assert not hasattr(default_cfg, "per_channel_dt")
@@ -462,7 +462,7 @@ def test_fourier_innovation_ridge_invariants_and_regime_break(tmp_path):
     path = tmp_path / "n18_innov_ridge.ckpt"
     torch.save(pipe.checkpoint_payload(model.state_dict()), path)
     restored = TSICL(path, device="cpu")
-    assert restored.forecaster.cfg.ridge_windows == (32, 256, 2048)
+    assert restored.forecaster.cfg.ridge_windows == [32, 256, 2048]
     torch.testing.assert_close(
         restored.forecaster(y[:, :128], t[:, :128], t[:, 128:], series_covar=cov), base
     )

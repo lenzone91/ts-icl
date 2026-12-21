@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 import torch.nn as nn
@@ -44,7 +44,8 @@ class PerceiverConfig:
 
     latent_checkpoint_threshold: int = 4096
     experiment: str = "N18Ridge"
-    ridge_windows: tuple[int, ...] = (32, 256, 2048)
+    # Stored as a list so dataclass asdict() matches JSON/primitive checkpoint serialization on resume.
+    ridge_windows: list[int] = field(default_factory=lambda: [32, 256, 2048])
 
     def __post_init__(self):
         if self.num_latents < 12 or self.num_latent_layers < 1:
@@ -61,7 +62,7 @@ class PerceiverConfig:
         n = self.latent_checkpoint_threshold
         if isinstance(n, bool) or not isinstance(n, int) or n < 0:
             raise ValueError("Checkpoint threshold must be a nonnegative integer.")
-        self.ridge_windows = tuple(int(w) for w in self.ridge_windows)
+        self.ridge_windows = [int(w) for w in self.ridge_windows]
         if not self.ridge_windows or any(w < 1 for w in self.ridge_windows):
             raise ValueError(
                 "ridge_windows must be a non-empty sequence of positive integers."
