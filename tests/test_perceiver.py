@@ -410,7 +410,7 @@ def test_fourier_innovation_ridge_invariants_and_regime_break(tmp_path):
     assert default_cfg.innovation_ridge is True
     assert default_cfg.ridge_windows == (32, 256, 2048)
     assert default_cfg.ridge_usable_only is True
-    assert default_cfg.per_channel_dt is True
+    assert not hasattr(default_cfg, "per_channel_dt")
     assert not hasattr(default_cfg, "ridge_direct")
 
     cfg = PerceiverConfig(
@@ -569,7 +569,7 @@ def test_per_channel_clock_is_invariant_to_inserted_empty_dates():
     ).sum()
     torch.testing.assert_close(m1, m0, atol=1e-6, rtol=1e-6)
 
-    # End-to-end forward/backward works cleanly with per_channel_dt=True.
+    # End-to-end forward/backward works cleanly with per-channel clock quadrature.
     torch.manual_seed(0)
     model = Perceiver(
         PerceiverConfig(
@@ -578,7 +578,6 @@ def test_per_channel_clock_is_invariant_to_inserted_empty_dates():
             d_ff=64,
             num_latents=12,
             num_latent_layers=1,
-            per_channel_dt=True,
         )
     )
     y = torch.randn(2, 48, 1)

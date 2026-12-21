@@ -41,7 +41,6 @@ class PerceiverConfig:
     innovation_ridge: bool = True
     ridge_windows: tuple[int, ...] = (32, 256, 2048)
     ridge_usable_only: bool = True
-    per_channel_dt: bool = True
 
     def __post_init__(self):
         if self.num_latents < 12 or self.num_latent_layers < 1:
@@ -65,9 +64,8 @@ class PerceiverConfig:
             raise ValueError(
                 "ridge_windows must be a non-empty sequence of positive integers."
             )
-        for flag in ("ridge_usable_only", "per_channel_dt"):
-            if not isinstance(getattr(self, flag), bool):
-                raise ValueError(f"{flag} must be a boolean.")
+        if not isinstance(self.ridge_usable_only, bool):
+            raise ValueError("ridge_usable_only must be a boolean.")
 
 
 class Perceiver(nn.Module):
@@ -271,21 +269,15 @@ class Perceiver(nn.Module):
         query_grid = across_channels(queries, k)
 
         # Query rows may be interleaved or permuted. Only the chronological
-        # history has neighbor-based integration weights.
-        if self.cfg.per_channel_dt:
-            hist_weights = self.bank._per_channel_quadrature_dt(
-                across_channels(context, k), seen[:, :length]
-            )
-            if has_future:
-                fut_weights = seen[:, length:].unsqueeze(-1).to(hist_weights.dtype)
-                weights = torch.cat((hist_weights, fut_weights), dim=1)
-            else:
-                weights = hist_weights
+        # history has neighbor-based per-channel integration weights.
+        hist_weights = self.bank._per_channel_quadrature_dt(
+            across_channels(context, k), seen[:, :length]
+        )
+        if has_future:
+            fut_weights = seen[:, length:].unsqueeze(-1).to(hist_weights.dtype)
+            weights = torch.cat((hist_weights, fut_weights), dim=1)
         else:
-            dt = self.bank._quadrature_dt(context)
-            if has_future:
-                dt = torch.cat((dt, torch.ones_like(steps[:, length:])), dim=1)
-            weights = across_channels(dt, k) * seen.unsqueeze(-1)
+            weights = hist_weights
 
         def encode(x, t, w, q):
             z_chunk, anc_chunk, (c_chunk, s_chunk) = self.bank(
