@@ -255,25 +255,25 @@ def fused_target_read(
 
 
 def _solve_spd(gram: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
-    """Solve batched strictly-SPD ridge systems `(N, C, C) x = (N, C, 1)` without error sync."""
-    c = gram.size(-1)
-    if c == 1:
-        return (rhs / gram).squeeze(-1)
-    if c == 2:
-        a = gram[:, 0, 0]
-        b12 = gram[:, 0, 1]
-        d = gram[:, 1, 1]
+    """Solve batched strictly-SPD ridge systems `(N, P, P) X = (N, P, M)` without error sync."""
+    p = gram.size(-1)
+    if p == 1:
+        return rhs / gram
+    if p == 2:
+        a = gram[:, 0:1, 0:1]
+        b12 = gram[:, 0:1, 1:2]
+        d = gram[:, 1:2, 1:2]
         det = (a * d - b12 * b12).clamp_min(1e-12)
-        r0 = rhs[:, 0, 0]
-        r1 = rhs[:, 1, 0]
-        return torch.stack(
-            ((d * r0 - b12 * r1) / det, (a * r1 - b12 * r0) / det), dim=-1
+        r0 = rhs[:, 0:1, :]
+        r1 = rhs[:, 1:2, :]
+        return torch.cat(
+            ((d * r0 - b12 * r1) / det, (a * r1 - b12 * r0) / det), dim=1
         )
-    return torch.linalg.solve_ex(gram, rhs, check_errors=False)[0].squeeze(-1)
+    return torch.linalg.solve_ex(gram, rhs, check_errors=False)[0]
 
 
 class FourierInnovationRidge(nn.Module):
-    """Multi-scale closed-form multivariate ridge on calendar-harmonic innovations."""
+    """Multi-scale closed-form nonlinear + lagged ridge on calendar-harmonic innovations."""
 
     def __init__(
         self,
@@ -293,6 +293,7 @@ class FourierInnovationRidge(nn.Module):
                 2.0,
                 3.0,
                 4.0,
+                5.0,
                 6.0,
                 7.0,
                 8.0,
@@ -301,17 +302,23 @@ class FourierInnovationRidge(nn.Module):
                 24.0,
                 48.0,
                 56.0,
+                60.0,
                 84.0,
                 96.0,
+                144.0,
                 168.0,
+                288.0,
                 336.0,
                 365.0,
                 672.0,
             ]
         )
+        self.register_buffer("periods", periods, persistent=False)
         self.register_buffer("omega", 2.0 * math.pi / periods)
-        reg = torch.full((2 * len(periods) + 1,), harmonic_lambda, dtype=torch.float32)
+        # Basis: [1, linear_trend, cos(omega*t), sin(omega*t)].
+        reg = torch.full((2 * len(periods) + 2,), harmonic_lambda, dtype=torch.float32)
         reg[0] = 1e-4
+        reg[1] = 1e-3
         self.register_buffer("harmonic_reg", reg, persistent=False)
         self.windows = tuple(int(w) for w in windows)
         self.harmonic_lambda = harmonic_lambda
@@ -323,10 +330,10 @@ class FourierInnovationRidge(nn.Module):
         self.register_buffer("_pair_i", torch.tensor(pair_i, dtype=torch.long), persistent=False)
         self.register_buffer("_pair_j", torch.tensor(pair_j, dtype=torch.long), persistent=False)
         self._plan_cache: dict[tuple[int, torch.device], tuple] = {}
-        # Per scale: (delta, r2, resid_std, oos_r2).
+        # Per scale: (delta, r2, resid_std, oos_r2, log_lev, log_ny).
         # Per pair: (|delta_i - delta_j|, 1 - cos(beta_i, beta_j)).
         # Global: has_fut.
-        self.num_features = 4 * n_scales + 2 * len(pair_i) + 1
+        self.num_features = 6 * n_scales + 2 * len(pair_i) + 1
         # Bias-free MLP masked by future observation keeps NaN-padded futures
         # strictly identical to past-only inputs (0 -> 0).
         hidden = 64
@@ -337,6 +344,54 @@ class FourierInnovationRidge(nn.Module):
         )
         nn.init.normal_(self.proj[-1].weight, std=0.01)
 
+    def _build_harmonic_basis(
+        self, th: torch.Tensor, tf: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        """Build adaptive `[1, linear_trend, active_cos, active_sin]` basis masked by history span."""
+        b, w = th.shape
+        uniform_t = b == 1 or (th.stride(0) == 0 and tf.stride(0) == 0)
+        th_u = th[:1] if uniform_t else th
+        tf_u = tf[:1] if uniform_t else tf
+        t_all = torch.cat((th_u, tf_u), dim=1)  # (bt, W + H)
+
+        t_min = th_u.amin(dim=1, keepdim=True)
+        t_max = th_u.amax(dim=1, keepdim=True)
+        hist_span = (t_max - t_min).clamp_min(1.0)
+        t_mid = 0.5 * (t_min + t_max)
+        # Only activate the linear trend term once enough span exists to avoid small-n blowup.
+        trend_active = (hist_span >= 11.0).float()
+        t_lin = ((t_all - t_mid) / (0.5 * hist_span)) * trend_active  # (bt, W + H)
+
+        # Mask out periods longer than 0.75 * hist_span so short contexts never overfit/extrapolate long cycles.
+        active_p = (self.periods.float().view(1, 1, -1) <= 0.75 * hist_span[..., None]).float()
+        ang = t_all[..., None] * self.omega.float()
+        phi = torch.cat(
+            (
+                torch.ones_like(t_all[..., None]),
+                t_lin[..., None],
+                ang.cos() * active_p,
+                ang.sin() * active_p,
+            ),
+            dim=-1,
+        )
+        return phi[:, :w], phi[:, w:], uniform_t
+
+    def _solve_harmonic_theta(
+        self,
+        gram_sum: torch.Tensor,
+        rhs_sum: torch.Tensor,
+        n_obs: torch.Tensor,
+    ) -> torch.Tensor:
+        """Solve batched `(gram_sum / n_obs + reg) theta = rhs_sum / n_obs` via Cholesky."""
+        b, k, d, _ = gram_sum.shape
+        reg = self.harmonic_reg.to(device=gram_sum.device, dtype=torch.float32)
+        n_c = n_obs.clamp_min(1.0)
+        gram = gram_sum / n_c[..., None]
+        gram.diagonal(dim1=-2, dim2=-1).add_(reg)
+        rhs = (rhs_sum / n_c).reshape(b * k, d, 1)
+        chol = torch.linalg.cholesky_ex(gram.reshape(b * k, d, d), check_errors=False)[0]
+        return torch.cholesky_solve(rhs, chol).squeeze(-1).view(b, k, d)
+
     def _harmonic_baselines(
         self,
         xh: torch.Tensor,
@@ -345,32 +400,31 @@ class FourierInnovationRidge(nn.Module):
         tf: torch.Tensor,
         *,
         need_fut_target: bool = True,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return_gram: bool = False,
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool]]
+    ):
         b, k, w = xh.shape
         h = tf.size(1)
-        uniform_t = b == 1 or (th.stride(0) == 0 and tf.stride(0) == 0)
-        t_all = (
-            torch.cat((th[:1], tf[:1]), dim=1)
-            if uniform_t
-            else torch.cat((th, tf), dim=1)
-        )
-        ang = t_all[..., None] * self.omega.float()
-        phi = torch.cat(
-            (torch.ones_like(t_all[..., None]), ang.cos(), ang.sin()), dim=-1
-        )
-        phi_h, phi_f = phi[:, :w], phi[:, w:]
-        d = phi.size(-1)
+        phi_h, phi_f, uniform_t = self._build_harmonic_basis(th, tf)
+        d = phi_h.size(-1)
         reg = self.harmonic_reg.to(device=xh.device, dtype=torch.float32)
 
         oh_f = oh.float()
         xv = xh * oh_f
-        n_obs = oh_f.sum(dim=2, keepdim=True).clamp_min(1.0)
+        n_obs = oh_f.sum(dim=2, keepdim=True)  # (B, K, 1)
         if uniform_t:
-            rhs_all = (xv.reshape(b * k, w) @ phi_h[0]).view(b, k, d) / n_obs
+            rhs_sum = (xv.reshape(b * k, w) @ phi_h[0]).view(b, k, d)
         else:
-            rhs_all = torch.bmm(xv, phi_h) / n_obs
+            rhs_sum = torch.bmm(xv, phi_h)
 
         theta_all = torch.empty((b, k, d), device=xh.device, dtype=torch.float32)
+        gram_sum_all = (
+            torch.empty((b, k, d, d), device=xh.device, dtype=torch.float32)
+            if return_gram
+            else None
+        )
         ph_exp = phi_h.expand(b, w, d)
         # Solve channel-wise SPD harmonic ridge via Cholesky in bounded chunks.
         chunk = max(1, 64 // max(k, 1))
@@ -380,11 +434,14 @@ class FourierInnovationRidge(nn.Module):
             bk = bs * k
             ph = ph_exp[start:stop, None].expand(bs, k, w, d).reshape(bk, w, d)
             ow = oh_f[start:stop].reshape(bk, w)
-            no = n_obs[start:stop].reshape(bk, 1, 1)
-            gram = torch.bmm((ph * ow[..., None]).transpose(1, 2), ph) / no
+            no = n_obs[start:stop].clamp_min(1.0).reshape(bk, 1, 1)
+            gram_s = torch.bmm((ph * ow[..., None]).transpose(1, 2), ph)
+            if gram_sum_all is not None:
+                gram_sum_all[start:stop] = gram_s.view(bs, k, d, d)
+            gram = gram_s / no
             gram.diagonal(dim1=-2, dim2=-1).add_(reg)
             chol = torch.linalg.cholesky_ex(gram, check_errors=False)[0]
-            rhs = rhs_all[start:stop].reshape(bk, d, 1)
+            rhs = (rhs_sum[start:stop] / n_obs[start:stop].clamp_min(1.0)).reshape(bk, d, 1)
             theta_all[start:stop] = (
                 torch.cholesky_solve(rhs, chol).squeeze(-1).view(bs, k, d)
             )
@@ -397,7 +454,81 @@ class FourierInnovationRidge(nn.Module):
         else:
             base_h = torch.bmm(theta_all, phi_h.transpose(1, 2))
             base_f = torch.bmm(theta_f, phi_f.transpose(1, 2))
+        if return_gram:
+            assert gram_sum_all is not None
+            return base_h, base_f, (phi_h, gram_sum_all, rhs_sum, n_obs, uniform_t)
         return base_h, base_f
+
+    @staticmethod
+    def _expand_features(
+        dh_x: torch.Tensor,
+        oh_x: torch.Tensor,
+        df_x: torch.Tensor,
+        of_x: torch.Tensor,
+        th: torch.Tensor,
+        tf: torch.Tensor,
+        usable_c: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Expand each usable covariate into `(x[t], |x[t]|, x[t-1], x[t-2])` with query-permutation invariance."""
+        b, w, c = dh_x.shape
+        h = df_x.size(1)
+        uc = usable_c[:, None, :]  # (B, 1, C)
+        oh_u = oh_x & uc
+        of_u = of_x & uc
+        dh_u = dh_x * oh_u.float()
+        df_u = df_x * of_u.float()
+
+        # Sort future queries chronologically so lag-1/lag-2 are invariant to query permutation.
+        order = tf.argsort(dim=1, stable=True)
+        inv_order = order.argsort(dim=1)
+        order_c = order.unsqueeze(-1).expand(-1, -1, c)
+        inv_c = inv_order.unsqueeze(-1).expand(-1, -1, c)
+
+        tf_s = tf.gather(1, order)
+        df_s = df_u.gather(1, order_c)
+        of_s = of_u.gather(1, order_c)
+
+        x_seq = torch.cat((dh_u, df_s), dim=1)  # (B, W + H, C)
+        o_seq = torch.cat((oh_u, of_s), dim=1)
+        t_seq = torch.cat((th, tf_s), dim=1)  # (B, W + H)
+        total = w + h
+        # Only cross the history->future boundary for genuinely future queries (t_q > t_hist_max).
+        t_hist_end = th[:, -1:]
+        is_future = torch.arange(total, device=dh_x.device).view(1, -1) >= w
+
+        def causal_lag(lag: int) -> tuple[torch.Tensor, torch.Tensor]:
+            if total <= lag:
+                z = torch.zeros_like(x_seq)
+                return z, torch.zeros_like(o_seq)
+            dt = t_seq[:, lag:] - t_seq[:, :-lag]
+            # Valid lag: strictly positive gap within 2.5*lag steps; never bridge past interleaved queries.
+            step_ok = (dt > 0.0) & (dt <= 2.5 * lag)
+            fut_ok = (~is_future[:, lag:]) | (t_seq[:, lag:] > t_hist_end)
+            ok = F.pad(step_ok & fut_ok, (lag, 0), value=False)
+            x_l = F.pad(x_seq[:, :-lag], (0, 0, lag, 0))
+            o_l = F.pad(o_seq[:, :-lag], (0, 0, lag, 0), value=False) & ok.unsqueeze(-1)
+            return x_l * o_l.float(), o_l
+
+        x_l1, o_l1 = causal_lag(1)
+        x_l2, o_l2 = causal_lag(2)
+
+        def unsort_fut(seq_x: torch.Tensor, seq_o: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            return (
+                seq_x[:, :w],
+                seq_o[:, :w],
+                seq_x[:, w:].gather(1, inv_c),
+                seq_o[:, w:].gather(1, inv_c),
+            )
+
+        xh1, oh1, xf1, of1 = unsort_fut(x_l1, o_l1)
+        xh2, oh2, xf2, of2 = unsort_fut(x_l2, o_l2)
+
+        # Pack 4 features per covariate: [x, |x|, lag1, lag2] -> (B, W/H, 4*C).
+        xh_exp = torch.stack((dh_u, dh_u.abs(), xh1, xh2), dim=-1).reshape(b, w, 4 * c)
+        oh_exp = torch.stack((oh_u, oh_u, oh1, oh2), dim=-1).reshape(b, w, 4 * c)
+        xf_exp = torch.stack((df_u, df_u.abs(), xf1, xf2), dim=-1).reshape(b, h, 4 * c)
+        of_exp = torch.stack((of_u, of_u, of1, of2), dim=-1).reshape(b, h, 4 * c)
+        return xh_exp, oh_exp, xf_exp, of_exp
 
     @staticmethod
     def _slice_stats_flat(
@@ -406,26 +537,26 @@ class FourierInnovationRidge(nn.Module):
         x_s: torch.Tensor,
         wx_s: torch.Tensor,
     ) -> torch.Tensor:
-        """Pack exact additive sufficient statistics of one slice into `(B, 3 + 2C + 3C^2)`.
+        """Pack exact additive sufficient statistics of one slice into `(B, 3 + 2P + 3P^2)`.
 
         Because `wx_s` is binary `{0, 1}`, `n_x = diag(W_x^T W_x)` and `s_x = diag(W_x^T X)`
         follow directly from the single Gram matmul without extra reductions.
         """
-        b, _, c = x_s.shape
-        cc = c * c
+        b, _, p_dim = x_s.shape
+        pp = p_dim * p_dim
         a_mat = torch.cat((x_s, wx_s), dim=-1)
         b_mat = torch.cat((x_s, wx_s, y_s.unsqueeze(-1)), dim=-1)
-        p = torch.bmm(a_mat.transpose(1, 2), b_mat)  # (B, 2C, 2C + 1)
+        p = torch.bmm(a_mat.transpose(1, 2), b_mat)  # (B, 2P, 2P + 1)
         return torch.cat(
             (
                 wy_s.sum(dim=1, keepdim=True),
                 y_s.sum(dim=1, keepdim=True),
                 y_s.square().sum(dim=1, keepdim=True),
-                p[:, :c, 2 * c],  # s_xy
-                p[:, c:, 2 * c],  # s_wy
-                p[:, :c, :c].reshape(b, cc),  # s_xx
-                p[:, c:, :c].reshape(b, cc),  # s_wx
-                p[:, c:, c : 2 * c].reshape(b, cc),  # s_ww
+                p[:, :p_dim, 2 * p_dim],  # s_xy
+                p[:, p_dim:, 2 * p_dim],  # s_wy
+                p[:, :p_dim, :p_dim].reshape(b, pp),  # s_xx
+                p[:, p_dim:, :p_dim].reshape(b, pp),  # s_wx
+                p[:, p_dim:, p_dim : 2 * p_dim].reshape(b, pp),  # s_ww
             ),
             dim=-1,
         )
@@ -433,7 +564,7 @@ class FourierInnovationRidge(nn.Module):
     def _unpack_systems(
         self,
         flat: torch.Tensor,
-        c: int,
+        p_dim: int,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -442,18 +573,19 @@ class FourierInnovationRidge(nn.Module):
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
+        torch.Tensor,
     ]:
-        """Reconstruct batched centered ridge `(gram, rhs, dy_mean, dx_mean, var_y, has_hist, n_y)`."""
-        cc = c * c
+        """Reconstruct batched centered scale-normalized ridge `(gram, rhs, dy_mean, dx_mean, var_y, has_hist, n_y, reg_diag)`."""
+        pp = p_dim * p_dim
         n_y = flat[:, 0:1]
         s_y = flat[:, 1:2]
         s_yy = flat[:, 2:3]
-        s_xy = flat[:, 3 : 3 + c]
-        s_wy = flat[:, 3 + c : 3 + 2 * c]
-        off = 3 + 2 * c
-        s_xx = flat[:, off : off + cc].view(-1, c, c)
-        s_wx = flat[:, off + cc : off + 2 * cc].view(-1, c, c)
-        s_ww = flat[:, off + 2 * cc : off + 3 * cc].view(-1, c, c)
+        s_xy = flat[:, 3 : 3 + p_dim]
+        s_wy = flat[:, 3 + p_dim : 3 + 2 * p_dim]
+        off = 3 + 2 * p_dim
+        s_xx = flat[:, off : off + pp].view(-1, p_dim, p_dim)
+        s_wx = flat[:, off + pp : off + 2 * pp].view(-1, p_dim, p_dim)
+        s_ww = flat[:, off + 2 * pp : off + 3 * pp].view(-1, p_dim, p_dim)
 
         n_x = s_ww.diagonal(dim1=-2, dim2=-1)
         s_x = s_wx.diagonal(dim1=-2, dim2=-1)
@@ -468,8 +600,11 @@ class FourierInnovationRidge(nn.Module):
         gram = (
             s_xx - xm_i * s_wx - xm_j * s_wx.transpose(1, 2) + (xm_i * xm_j) * s_ww
         ) / denom.unsqueeze(-1)
-        gram.diagonal(dim1=-2, dim2=-1).add_(self.ridge_lambda)
-        return gram, rhs, dy_mean, dx_mean, var_y, n_x > 0, n_y
+        # Scale-normalized diagonal ridge prevents over-shrinking low-variance seasonal/rare innovations.
+        diag_g = gram.diagonal(dim1=-2, dim2=-1)
+        reg_diag = self.ridge_lambda * diag_g.clamp_min(1e-3)
+        diag_g.add_(reg_diag)
+        return gram, rhs, dy_mean, dx_mean, var_y, n_x > 0, n_y, reg_diag
 
     @staticmethod
     def _eval_oos(
@@ -531,21 +666,32 @@ class FourierInnovationRidge(nn.Module):
             val_len, tr_len = 0, w
             flat = full_flat
 
-        gram, rhs, dy_mean, dx_mean, var_y, has_hist, n_y = self._unpack_systems(flat, c)
+        gram, rhs, dy_mean, dx_mean, var_y, has_hist, n_y, reg_diag = self._unpack_systems(
+            flat, c
+        )
         usable_all = has_hist & has_fut_any.repeat(flat.size(0) // b, 1)
-        betas = _solve_spd(gram, rhs) * usable_all.float()
+        betas = _solve_spd(gram, rhs).squeeze(-1) * usable_all.float()
 
         beta = betas[:b]
         usable = usable_all[:b]
         rhs_f = rhs[:b].squeeze(-1)
         vy_f = var_y[:b]
+        ny_f = n_y[:b]
+        reg_f = reg_diag[:b]
         var_res = (
             vy_f
             - (beta * rhs_f).sum(dim=-1, keepdim=True)
-            - self.ridge_lambda * beta.square().sum(dim=-1, keepdim=True)
+            - (reg_f * beta.square()).sum(dim=-1, keepdim=True)
         ).clamp_min(0.0)
-        r2 = (1.0 - var_res / vy_f.clamp_min(1e-6)).clamp(0.0, 1.0)
-        resid_std = var_res.sqrt().clamp_max(5.0)
+        valid_r2 = (ny_f >= 2.0) & (vy_f > 1e-6)
+        r2 = torch.where(
+            valid_r2,
+            (1.0 - var_res / vy_f.clamp_min(1e-6)).clamp(0.0, 1.0),
+            torch.zeros_like(vy_f),
+        )
+        resid_std = torch.where(
+            valid_r2, var_res.sqrt().clamp_max(5.0), torch.zeros_like(vy_f)
+        )
 
         if val_len > 0:
             oos_r2 = self._eval_oos(
@@ -653,6 +799,7 @@ class FourierInnovationRidge(nn.Module):
         ):
             b, k, _, _ = x.shape
             c = k - 1
+            p_dim = 4 * c
             h = queries.size(1)
             w_max = min(t_len, max(self.windows))
             th = context[:, -w_max:, 0].float()
@@ -662,28 +809,38 @@ class FourierInnovationRidge(nn.Module):
             xf = x[:, 1:, t_len:, 0].float()
             of = observed[:, 1:, t_len:]
 
-            base_h, base_f_cov = self._harmonic_baselines(
-                xh, oh, th, tf, need_fut_target=False
+            base_h, base_f_cov, (phi_h, gram_h_full, rhs_h_full, n_h_full, uniform_t) = (
+                self._harmonic_baselines(
+                    xh, oh, th, tf, need_fut_target=False, return_gram=True
+                )
             )
             dh = xh - base_h
             df_cov_t = (xf - base_f_cov).transpose(1, 2)  # (B, H, C)
             of_t = of.transpose(1, 2)  # (B, H, C)
 
-            has_fut_any = of.any(dim=-1)
-            global_usable = oh[:, 1:].any(dim=-1) & has_fut_any
-            has_fut = (of_t & global_usable[:, None]).any(dim=-1, keepdim=True)
+            has_fut_any = of.any(dim=-1)  # (B, C)
+            dh_x_exp, oh_x_exp, df_x_exp, of_x_exp = self._expand_features(
+                dh[:, 1:].transpose(1, 2),
+                oh[:, 1:].transpose(1, 2),
+                df_cov_t,
+                of_t,
+                th,
+                tf,
+                has_fut_any,
+            )
+            has_fut_p = of_x_exp.any(dim=1)  # (B, P)
+            global_usable = oh_x_exp.any(dim=1) & has_fut_p
+            has_fut = (of_x_exp & global_usable[:, None, :]).any(dim=-1, keepdim=True)
 
             sorted_cuts, n_u, ind, vl_groups, scale_idx, distinct = self._window_plan(
                 w_max, x.device
             )
 
             y_obs_all = oh[:, 0]
-            x_obs_all = oh[:, 1:].transpose(1, 2) & has_fut_any[:, None, :]
             wy_all = y_obs_all.float()
-            wx_all = (y_obs_all[..., None] & x_obs_all).float()
-            dh_x_all = dh[:, 1:].transpose(1, 2)
+            wx_all = (y_obs_all[..., None] & oh_x_exp).float()
             dy_all = dh[:, 0] * wy_all
-            dx_all = dh_x_all * wx_all
+            dx_all = dh_x_exp * wx_all
 
             # Touch each timestep in [-w_max:0] once, then sum slices via ONE indicator matmul.
             slice_flat = torch.stack(
@@ -703,72 +860,163 @@ class FourierInnovationRidge(nn.Module):
             sys_flat = (ind @ slice_flat.flatten(1)).view(n_sys * b, -1)
 
             # Unpack and solve ALL (full + oos_tr) systems in ONE vectorized pass.
-            gram, rhs, dy_mean, dx_mean, var_y, has_hist, n_y = self._unpack_systems(
-                sys_flat, c
+            gram, rhs, dy_mean, dx_mean, var_y, has_hist, n_y, reg_diag = (
+                self._unpack_systems(sys_flat, p_dim)
             )
-            usable_sys = has_hist & has_fut_any.repeat(n_sys, 1)
-            betas_sys = (_solve_spd(gram, rhs) * usable_sys.float()).view(n_sys, b, c)
-            usable_sys_3d = usable_sys.view(n_sys, b, c)
+            usable_sys = has_hist & has_fut_p.repeat(n_sys, 1)
+            usable_sys_3d = usable_sys.view(n_sys, b, p_dim)
             dy_mean_3d = dy_mean.view(n_sys, b, 1)
-            dx_mean_3d = dx_mean.view(n_sys, b, c)
+            dx_mean_3d = dx_mean.view(n_sys, b, p_dim)
             n_y_3d = n_y.view(n_sys, b, 1)
 
-            # Vectorized full-window metrics and horizon deltas across all unique scales.
-            betas_u = betas_sys[:n_u]  # (n_u, B, C)
-            usable_u = usable_sys_3d[:n_u]  # (n_u, B, C)
-            rhs_u = rhs.view(n_sys, b, c)[:n_u]
+            # Build centered future features for the n_u unique full windows and solve beta + leverage together.
+            usable_u = usable_sys_3d[:n_u]  # (n_u, B, P)
+            fut_mask_u = (of_x_exp.unsqueeze(0) & usable_u.unsqueeze(2)).float()
+            dxf_u = (df_x_exp.unsqueeze(0) - dx_mean_3d[:n_u].unsqueeze(2)) * fut_mask_u
+            dxf_u_flat = dxf_u.reshape(n_u * b, h, p_dim)
+
+            full_rhs = torch.cat((rhs[: n_u * b], dxf_u_flat.transpose(1, 2)), dim=-1)
+            full_sol = _solve_spd(gram[: n_u * b], full_rhs)
+            betas_u = (full_sol[:, :, 0] * usable_sys[: n_u * b].float()).view(n_u, b, p_dim)
+            u_lev = full_sol[:, :, 1:].transpose(1, 2)  # (n_u * B, H, P)
+
+            if n_sys > n_u:
+                betas_tr = (
+                    _solve_spd(gram[n_u * b :], rhs[n_u * b :]).squeeze(-1)
+                    * usable_sys[n_u * b :].float()
+                ).view(n_sys - n_u, b, p_dim)
+                betas_sys = torch.cat((betas_u, betas_tr), dim=0)
+            else:
+                betas_sys = betas_u
+
+            rhs_u = rhs.view(n_sys, b, p_dim)[:n_u]
             vy_u = var_y.view(n_sys, b, 1)[:n_u]
+            ny_u = n_y_3d[:n_u]
+            reg_u = reg_diag.view(n_sys, b, p_dim)[:n_u]
             var_res_u = (
                 vy_u
                 - (betas_u * rhs_u).sum(dim=-1, keepdim=True)
-                - self.ridge_lambda * betas_u.square().sum(dim=-1, keepdim=True)
+                - (reg_u * betas_u.square()).sum(dim=-1, keepdim=True)
             ).clamp_min(0.0)
-            r2_u = (1.0 - var_res_u / vy_u.clamp_min(1e-6)).clamp(0.0, 1.0)
-            resid_u = var_res_u.sqrt().clamp_max(5.0)
+            valid_r2_u = (ny_u >= 2.0) & (vy_u > 1e-6)
+            r2_u = torch.where(
+                valid_r2_u,
+                (1.0 - var_res_u / vy_u.clamp_min(1e-6)).clamp(0.0, 1.0),
+                torch.zeros_like(vy_u),
+            )
+            resid_u = torch.where(
+                valid_r2_u, var_res_u.sqrt().clamp_max(5.0), torch.zeros_like(vy_u)
+            )
+            log_ny_u = torch.log1p(ny_u) / 8.0
 
-            fut_mask_u = (of_t.unsqueeze(0) & usable_u.unsqueeze(2)).float()
-            dxf_u = (df_cov_t.unsqueeze(0) - dx_mean_3d[:n_u].unsqueeze(2)) * fut_mask_u
             deltas_u = (
-                torch.bmm(dxf_u.reshape(n_u * b, h, c), betas_u.reshape(n_u * b, c, 1))
+                torch.bmm(dxf_u_flat, betas_u.reshape(n_u * b, p_dim, 1))
                 .view(n_u, b, h, 1)
                 .clamp(-10.0, 10.0)
             )
+            lev_u = (
+                (dxf_u_flat * u_lev).sum(dim=-1, keepdim=True).clamp_min(0.0)
+                / ny_u.reshape(n_u * b, 1, 1).clamp_min(1.0)
+            ).view(n_u, b, h, 1)
+            log_lev_u = torch.log1p(lev_u).clamp_max(5.0)
 
-            # Group OOS validation by unique val_len so shared tails (e.g. 256 & 2048 -> 64) run together.
+            # Leak-free OOS validation grouped by unique val_len: subtract the validation tail
+            # from the harmonic Gram/RHS so the baseline never peeks at the OOS tail.
             oos_u = torch.zeros((n_u, b, 1), device=x.device, dtype=torch.float32)
+            d_basis = phi_h.size(-1)
+            ph_exp = phi_h.expand(b, w_max, d_basis)
             for vl, u_ids, s_ids in vl_groups:
                 m = u_ids.size(0)
+                oh_v = oh[:, :, -vl:].float()
+                xv_v = xh[:, :, -vl:] * oh_v
+                ph_v = ph_exp[:, -vl:]
+                if uniform_t:
+                    rhs_v = (xv_v.reshape(b * k, vl) @ phi_h[0, -vl:]).view(b, k, d_basis)
+                else:
+                    rhs_v = torch.bmm(xv_v, ph_v)
+                ph_vk = ph_v[:, None].expand(b, k, vl, d_basis).reshape(b * k, vl, d_basis)
+                gram_v = torch.bmm(
+                    (ph_vk * oh_v.reshape(b * k, vl, 1)).transpose(1, 2), ph_vk
+                ).view(b, k, d_basis, d_basis)
+                n_v = oh_v.sum(dim=2, keepdim=True)
+                theta_tr = self._solve_harmonic_theta(
+                    gram_h_full - gram_v,
+                    rhs_h_full - rhs_v,
+                    (n_h_full - n_v).clamp_min(1.0),
+                )
+                if uniform_t:
+                    base_val_clean = (
+                        theta_tr.reshape(b * k, d_basis) @ phi_h[0, -vl:].T
+                    ).view(b, k, vl)
+                else:
+                    base_val_clean = torch.bmm(theta_tr, ph_v.transpose(1, 2))
+                dh_val_clean = xh[:, :, -vl:] - base_val_clean
+                # Recompute lag features for the validation tail using pre-tail history context.
+                ctx_lag = min(2, w_max - vl)
+                if ctx_lag > 0:
+                    dh_x_cat = torch.cat(
+                        (
+                            dh[:, 1:, w_max - vl - ctx_lag : w_max - vl].transpose(1, 2),
+                            dh_val_clean[:, 1:].transpose(1, 2),
+                        ),
+                        dim=1,
+                    )
+                    oh_x_cat = oh[:, 1:, w_max - vl - ctx_lag :].transpose(1, 2)
+                    t_cat = th[:, w_max - vl - ctx_lag :]
+                    _, _, dh_x_val_exp, _ = self._expand_features(
+                        dh_x_cat[:, :ctx_lag],
+                        oh_x_cat[:, :ctx_lag],
+                        dh_x_cat[:, ctx_lag:],
+                        oh_x_cat[:, ctx_lag:],
+                        t_cat[:, :ctx_lag],
+                        t_cat[:, ctx_lag:],
+                        has_fut_any,
+                    )
+                else:
+                    dh_x_val_exp = dh_x_exp[:, -vl:]
+
                 oos_batch = self._eval_oos(
-                    dh[:, 0, -vl:].repeat(m, 1),
-                    dh_x_all[:, -vl:].repeat(m, 1, 1),
+                    dh_val_clean[:, 0].repeat(m, 1),
+                    dh_x_val_exp.repeat(m, 1, 1),
                     wy_all[:, -vl:].repeat(m, 1),
                     wx_all[:, -vl:].repeat(m, 1, 1),
                     n_y_3d.index_select(0, s_ids).reshape(m * b, 1),
                     dy_mean_3d.index_select(0, s_ids).reshape(m * b, 1),
-                    dx_mean_3d.index_select(0, s_ids).reshape(m * b, c),
+                    dx_mean_3d.index_select(0, s_ids).reshape(m * b, p_dim),
                     (
                         usable_u.index_select(0, u_ids)
                         & usable_sys_3d.index_select(0, s_ids)
-                    ).reshape(m * b, c),
-                    betas_sys.index_select(0, s_ids).reshape(m * b, c),
+                    ).reshape(m * b, p_dim),
+                    betas_sys.index_select(0, s_ids).reshape(m * b, p_dim),
                 ).view(m, b, 1)
                 oos_u.index_copy_(0, u_ids, oos_batch)
 
-            scale_scalars_u = torch.cat((r2_u, resid_u, oos_u), dim=-1)  # (n_u, B, 3)
+            scale_scalars_u = torch.cat((r2_u, resid_u, oos_u, log_ny_u), dim=-1)  # (n_u, B, 4)
             if scale_idx is None:
-                deltas, betas, scale_scalars = deltas_u, betas_u, scale_scalars_u
+                deltas, log_levs, betas, scale_scalars = (
+                    deltas_u,
+                    log_lev_u,
+                    betas_u,
+                    scale_scalars_u,
+                )
             else:
                 deltas = deltas_u.index_select(0, scale_idx)
+                log_levs = log_lev_u.index_select(0, scale_idx)
                 betas = betas_u.index_select(0, scale_idx)
                 scale_scalars = scale_scalars_u.index_select(0, scale_idx)
 
             n_scales = len(self.windows)
             scale_feats = (
                 torch.cat(
-                    (deltas, scale_scalars.unsqueeze(2).expand(-1, -1, h, -1)), dim=-1
+                    (
+                        deltas,
+                        scale_scalars.unsqueeze(2).expand(-1, -1, h, -1),
+                        log_levs,
+                    ),
+                    dim=-1,
                 )
                 .permute(1, 2, 0, 3)
-                .reshape(b, h, 4 * n_scales)
+                .reshape(b, h, 6 * n_scales)
             )
 
             parts = [scale_feats]

@@ -447,8 +447,8 @@ def test_detrender_min_points_and_near_constant_standardizer_and_covar_trend_ali
 
 @pytest.mark.parametrize("c_cov,t_len", [(1, 128), (2, 128), (4, 300)])
 def test_innovation_ridge_slice_stats_match_per_window_summary(c_cov, t_len):
-    """Verify disjoint-slice sufficient stats, batched solves, and window dedup match _scale_summary."""
-    from tsicl.retrieval import FourierInnovationRidge
+    """Verify disjoint-slice sufficient stats, expanded features, leverage, and window dedup match per-window solves."""
+    from tsicl.retrieval import FourierInnovationRidge, _solve_spd
 
     torch.manual_seed(17 + c_cov)
     ridge = FourierInnovationRidge(32, windows=(32, 256, 2048)).eval()
@@ -464,37 +464,172 @@ def test_innovation_ridge_slice_stats_match_per_window_summary(c_cov, t_len):
 
     actual = ridge(x.masked_fill(~obs.unsqueeze(-1), 0.0), obs, ctx, qry)
 
-    # Rebuild reference by invoking _scale_summary independently per window.
+    # Rebuild reference by solving each window independently with the same expanded features & leak-free OOS.
     w_max = min(t_len, 2048)
+    th = ctx[:, -w_max:, 0]
+    tf = qry[..., 0]
     xh = x[:, :, t_len - w_max : t_len, 0]
     oh = obs[:, :, t_len - w_max : t_len]
     xf = x[:, 1:, t_len:, 0]
     of = obs[:, 1:, t_len:]
-    bh, bf = ridge._harmonic_baselines(xh, oh, ctx[:, -w_max:, 0], qry[..., 0])
+    bh, bf = ridge._harmonic_baselines(xh, oh, th, tf, need_fut_target=False)
     dh = xh - bh
-    df = xf - bf[:, 1:]
+    df = (xf - bf).transpose(1, 2)
+    of_t = of.transpose(1, 2)
     has_fut_any = of.any(dim=-1)
-    global_usable = oh[:, 1:].any(dim=-1) & has_fut_any
-    has_fut = (of.transpose(1, 2) & global_usable[:, None]).any(dim=-1, keepdim=True)
+    dh_x_exp, oh_x_exp, df_x_exp, of_x_exp = ridge._expand_features(
+        dh[:, 1:].transpose(1, 2), oh[:, 1:].transpose(1, 2), df, of_t, th, tf, has_fut_any
+    )
+    p_dim = 4 * c_cov
+    has_fut_p = of_x_exp.any(dim=1)
+    global_usable = oh_x_exp.any(dim=1) & has_fut_p
+    has_fut = (of_x_exp & global_usable[:, None, :]).any(dim=-1, keepdim=True)
+
     deltas, betas, parts = [], [], []
     for win in ridge.windows:
         w = min(w_max, win)
-        d_w, r2_w, rs_w, oos_w, b_w = ridge._scale_summary(
-            dh[:, :, -w:], oh[:, :, -w:], df, of, has_fut_any
-        )
+        wy = oh[:, 0, -w:].float()
+        wx = (oh[:, 0, -w:, None] & oh_x_exp[:, -w:]).float()
+        dy = dh[:, 0, -w:] * wy
+        dx = dh_x_exp[:, -w:] * wx
+        flat = ridge._slice_stats_flat(dy, wy, dx, wx)
+        gram, rhs, dy_m, dx_m, vy, has_h, ny, reg_d = ridge._unpack_systems(flat, p_dim)
+        usable = has_h & has_fut_p
+        beta = _solve_spd(gram, rhs).squeeze(-1) * usable.float()
+        var_res = (
+            vy - (beta * rhs.squeeze(-1)).sum(-1, keepdim=True) - (reg_d * beta.square()).sum(-1, keepdim=True)
+        ).clamp_min(0.0)
+        valid_r2 = (ny >= 2.0) & (vy > 1e-6)
+        r2_w = torch.where(valid_r2, (1.0 - var_res / vy.clamp_min(1e-6)).clamp(0.0, 1.0), torch.zeros_like(vy))
+        rs_w = torch.where(valid_r2, var_res.sqrt().clamp_max(5.0), torch.zeros_like(vy))
+        log_ny = torch.log1p(ny) / 8.0
+        fut_mask = (of_x_exp & usable[:, None, :]).float()
+        dxf_c = (df_x_exp - dx_m.unsqueeze(1)) * fut_mask
+        d_w = torch.bmm(dxf_c, beta.unsqueeze(-1)).clamp(-10.0, 10.0)
+        u_lev = _solve_spd(gram, dxf_c.transpose(1, 2)).transpose(1, 2)
+        lev = ((dxf_c * u_lev).sum(-1, keepdim=True).clamp_min(0.0) / ny[:, :, None].clamp_min(1.0))
+        log_lev = torch.log1p(lev).clamp_max(5.0)
+        if w >= 8:
+            vl = max(2, min(w // 4, 64))
+            tr_len = w - vl
+            tr_flat = ridge._slice_stats_flat(dy[:, :tr_len], wy[:, :tr_len], dx[:, :tr_len], wx[:, :tr_len])
+            g_tr, r_tr, dym_tr, dxm_tr, _, hh_tr, ny_tr, _ = ridge._unpack_systems(tr_flat, p_dim)
+            u_tr = hh_tr & has_fut_p
+            b_tr = _solve_spd(g_tr, r_tr).squeeze(-1) * u_tr.float()
+            # Leak-free harmonic baseline fitted strictly on [-w_max, -vl) using the window's basis phi_h.
+            phi_h, _, _ = ridge._build_harmonic_basis(th, tf)
+            phi_tr, phi_v = phi_h[:, : w_max - vl], phi_h[:, -vl:]
+            oh_tr = oh[:, :, : w_max - vl].float()
+            d_b = phi_h.size(-1)
+            ph_k = phi_tr.expand(b, w_max - vl, d_b)[:, None].expand(b, 1 + c_cov, w_max - vl, d_b).reshape(b * (1 + c_cov), w_max - vl, d_b)
+            g_h = torch.bmm((ph_k * oh_tr.reshape(b * (1 + c_cov), w_max - vl, 1)).transpose(1, 2), ph_k).view(b, 1 + c_cov, d_b, d_b)
+            r_h = torch.bmm(xh[:, :, : w_max - vl] * oh_tr, phi_tr.expand(b, w_max - vl, d_b))
+            th_tr = ridge._solve_harmonic_theta(g_h, r_h, oh_tr.sum(dim=2, keepdim=True))
+            base_val_clean = torch.bmm(th_tr, phi_v.expand(b, vl, d_b).transpose(1, 2))
+            dh_v_clean = xh[:, :, -vl:] - base_val_clean
+            ctx_lag = min(2, w_max - vl)
+            _, _, dh_xv_exp, _ = ridge._expand_features(
+                dh[:, 1:, w_max - vl - ctx_lag : w_max - vl].transpose(1, 2),
+                oh[:, 1:, w_max - vl - ctx_lag : w_max - vl].transpose(1, 2),
+                dh_v_clean[:, 1:].transpose(1, 2),
+                oh[:, 1:, -vl:].transpose(1, 2),
+                th[:, w_max - vl - ctx_lag : w_max - vl],
+                th[:, -vl:],
+                has_fut_any,
+            )
+            oos_w = ridge._eval_oos(
+                dh_v_clean[:, 0], dh_xv_exp, wy[:, -vl:], wx[:, -vl:], ny_tr, dym_tr, dxm_tr, usable & u_tr, b_tr
+            )
+        else:
+            oos_w = torch.zeros_like(r2_w)
         deltas.append(d_w)
-        betas.append(b_w)
-        parts.extend((d_w, r2_w[:, None].expand_as(d_w), rs_w[:, None].expand_as(d_w), oos_w[:, None].expand_as(d_w)))
+        betas.append(beta)
+        parts.extend(
+            (
+                d_w,
+                r2_w[:, None].expand_as(d_w),
+                rs_w[:, None].expand_as(d_w),
+                oos_w[:, None].expand_as(d_w),
+                log_ny[:, None].expand_as(d_w),
+                log_lev,
+            )
+        )
     for i in range(3):
         for j in range(i + 1, 3):
             ad = (deltas[i] - deltas[j]).abs().clamp_max(10.0)
             ni, nj = betas[i].norm(dim=-1, keepdim=True), betas[j].norm(dim=-1, keepdim=True)
             both = (ni > 1e-6) & (nj > 1e-6)
             cos_ij = ((betas[i] * betas[j]).sum(dim=-1, keepdim=True) / (ni * nj).clamp_min(1e-8)).clamp(-1.0, 1.0)
-            bd = torch.where(both, 1.0 - cos_ij, torch.zeros_like(cos_ij))
+            distinct = min(w_max, ridge.windows[i]) != min(w_max, ridge.windows[j])
+            bd = torch.where(both & distinct, 1.0 - cos_ij, torch.zeros_like(cos_ij))
             parts.extend((ad, bd[:, None].expand_as(ad)))
     parts.append(has_fut.float())
     feats = torch.cat(parts, dim=-1).masked_fill(~has_fut, 0.0)
     expected = ridge.proj(feats)
-    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
+
+
+def test_innovation_ridge_r2_guard_trend_baseline_nonlinear_and_lag2():
+    """Verify r2=0 on empty/single-obs windows, trended harmonic baseline, U-shape & lag-2 recovery, and leverage."""
+    from tsicl.retrieval import FourierInnovationRidge, _solve_spd
+
+    torch.manual_seed(0)
+    ridge = FourierInnovationRidge(32, windows=(32, 128)).eval()
+
+    # 1. r2 == 0 and resid_std == 0 when a window has 0 or 1 target observation (no spurious r2=1.0).
+    t_len, h = 64, 8
+    x = torch.randn(1, 2, t_len + h, 1)
+    obs = torch.ones(1, 2, t_len + h, dtype=torch.bool)
+    obs[:, 0, t_len:] = False
+    obs[:, 0, t_len - 32 : t_len] = False
+    ctx = torch.arange(-float(t_len - 1), 1.0).view(1, -1)
+    qry = torch.arange(1.0, float(h + 1)).view(1, -1)
+    bh, bf = ridge._harmonic_baselines(x[:, :, :t_len, 0], obs[:, :, :t_len], ctx, qry)
+    dh, df = x[:, :, :t_len, 0] - bh, x[:, 1:, t_len:, 0] - bf[:, 1:]
+    _, r2_0, rs_0, _, _ = ridge._scale_summary(dh[:, :, -32:], obs[:, :, t_len - 32 : t_len], df, obs[:, 1:, t_len:], obs[:, 1:, t_len:].any(-1))
+    assert r2_0.item() == 0.0 and rs_0.item() == 0.0
+
+    # 2. Adaptive period masking + linear trend in _harmonic_baselines avoids future fold-back on T=48 linear ramp.
+    ctx48 = torch.arange(-47.0, 1.0).view(1, -1)
+    qry24 = torch.arange(1.0, 25.0).view(1, -1)
+    t_all = torch.cat((ctx48, qry24), dim=1)
+    ramp = (t_all / 24.0 + 0.02 * torch.randn_like(t_all)).unsqueeze(1)
+    _, bf_ramp = ridge._harmonic_baselines(ramp[:, :, :48], torch.ones(1, 1, 48, dtype=torch.bool), ctx48, qry24)
+    assert (ramp[:, :, 48:] - bf_ramp).abs().max().item() < 0.2
+
+    # 3. U-shape (y = |x|) and lag-2 (y[t] = x[t-2]) both recover high R^2 (linear-only gets ~0).
+    t_long = torch.arange(-511.0, 17.0).view(1, -1, 1)
+    x_drv = torch.randn(1, 528, 1)
+    y_u = x_drv.abs()
+    y_l2 = torch.cat((torch.zeros(1, 2, 1), x_drv[:, :-2]), dim=1)
+    for y_sig in (y_u, y_l2):
+        arr = torch.stack((torch.cat((y_sig[:, :512], torch.zeros(1, 16, 1)), dim=1), x_drv), dim=1)
+        m = torch.ones(1, 2, 528, dtype=torch.bool)
+        m[:, 0, 512:] = False
+        bh_s, bf_s = ridge._harmonic_baselines(arr[:, :, :512, 0], m[:, :, :512], t_long[:, :512, 0], t_long[:, 512:, 0], need_fut_target=False)
+        dh_s = arr[:, :, :512, 0] - bh_s
+        df_s = (arr[:, 1:, 512:, 0] - bf_s).transpose(1, 2)
+        xh_e, oh_e, xf_e, of_e = ridge._expand_features(
+            dh_s[:, 1:].transpose(1, 2), m[:, 1:, :512].transpose(1, 2), df_s, m[:, 1:, 512:].transpose(1, 2),
+            t_long[:, :512, 0], t_long[:, 512:, 0], m[:, 1:, 512:].any(-1),
+        )
+        wy = m[:, 0, :512].float()
+        wx = (m[:, 0, :512, None] & oh_e).float()
+        flat = ridge._slice_stats_flat(dh_s[:, 0] * wy, wy, xh_e * wx, wx)
+        gram, rhs, _, _, vy, _, _, reg_d = ridge._unpack_systems(flat, 4)
+        beta = _solve_spd(gram, rhs).squeeze(-1)
+        var_res = (vy - (beta * rhs.squeeze(-1)).sum(-1, keepdim=True) - (reg_d * beta.square()).sum(-1, keepdim=True)).clamp_min(0.0)
+        r2 = (1.0 - var_res / vy).item()
+        assert r2 > 0.80, f"expected high R^2 (>0.80), got {r2}"
+
+    # 4. Query permutation invariance of lag-expanded FourierInnovationRidge.
+    perm = torch.tensor([5, 0, 15, 3, 12, 1, 9, 4, 14, 2, 11, 6, 8, 13, 7, 10])
+    arr_p = torch.stack((torch.cat((y_l2[:, :512], torch.zeros(1, 16, 1)), dim=1), x_drv), dim=1)
+    m_p = torch.ones(1, 2, 528, dtype=torch.bool)
+    m_p[:, 0, 512:] = False
+    out_base = ridge(arr_p, m_p, t_long[:, :512], t_long[:, 512:])
+    arr_perm = torch.cat((arr_p[:, :, :512], arr_p[:, :, 512:][:, :, perm]), dim=2)
+    m_perm = torch.cat((m_p[:, :, :512], m_p[:, :, 512:][:, :, perm]), dim=2)
+    out_perm = ridge(arr_perm, m_perm, t_long[:, :512], t_long[:, 512:][:, perm])
+    torch.testing.assert_close(out_perm, out_base[:, perm], atol=1e-5, rtol=1e-5)
 

@@ -423,7 +423,7 @@ def test_fourier_innovation_ridge_invariants_and_regime_break(tmp_path):
     )
     model = Perceiver(cfg)
     assert model.innovation_ridge is not None
-    assert model.innovation_ridge.num_features == 19
+    assert model.innovation_ridge.num_features == 25
     pipe = TSICL.from_model(model, device="cpu")
 
     # 1. NaN-padded future covariates must match past-only bit-for-bit.
