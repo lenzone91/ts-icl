@@ -116,7 +116,7 @@ class Perceiver(nn.Module):
         # At zero logits, softplus(0) * spacing gives a slope of 3 in asinh space.
         self.gap_scale = 3.0 * step / math.log(2)
 
-        self.joint = nn.Sequential(nn.Linear(2, 64), nn.GELU(), nn.Linear(64, d))
+        self.joint = nn.Sequential(nn.Linear(1, 64), nn.GELU(), nn.Linear(64, d))
         self.retrieve = CovariateRetrieval(d)
         self.periodic_read = PeriodicRetrieval(d)
         self.innovation_ridge = (
@@ -158,7 +158,7 @@ class Perceiver(nn.Module):
         valid = observed.any(dim=-1)  # (B, K), one decision per channel
         steps = torch.cat((context, queries), dim=1) if x.size(2) > length else context
 
-        values, last_target = self._embed(x, observed, steps, length)
+        values, last_target = self._embed(x, observed, length)
         latents, anchors, state = self._encode(
             values, observed, steps, context, queries
         )
@@ -250,10 +250,9 @@ class Perceiver(nn.Module):
         x = torch.asinh(channels.masked_fill(~observed.unsqueeze(-1), 0))
         return x, observed
 
-    def _embed(self, x, observed, steps, length):
-        """Combine value and relative time. Retain the last observed target."""
-        features = torch.cat((x, (steps[:, None] / 8192).expand_as(x)), -1)
-        values = self.joint(features)
+    def _embed(self, x, observed, length):
+        """Embed scalar values and retain the last observed target."""
+        values = self.joint(x)
         index = torch.arange(1, length + 1, device=x.device)
         last_index = (observed[:, 0, :length] * index).amax(dim=-1).sub(1).clamp_min(0)
         last_target = x[torch.arange(x.size(0), device=x.device), 0, last_index, :]
