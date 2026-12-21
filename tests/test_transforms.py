@@ -32,7 +32,7 @@ def test_pooled_gabor_projection_matches_per_timestamp_projection():
     x = torch.randn(2, 57, 16, requires_grad=True)
     t = torch.arange(-40.0, 17.0).view(1, -1, 1).expand(2, -1, -1)
     w = (torch.rand_like(t) > 0.2).float()
-    _, _, state = bank.encode(x, t, w)
+    _, _, state = bank(x, t, w)
     omega = bank.omega[None, None, :]
     tau = (2 * torch.pi / omega) * bank.raw_q.exp().clamp(2, 24)
     win = (t / tau).clamp(-30, 0).exp() * w
@@ -134,7 +134,7 @@ def test_gabor_decode_frequency_shift_and_damping_gradients():
     t_q = torch.arange(1.0, 9.0).view(1, -1, 1).expand(2, -1, -1)
     w = torch.ones_like(t_all)
 
-    z_all, anchors, state = bank.encode(x, t_all, w, history_length=64, query_steps=t_q)
+    z_all, anchors, state = bank(x, t_all, w, history_length=64, query_steps=t_q)
     assert anchors.shape == (2, 8, 1)
     z_spec = z_all[:, bank.num_blocks :]
     out = bank.decode(z_spec, state, t_q)
@@ -216,7 +216,7 @@ def test_axial_gabor_causality_future_isolation_and_empty_channel_safety():
     w[1] = 0.0  # Completely empty channel.
     w[2, :48] = 0.0  # Channel observed only in the last quarter of history + future.
 
-    z, anchors, state = bank.encode(x, t, w, history_length=hist_len, query_steps=q)
+    z, anchors, state = bank(x, t, w, history_length=hist_len, query_steps=q)
     assert z.shape == (3, 24, 32)
     assert anchors.shape == (3, 8, 1)
     assert (anchors[0, : bank.n_hist, 0] <= 0.0).all()
@@ -229,7 +229,7 @@ def test_axial_gabor_causality_future_isolation_and_empty_channel_safety():
         # Changing future observations leaves historical latents, spectral latents and cutoff state untouched.
         x_fut_changed = x.detach().clone()
         x_fut_changed[:, hist_len:] += 10.0
-        z_fc, anc_fc, state_fc = bank.encode(x_fut_changed, t, w, history_length=hist_len, query_steps=q)
+        z_fc, anc_fc, state_fc = bank(x_fut_changed, t, w, history_length=hist_len, query_steps=q)
         torch.testing.assert_close(anc_fc, anchors)
         torch.testing.assert_close(z_fc[:, : bank.n_hist], z[:, : bank.n_hist])
         torch.testing.assert_close(z_fc[:, bank.num_blocks :], z[:, bank.num_blocks :])
@@ -241,14 +241,14 @@ def test_axial_gabor_causality_future_isolation_and_empty_channel_safety():
         x_perm = torch.cat((x.detach()[:, :hist_len], x.detach()[:, hist_len:][:, perm]), dim=1)
         t_perm = torch.cat((t[:, :hist_len], q[:, perm]), dim=1)
         w_perm = torch.cat((w[:, :hist_len], w[:, hist_len:][:, perm]), dim=1)
-        z_p, anc_p, _ = bank.encode(x_perm, t_perm, w_perm, history_length=hist_len, query_steps=q[:, perm])
+        z_p, anc_p, _ = bank(x_perm, t_perm, w_perm, history_length=hist_len, query_steps=q[:, perm])
         torch.testing.assert_close(anc_p, anchors)
         torch.testing.assert_close(z_p, z, atol=1e-5, rtol=1e-5)
 
         # Perturbing the recent tail of history leaves early historical latents strictly unchanged.
         x_pert = x.detach().clone()
         x_pert[:, 48:hist_len] += 5.0
-        z_pert, _, _ = bank.encode(x_pert, t, w, history_length=hist_len, query_steps=q)
+        z_pert, _, _ = bank(x_pert, t, w, history_length=hist_len, query_steps=q)
         early = anchors[0, : bank.n_hist, 0] < -15.5
         assert early.any()
         torch.testing.assert_close(z[:, : bank.n_hist][:, early], z_pert[:, : bank.n_hist][:, early])

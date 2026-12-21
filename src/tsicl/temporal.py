@@ -633,7 +633,7 @@ class GatedCausalGaborBank(nn.Module):
         )
         return out.transpose(1, 2).reshape(b, n, d).masked_fill(~has_key, 0.0)
 
-    def encode(
+    def forward(
         self,
         val_tokens: torch.Tensor,
         t_step: torch.Tensor,
@@ -719,22 +719,6 @@ class GatedCausalGaborBank(nn.Module):
         )
         z = self.out_norm(z)
         return z, anchors, (c_raw, s_raw)
-
-    def forward(
-        self,
-        val_tokens: torch.Tensor,
-        t_step: torch.Tensor,
-        dt_w: torch.Tensor,
-        history_length: int | None = None,
-        query_steps: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, SpectralState]:
-        return self.encode(
-            val_tokens,
-            t_step,
-            dt_w,
-            history_length=history_length,
-            query_steps=query_steps,
-        )
 
     def decode(
         self,
