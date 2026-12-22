@@ -260,8 +260,8 @@ def test_channel_permutation_and_history_isolation(model):
     assert not torch.allclose(reference, predict(scenario))
     a = pipe._prepare(history, cov, 8, 48)
     b = pipe._prepare(history, scenario, 8, 48)
-    _, norm_a, _, _ = model._normalize(a.series, a.coords, a.covariates)
-    _, norm_b, _, _ = model._normalize(b.series, b.coords, b.covariates)
+    _, norm_a, _, _, _ = model._normalize(a.series, a.coords, a.covariates)
+    _, norm_b, _, _, _ = model._normalize(b.series, b.coords, b.covariates)
     torch.testing.assert_close(norm_a[:, :, :48], norm_b[:, :, :48])
 
 
@@ -649,8 +649,8 @@ def test_cutoff_context_summary_anchor_gate_and_static_covariates(model):
         y0 = torch.tensor([[[1.0], [2.0], [1.5], [3.0], [5.0]]])
         t1 = torch.tensor([[[-12.0], [-11.0], [-10.0], [-9.0], [-1.0], [0.0]]])
         y1 = torch.tensor([[[1.0], [2.0], [1.5], [3.0], [float("nan")], [5.0]]])
-        n0, _, d0, s0 = model._normalize(y0, t0, None)
-        n1, _, d1, s1 = model._normalize(y1, t1, None)
+        n0, _, d0, s0, _ = model._normalize(y0, t0, None)
+        n1, _, d1, s1, _ = model._normalize(y1, t1, None)
         x0, o0 = model._align(n0, None, 1)
         x1, o1 = model._align(n1, None, 1)
         _, _, li0 = model._embed(x0, o0, 5)
@@ -709,3 +709,48 @@ def test_pipeline_mean_estimator_multipath_rollout_cross_variate_and_safe_squeez
     fut_cov = torch.randn(1, 36, 1)
     _, q_cv_cov = pipe.forecast(mv, covars=fut_cov, prediction_length=4, cross_variate=True, squeeze_output=False)
     assert q_cv_cov.shape == (1, 2, 4, 9) and q_cv_cov.isfinite().all()
+
+
+def test_channelwise_detrend_is_independent_of_target_and_future():
+    t = torch.arange(16.0).view(1, 16, 1)
+    q = torch.tensor([16.0, 19.0]).view(1, 2, 1)
+    ramp = torch.cat((t, q), dim=1)[:, None]
+    alt = (-1.0) ** t
+    _, legacy, *_ = Perceiver._normalize(alt, t, ramp, q)
+    assert legacy.abs().max() > 1.6
+    y, x, _, _, features = Perceiver._normalize(t, t, ramp, q, channelwise=True)
+    _, other, _, _, other_features = Perceiver._normalize(alt, t, ramp, q, channelwise=True)
+    torch.testing.assert_close(x, torch.zeros_like(x))
+    torch.testing.assert_close(x, other)
+    torch.testing.assert_close(y, x[:, 0, :16])
+    torch.testing.assert_close(features[:, 0], features[:, 1])
+    torch.testing.assert_close(features[:, 1], other_features[:, 1])
+    torch.testing.assert_close(features[0, 1], torch.tensor([1., 7.5, 0.]).asinh())
+
+    ramp[:, :, 16:] += 100
+    _, changed, _, _, changed_features = Perceiver._normalize(alt, t, ramp, q, channelwise=True)
+    torch.testing.assert_close(changed_features, other_features)
+    torch.testing.assert_close(changed[:, :, :16], other[:, :, :16])
+    torch.testing.assert_close(changed[:, :, 16:], other[:, :, 16:] + 100)
+
+
+def test_channelwise_projection_gradient_and_checkpoint(model, tmp_path):
+    from dataclasses import replace
+
+    net = Perceiver(replace(model.cfg, channelwise_detrend=True))
+    assert net.count_parameters() - model.count_parameters() == 3 * model.cfg.d_model
+    t = torch.arange(20.).view(1, 20, 1)
+    cov = torch.cat((t, t.sin()), dim=0)[None]
+    cov[:, 0, 3] = torch.nan
+    cov[:, 1, :16] = torch.nan
+    args = (t[:, :16].cos(), t[:, :16], t[:, 16:])
+    pred = net(*args, series_covar=cov)
+    pred.mean().backward()
+    grad = net.trend_proj.weight.grad
+    assert torch.isfinite(grad).all() and grad.abs().max() > 0
+    with torch.no_grad():
+        net.trend_proj.weight.normal_(std=0.1)
+    path = tmp_path / "channelwise.ckpt"
+    torch.save(TSICL.from_model(net, device="cpu").checkpoint_payload(net.state_dict()), path)
+    restored = TSICL(path, device="cpu").forecaster
+    torch.testing.assert_close(restored(*args, series_covar=cov), net(*args, series_covar=cov))

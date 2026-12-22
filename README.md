@@ -110,3 +110,18 @@ dimensions compatibles. Une nouvelle sauvegarde utilise `perceiver_abt`.
 expérimental peuvent initialiser les poids différemment.
 
 Pour vérifier les contrats du modèle, lance `uv run --extra dev pytest -q`.
+
+### N18Ridge — detrending indépendant par canal
+
+Avec `PerceiverConfig(channelwise_detrend=True)`, chaque canal ajuste sa droite
+sur son propre historique observé (au moins 12 points et R² > 0,75).
+Après Gabor et avant le mélange des canaux, une projection partagée ajoute
+aux latents de chaque canal `asinh(pente retirée)`, `asinh(moyenne historique)`
+et `log(diviseur de normalisation)`. Le diviseur vaut 1 pour un résidu plat.
+Sans historique, ces trois entrées valent zéro. Le traitement des scénarios
+futurs seuls reste inchangé.
+
+La projection démarre à zéro et ajoute `3 * d_model` poids à entraîner.
+Le mode par défaut conserve le prétraitement des anciens checkpoints.
+Pour mesurer l'effet sur la prévision, comparer les deux modes à données,
+seeds et budget d'entraînement identiques.

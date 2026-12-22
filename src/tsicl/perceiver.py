@@ -47,6 +47,8 @@ class PerceiverConfig:
     # Stored as a list so dataclass asdict() matches JSON/primitive checkpoint serialization on resume.
     ridge_windows: list[int] = field(default_factory=lambda: [32, 256, 2048])
 
+    channelwise_detrend: bool = False
+
     def __post_init__(self):
         if self.num_latents < 12 or self.num_latent_layers < 1:
             raise ValueError("Expected at least 12 latents and one processing block.")
@@ -152,6 +154,10 @@ class Perceiver(nn.Module):
         self.periodic_read = PeriodicRetrieval(d, d_tok)
         self.innovation_ridge = FourierInnovationRidge(d, windows=cfg.ridge_windows)
 
+        if cfg.channelwise_detrend:
+            self.trend_proj = nn.Linear(3, d, bias=False)
+            nn.init.zeros_(self.trend_proj.weight)
+
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
@@ -175,8 +181,8 @@ class Perceiver(nn.Module):
         """
         length = series.size(1)
         context, queries = TimeGrid.from_coords(coords, future_coords)
-        normalized, covars, detrender, scaler = self._normalize(
-            series, context, series_covar, queries
+        normalized, covars, detrender, scaler, trend = self._normalize(
+            series, context, series_covar, queries, channelwise=self.cfg.channelwise_detrend
         )
         x, observed = self._align(normalized, covars, queries.size(1))
         valid = observed.any(dim=-1)  # (B, K), one decision per channel
@@ -190,6 +196,9 @@ class Perceiver(nn.Module):
         latents, anchors, state, anchor_mask = self._encode(
             values, observed, steps, context, queries
         )
+        if trend is not None:
+            offset = self.trend_proj(trend.to(self.trend_proj.weight.dtype))
+            latents = latents + offset.to(latents.dtype).unsqueeze(2)
         # Assign target/covariate roles after the shared Gabor analysis.
         k = latents.size(1)
         if k == 1:
@@ -241,12 +250,19 @@ class Perceiver(nn.Module):
             )
 
     @staticmethod
+    def _trend_features(det: LinearDetrender, stats: Standardizer) -> torch.Tensor:
+        """Encode removed slope, historical level and residual divisor per channel."""
+        return torch.cat((det.slope.asinh(), stats.mean.asinh(), stats.std.log()), dim=-1)
+
+    @staticmethod
     def _normalize(
         series: torch.Tensor,
         context: torch.Tensor,
         series_covar: torch.Tensor | None,
         queries: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, LinearDetrender, Standardizer]:
+        *,
+        channelwise: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, LinearDetrender, Standardizer, torch.Tensor | None]:
         """Detrend and standardize target history and covariates in FP32."""
         with (
             torch.no_grad(),
@@ -256,18 +272,32 @@ class Perceiver(nn.Module):
             context_f = context.float()
             detrender = LinearDetrender()
             normalized, scaler = detrender.fit_and_standardize(series_f, context_f)
+            trend = Perceiver._trend_features(detrender, scaler) if channelwise else None
             covars = None
             if series_covar is not None and series_covar.size(1):
                 covars = series_covar.float()
                 b, c, total, _ = covars.shape
                 length = series.size(1)
-                # When the target is linearly detrended, also detrend strongly trended
-                # covariates using history-only OLS so trended pairs stay aligned.
                 cov_det = LinearDetrender()
                 ctx_bc = context_f[:, None].expand(b, c, length, 1).reshape(b * c, length, 1)
-                cov_det.fit(covars[:, :, :length].reshape(b * c, length, 1), ctx_bc)
-                gate = detrender.applied.expand(b, c, 1).reshape(b * c, 1, 1)
-                cov_det.slope = torch.where(gate, cov_det.slope, 0.0)
+                past = covars[:, :, :length].reshape(b * c, length, 1)
+                if channelwise:
+                    history, scale = cov_det.fit_and_standardize(past, ctx_bc)
+                    features = Perceiver._trend_features(cov_det, scale).view(b, c, 3)
+                    trend = torch.cat((trend, features), dim=1)
+                    history = history.view(b, c, length, 1)
+                    stats = Standardizer(scale.mean.view(b, c, 1, 1), scale.std.view(b, c, 1, 1))
+                    has_past = torch.isfinite(history).any(dim=2, keepdim=True)
+                else:
+                    # Preserve the target-dependent preprocessing of existing checkpoints.
+                    cov_det.fit(past, ctx_bc)
+                    gate = detrender.applied.expand(b, c, 1).reshape(b * c, 1, 1)
+                    cov_det.slope = torch.where(gate, cov_det.slope, 0.0)
+                    residual = cov_det.transform(past, ctx_bc).view(b, c, length, 1)
+                    stats, has_past, _ = Standardizer.fit_with_stats(residual, dim=2, eps=1e-7)
+                    history = stats.normalize(residual)
+                future_values = covars[:, :, length:]
+                covars = history
                 if total > length:
                     if queries is not None:
                         q_f = queries.float()
@@ -278,30 +308,22 @@ class Perceiver(nn.Module):
                                 1, total - length + 1, device=covars.device, dtype=torch.float32
                             ).view(1, -1, 1)
                         )
-                    steps_f = torch.cat((context_f, q_f), dim=1)
-                    steps_bc = steps_f[:, None].expand(b, c, total, 1).reshape(b * c, total, 1)
-                else:
-                    steps_bc = ctx_bc
-                covars = cov_det.transform(covars.reshape(b * c, total, 1), steps_bc).view(
-                    b, c, total, 1
-                )
-                # Future scenarios must never change historical keys, even through scaling.
-                history = covars[:, :, :length]
-                stats, has_past, _ = Standardizer.fit_with_stats(
-                    history, dim=2, eps=1e-7
-                )
-                if total > length:
+                    horizon = total - length
+                    q_bc = q_f[:, None].expand(b, c, horizon, 1).reshape(b * c, horizon, 1)
+                    residual = cov_det.transform(
+                        future_values.reshape(b * c, horizon, 1), q_bc
+                    ).view(b, c, horizon, 1)
                     # Centering a single observation or a constant scenario would erase its level.
                     future, _, varies = Standardizer.fit_with_stats(
-                        covars[:, :, length:], dim=2, eps=1e-7
+                        residual, dim=2, eps=1e-7
                     )
                     use_future = ~has_past & varies
                     stats = Standardizer(
                         torch.where(use_future, future.mean, stats.mean),
                         torch.where(use_future, future.std, stats.std),
                     )
-                covars = stats.normalize(covars)
-        return normalized, covars, detrender, scaler
+                    covars = torch.cat((history, stats.normalize(residual)), dim=2)
+        return normalized, covars, detrender, scaler, trend
 
     @staticmethod
     def _join_steps(context: torch.Tensor, queries: torch.Tensor) -> torch.Tensor:

@@ -434,14 +434,14 @@ def test_detrender_min_points_and_near_constant_standardizer_and_covar_trend_ali
     c_trend = 5.0 * t_all + 0.2 * torch.cos(t_all)
     c_flat = torch.sin(t_all)
     cov = torch.stack((c_trend, c_flat), dim=1)
-    _, norm_cov, det, _ = Perceiver._normalize(y_trend, ctx, cov, qry)
+    _, norm_cov, det, _, _ = Perceiver._normalize(y_trend, ctx, cov, qry)
     assert det.applied.item() is True
     # Continuation of the linear trend stays centered near 0 in the future (no runaway ramp).
     assert norm_cov[0, 0, 32:].abs().max().item() < 3.0
     # Changing the future scenario never changes historical normalized covariates.
     cov_alt = cov.clone()
     cov_alt[0, 0, 32:] += 100.0
-    _, norm_cov_alt, _, _ = Perceiver._normalize(y_trend, ctx, cov_alt, qry)
+    _, norm_cov_alt, _, _, _ = Perceiver._normalize(y_trend, ctx, cov_alt, qry)
     torch.testing.assert_close(norm_cov[:, :, :32], norm_cov_alt[:, :, :32])
 
 
