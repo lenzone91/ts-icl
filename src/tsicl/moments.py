@@ -11,11 +11,58 @@ class GaborMoments(nn.Module):
     Keep the order fixed for the N21Moment checkpoint.
     """
 
-    def __init__(self, d: int):
+    def __init__(self, d: int, *, phase_interactions: bool = False):
         super().__init__()
         self.proj = nn.Sequential(
             nn.Linear(96, 128, bias=False), nn.SiLU(), nn.Linear(128, d, bias=False)
         )
+
+        self.phase_interactions = phase_interactions
+        if phase_interactions:
+            # Start with exactly the N21 projection. Append two coordinates
+            # per band and history window without changing the common weights.
+            layer = self.proj[0]
+            layer.weight = nn.Parameter(torch.nn.functional.pad(layer.weight, (0, 24)))
+            layer.in_features += 24
+
+    @staticmethod
+    def phase(product, w, count, basis, horizon, omega):
+        # Dominant non-DC harmonic of the paired moment on each history.
+        count = count.expand_as(product[..., :1])
+        centered = product - (product * w).sum(-1, True)
+        coef = ((centered * w).flatten(1, 2) @ basis.flatten(2)).unflatten(-1, (-1, 2))
+        valid = count.flatten(1, 2) * omega > 9
+        power = coef.square().sum(-1) * valid
+        peak, ix = power.max(-1, True)
+        kept = (
+            coef
+            * torch.zeros_like(power).scatter_(
+                -1, ix, peak / (peak + 4 / count.flatten(1, 2).clamp_min(1))
+            )[..., None]
+        )
+        return (2 * kept.flatten(2) @ horizon.flatten(2).transpose(1, 2)).unflatten(
+            1, product.shape[1:3]
+        )
+
+    @staticmethod
+    def interaction(q, key, w, future, known, corr):
+        # Two equivariant projections of the other drivers. Exclude self-products.
+        out = 0
+        for direction in (torch.ones_like(corr), corr):
+            d = direction * known
+            d = d / d.square().sum(2, True).clamp_min(1).sqrt()
+
+            def others(u):
+                z = u * d
+                return z.sum(2, True) - z
+
+            pair = q * others(q * (w > 0))
+            pair = pair - (pair * w).sum(-1, True)
+            coeff = (key * pair * w).sum(-1, True) / (
+                (pair.square() * w).sum(-1, True) + 0.25
+            )
+            out = out + coeff * others(future)
+        return 0.5 * future * out
 
     @staticmethod
     def split(v, mask, steps, n, omega):
@@ -71,6 +118,10 @@ class GaborMoments(nn.Module):
         y = f[:, :, :1, :n]
         known = mask[:, None, 1:, n:].any(-1, True)
         out = []
+        extra = []
+        if self.phase_interactions:
+            theta = torch.cat((context, queries), 1).float() * omega.float()
+            basis = torch.stack((theta.cos(), theta.sin()), -1)
         for width in (48, 256, 2048):
             w = m[..., -width:].float()
             count = w.sum(-1, True)
@@ -111,7 +162,18 @@ class GaborMoments(nn.Module):
                     sd.expand_as(future),
                 )
             )
-        return (torch.cat(out, 1) * mask[:, None, 1:, n:]).permute(0, 2, 3, 1)
+            if self.phase_interactions:
+                driver = future * mask[:, None, 1:, n:]
+                phase = driver * self.phase(
+                    q * key, w, count, basis[:, :n][:, -width:], basis[:, n:], omega
+                )
+                cross = (
+                    self.interaction(q, key, w, driver, known, corr)
+                    * count
+                    / (count + 8)
+                )
+                extra.extend((phase.clamp(-6, 6) * scale, cross.clamp(-6, 6) * scale))
+        return (torch.cat(out + extra, 1) * mask[:, None, 1:, n:]).permute(0, 2, 3, 1)
 
     def forward(self, x, mask, context, queries, omega):
         with torch.autocast(device_type=x.device.type, enabled=False):

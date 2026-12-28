@@ -1,11 +1,13 @@
+import pytest
 import torch
 
 from tsicl import TSICL, Perceiver, PerceiverConfig
 
 
-def test_n21_mask_order_and_checkpoint(tmp_path):
+@pytest.mark.parametrize("experiment", ["N21Moment", "N22AC"])
+def test_moment_mask_order_and_checkpoint(tmp_path, experiment):
     torch.manual_seed(42)
-    model = Perceiver(PerceiverConfig(experiment="N21Moment", num_latent_layers=1))
+    model = Perceiver(PerceiverConfig(experiment=experiment, num_latent_layers=1))
     for name in (
         "retrieve",
         "periodic_read",
@@ -24,6 +26,12 @@ def test_n21_mask_order_and_checkpoint(tmp_path):
     assert pred.isfinite().all()
     pred.mean().backward()
     assert model.bank.frame.proj[0].weight.grad.abs().max() > 0
+    if experiment == "N22AC":
+        layer = model.bank.frame.proj[0]
+        assert layer.weight.grad[:, 96:].abs().max() > 0
+        with torch.no_grad():
+            layer.weight[:, 96:].normal_(0, 0.05)
+            pred = model(target, time[:, :96], time[:, 96:], series_covar=cov)
     torch.nn.utils.clip_grad_norm_(model.parameters(), 1, error_if_nonfinite=True)
     artifact = tmp_path / "moment.ckpt"
     torch.save(

@@ -121,8 +121,8 @@ class Perceiver(nn.Module):
         with torch.no_grad():
             self.anchor_gate.bias.fill_(2.0)
 
-        self.is_n21 = cfg.experiment == "N21Moment"
-        if not self.is_n21:
+        self.uses_moments = cfg.experiment in ("N21Moment", "N22AC")
+        if not self.uses_moments:
             # High-resolution cutoff summary (6 scalars) + global target context summary (8 scalars).
             self.context_proj = nn.Sequential(
                 nn.Linear(14, 64),
@@ -152,8 +152,8 @@ class Perceiver(nn.Module):
         self.gap_scale = 3.0 * step / math.log(2)
 
         self.joint = nn.Sequential(nn.Linear(1, 64), nn.GELU(), nn.Linear(64, d_tok))
-        if self.is_n21:
-            self.bank.frame = GaborMoments(d)
+        if self.uses_moments:
+            self.bank.frame = GaborMoments(d, phase_interactions=cfg.experiment == "N22AC")
         else:
             self.direct_proj = nn.Linear(d_tok, d, bias=False)
             self.retrieve = CovariateRetrieval(d, d_tok)
@@ -211,7 +211,7 @@ class Perceiver(nn.Module):
             latents = latents + role.to(latents.dtype)[None, :, None, :]
         latents = self._mix(latents, valid, has_cov)  # (B, K, M, D)
         decoded = self._decode(latents, queries, anchors, state, anchor_mask)  # (B, K, H, D)
-        if self.is_n21:
+        if self.uses_moments:
             if k > 1 and x.size(2) > length:
                 local = self.bank.frame(x, observed, context, queries, self.bank.omega)
                 decoded = torch.cat((decoded[:, :1] + local[:, None], decoded[:, 1:]), dim=1)
