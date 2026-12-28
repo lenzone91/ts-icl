@@ -238,9 +238,14 @@ class TSICL:
         coords_covar: torch.Tensor | None = None,
         setting: Literal["forecasting"] = "forecasting",
         return_asinh: bool = True,
+        extra_futures: torch.Tensor | None = None,
         _prevalidated: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Train on raw aligned tensors (B,T,1), (B,H,1) and optionally (B,C,T[_+H],1)."""
+        """Train on aligned inputs, optionally returning K labels per query.
+
+        Extra paths (B,H,K-1) share the history, covariates and predictions.
+        The first returned label is always the original target.
+        """
         if setting != "forecasting":
             raise ValueError("This pipeline supports forecast training.")
         if series_c.ndim != 3 or series_c.shape[-1] != 1 or series_c.shape[1] == 0:
@@ -255,6 +260,11 @@ class TSICL:
             static_covars.ndim not in (2, 3) or static_covars.shape[0] != series_c.shape[0]
         ):
             raise ValueError("static_covars must have shape (B, S) or (B, S, 1).")
+        # Normalize alternative labels with the same history-only statistics.
+        if extra_futures is not None:
+            if extra_futures.ndim != 3 or extra_futures.shape[:2] != target_fut.shape[:2]:
+                raise ValueError("extra_futures must have shape (B,H,K-1)")
+            target_fut = torch.cat((target_fut, extra_futures), dim=-1)
         horizon = target_fut.shape[1]
         if not 0 < horizon <= self.max_target_length:
             raise ValueError(f"Training horizon must be between 1 and {self.max_target_length}.")
