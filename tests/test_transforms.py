@@ -633,3 +633,24 @@ def test_innovation_ridge_r2_guard_trend_baseline_nonlinear_and_lag2():
     out_perm = ridge(arr_perm, m_perm, t_long[:, :512], t_long[:, 512:][:, perm])
     torch.testing.assert_close(out_perm, out_base[:, perm], atol=1e-5, rtol=1e-5)
 
+
+
+def test_flat_history_stays_flat_across_batch_sizes():
+    from tsicl.normalization import LinearDetrender
+
+    # Regression from DAG 1.7, step index 2. A rounded FP32 sum used to
+    # create a spurious standard deviation of 1.53e-5 for this flat series.
+    t = torch.arange(4353.0).view(1, -1, 1)
+    for batch in (1, 3, 10):
+        x = torch.full((batch, t.size(1), 1), -147.18191528320312)
+        x[:, ::11] = torch.nan
+        det = LinearDetrender()
+        history, stats = det.fit_and_standardize(x, t.expand_as(x))
+        assert torch.all(history[torch.isfinite(x)] == 0)
+        assert torch.all(stats.std == 1)
+        assert torch.all(stats.normalize(x[:, -1:]) == 0)
+        assert not det.applied.any()
+        cov, _, varies = Standardizer.fit_with_stats(x, eps=1e-7)
+        assert not varies.any()
+        assert torch.all(cov.std == 1)
+        assert torch.equal(cov.mean, stats.mean)

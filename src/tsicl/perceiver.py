@@ -16,6 +16,7 @@ from .layers import (
     TemporalLatentDecoder,
     ordered_quantiles,
 )
+from .moments import GaborMoments
 from .normalization import LinearDetrender, Standardizer
 from .retrieval import (
     CovariateRetrieval,
@@ -120,14 +121,16 @@ class Perceiver(nn.Module):
         with torch.no_grad():
             self.anchor_gate.bias.fill_(2.0)
 
-        # High-resolution cutoff summary (6 scalars) + global target context summary (8 scalars).
-        self.context_proj = nn.Sequential(
-            nn.Linear(14, 64),
-            nn.GELU(),
-            nn.Linear(64, d),
-        )
-        nn.init.normal_(self.context_proj[-1].weight, std=0.01)
-        nn.init.zeros_(self.context_proj[-1].bias)
+        self.is_n21 = cfg.experiment == "N21Moment"
+        if not self.is_n21:
+            # High-resolution cutoff summary (6 scalars) + global target context summary (8 scalars).
+            self.context_proj = nn.Sequential(
+                nn.Linear(14, 64),
+                nn.GELU(),
+                nn.Linear(64, d),
+            )
+            nn.init.normal_(self.context_proj[-1].weight, std=0.01)
+            nn.init.zeros_(self.context_proj[-1].bias)
 
         # Permutation-invariant DeepSets encoder for optional static covariates (B, S).
         self.static_enc = nn.Sequential(
@@ -149,10 +152,13 @@ class Perceiver(nn.Module):
         self.gap_scale = 3.0 * step / math.log(2)
 
         self.joint = nn.Sequential(nn.Linear(1, 64), nn.GELU(), nn.Linear(64, d_tok))
-        self.direct_proj = nn.Linear(d_tok, d, bias=False)
-        self.retrieve = CovariateRetrieval(d, d_tok)
-        self.periodic_read = PeriodicRetrieval(d, d_tok)
-        self.innovation_ridge = FourierInnovationRidge(d, windows=cfg.ridge_windows)
+        if self.is_n21:
+            self.bank.frame = GaborMoments(d)
+        else:
+            self.direct_proj = nn.Linear(d_tok, d, bias=False)
+            self.retrieve = CovariateRetrieval(d, d_tok)
+            self.periodic_read = PeriodicRetrieval(d, d_tok)
+            self.innovation_ridge = FourierInnovationRidge(d, windows=cfg.ridge_windows)
 
         if cfg.channelwise_detrend:
             self.trend_proj = nn.Linear(3, d, bias=False)
@@ -190,9 +196,6 @@ class Perceiver(nn.Module):
         steps = self._join_steps(context, queries) if x.size(2) > length else context
 
         values, last_target, last_index = self._embed(x, observed, length)
-        ctx_summary = self._context_summary(
-            series, x, observed, context, last_index, detrender, scaler
-        )
         latents, anchors, state, anchor_mask = self._encode(
             values, observed, steps, context, queries
         )
@@ -208,22 +211,31 @@ class Perceiver(nn.Module):
             latents = latents + role.to(latents.dtype)[None, :, None, :]
         latents = self._mix(latents, valid, has_cov)  # (B, K, M, D)
         decoded = self._decode(latents, queries, anchors, state, anchor_mask)  # (B, K, H, D)
-        forecast = self._read(
-            decoded,
-            values,
-            observed,
-            valid,
-            has_cov,
-            context,
-            queries,
-            cov_latents=latents[:, 1:].mean(dim=2) if k > 1 else None,
-        )
-        ridge_feat = self.innovation_ridge(x, observed, context, queries)
-        if ridge_feat is not None:
-            forecast = forecast + ridge_feat
-        forecast = forecast + self.context_proj(
-            ctx_summary.to(self.context_proj[0].weight.dtype)
-        )[:, None, :]
+        if self.is_n21:
+            if k > 1 and x.size(2) > length:
+                local = self.bank.frame(x, observed, context, queries, self.bank.omega)
+                decoded = torch.cat((decoded[:, :1] + local[:, None], decoded[:, 1:]), dim=1)
+            forecast = self.horizon_read(decoded, valid, 0, has_cov=has_cov)
+        else:
+            forecast = self._read(
+                decoded,
+                values,
+                observed,
+                valid,
+                has_cov,
+                context,
+                queries,
+                cov_latents=latents[:, 1:].mean(dim=2) if k > 1 else None,
+            )
+            ctx_summary = self._context_summary(
+                series, x, observed, context, last_index, detrender, scaler
+            )
+            ridge_feat = self.innovation_ridge(x, observed, context, queries)
+            if ridge_feat is not None:
+                forecast = forecast + ridge_feat
+            forecast = forecast + self.context_proj(
+                ctx_summary.to(self.context_proj[0].weight.dtype)
+            )[:, None, :]
         static_feat = self._encode_static(static_covars)
         if static_feat is not None:
             forecast = forecast + static_feat

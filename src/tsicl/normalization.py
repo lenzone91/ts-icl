@@ -8,6 +8,13 @@ import torch
 CONSTANT_STD_TOL = 1e-6
 
 
+def _observed_mean(x: torch.Tensor, count: torch.Tensor, dim: int) -> torch.Tensor:
+    """Avoid batch-dependent rounding that makes a flat series look variable."""
+    # Inputs have already been zeroed at missing positions. MPS lacks FP64.
+    dtype = torch.float32 if x.device.type == "mps" else torch.float64
+    return (x.sum(dim=dim, keepdim=True, dtype=dtype) / count).to(x.dtype)
+
+
 @dataclass(frozen=True)
 class Standardizer:
     """Per-series statistics. Missing values stay missing and flat channels use unit scale."""
@@ -23,7 +30,7 @@ class Standardizer:
         obs = torch.isfinite(x)
         count = obs.sum(dim=dim, keepdim=True)
         denom = count.clamp_min(1).to(x.dtype)
-        mean = torch.where(obs, x, 0.0).sum(dim=dim, keepdim=True) / denom
+        mean = _observed_mean(torch.where(obs, x, 0.0), denom, dim)
         dx = torch.where(obs, x - mean, 0.0)
         variance = dx.square().sum(dim=dim, keepdim=True) / denom
         std_raw = variance.sqrt()
@@ -71,7 +78,7 @@ class LinearDetrender:
         x = torch.where(valid, X, 0.0).float()
         t = torch.where(valid, coords, 0.0).float()
         t_mean = t.sum(dim=1, keepdim=True) / count
-        x_mean = x.sum(dim=1, keepdim=True) / count
+        x_mean = _observed_mean(x, count, 1)
         dt = torch.where(valid, t - t_mean, 0.0)
         dx = torch.where(valid, x - x_mean, 0.0)
 
