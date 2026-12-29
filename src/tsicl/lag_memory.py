@@ -8,8 +8,9 @@ from torch.nn import functional as F
 class LagMemory(nn.Module):
     """Two learned similarity scores read past target windows into the quantile decoder."""
 
-    def __init__(self, width: int, d_model: int):
+    def __init__(self, width: int, d_model: int, *, full_range: bool = False):
         super().__init__()
+        self.full_range = bool(full_range)
         self.trace = nn.Linear(width, 1, bias=False)
         self.keys = nn.Sequential(
             nn.Linear(3, 16), nn.SiLU(), nn.Linear(16, 2, bias=False)
@@ -38,14 +39,29 @@ class LagMemory(nn.Module):
         fixed = torch.linspace(n // 2, n - 1, 32, device=z.device).long()
         idx = torch.cat((peak, fixed.expand(b, 2, -1)), 2)
         q = z.gather(2, idx)[..., None]
-        lags = torch.arange(h, n // 2 + 1, device=z.device)
-        past = z.gather(2, (idx[..., None] - lags).flatten(2)).view(b, 2, 64, -1)
-        corr = (
-            2
-            * (q * past).sum(2)
-            / (q.square().sum(2) + past.square().sum(2)).clamp_min(1e-5)
-        )
-        scores = corr * self.scale[None, :, None] + self.bias[None, :, None]
+        if self.full_range:
+            lags = torch.arange(h, n - 3, device=z.device)
+            past_idx = idx[..., None] - lags
+            v = past_idx >= 0
+            past = z.gather(2, past_idx.clamp_min(0).flatten(2)).view(b, 2, 64, -1)
+            qv = q * v
+            pv = past * v
+            corr = (
+                2
+                * (qv * pv).sum(2)
+                / (qv.square().sum(2) + pv.square().sum(2)).clamp_min(1e-5)
+            )
+            scores = corr * self.scale[None, :, None] + self.bias[None, :, None]
+            scores = scores.masked_fill(v.sum(2) < 4, -1e4)
+        else:
+            lags = torch.arange(h, n // 2 + 1, device=z.device)
+            past = z.gather(2, (idx[..., None] - lags).flatten(2)).view(b, 2, 64, -1)
+            corr = (
+                2
+                * (q * past).sum(2)
+                / (q.square().sum(2) + past.square().sum(2)).clamp_min(1e-5)
+            )
+            scores = corr * self.scale[None, :, None] + self.bias[None, :, None]
         val, ind = scores.topk(min(16, lags.numel()), dim=2)
         weights = F.pad(val.flatten(1), (0, 1)).softmax(1)[:, :-1].view_as(val)
 
@@ -54,7 +70,8 @@ class LagMemory(nn.Module):
     def forward(self, tokens, target, seen, context, queries):
         b, n = target.shape
         h = queries.size(1)
-        if n < 64 or n // 2 < h:
+        min_limit = (n - 4) if self.full_range else (n // 2)
+        if n < 64 or min_limit < h:
             return tokens.new_zeros(b, h, self.output.out_features)
         selected, weights = self.select(tokens, seen, h)
         # Query coordinates are relative to the last historical point. A lag

@@ -11,6 +11,7 @@ from torch.utils.checkpoint import checkpoint
 
 from .covariates import ChannelBlock, HorizonRead
 from .lag_memory import LagMemory
+from .n26 import CovariateMemory, CrossChannelMixer
 from .layers import (
     FeedForward,
     RMSNorm,
@@ -122,7 +123,24 @@ class Perceiver(nn.Module):
         with torch.no_grad():
             self.anchor_gate.bias.fill_(2.0)
 
-        self.fused = cfg.experiment in ("N24Linear", "N25Memory")
+        self.fused = cfg.experiment in (
+            "N24Linear",
+            "N25Memory",
+            "N26FullRange",
+            "N26CrossMix",
+            "N26CovMatch",
+            "N26Combined",
+        )
+        self.uses_cross_mix = cfg.experiment in ("N26CrossMix", "N26Combined")
+        self.uses_cov_match = cfg.experiment == "N26CovMatch"
+        self.uses_memory = cfg.experiment in (
+            "N25Memory",
+            "N26FullRange",
+            "N26CrossMix",
+            "N26CovMatch",
+            "N26Combined",
+        )
+        self.full_range_memory = cfg.experiment in ("N26FullRange", "N26Combined")
         self.uses_moments = self.fused or cfg.experiment in ("N21Moment", "N22AC")
         if not self.uses_moments:
             # High-resolution cutoff summary (6 scalars) + global target context summary (8 scalars).
@@ -169,8 +187,11 @@ class Perceiver(nn.Module):
         if self.fused:
             if cfg.channelwise_detrend:
                 raise ValueError("Fused channels require a single trend.")
-            self.triplet = nn.Linear(3, d_tok)
-            self.absent_y = nn.Parameter(torch.zeros(d_tok))
+            if self.uses_cross_mix:
+                self.cross_mixer = CrossChannelMixer(d_tok, cfg.max_context_length)
+            else:
+                self.triplet = nn.Linear(3, d_tok)
+                self.absent_y = nn.Parameter(torch.zeros(d_tok))
             # Prune after initialization to keep the shared weights identical to
             # seeded AC runs. Only one stream reaches the latent blocks.
             self.horizon_read = None
@@ -178,8 +199,10 @@ class Perceiver(nn.Module):
                 block.channel_attn = None
             self.role_emb = nn.Parameter(self.role_emb[:1].detach().clone())
 
-        if cfg.experiment == "N25Memory":
-            self.memory = LagMemory(d_tok, d)
+        if self.uses_memory:
+            self.memory = LagMemory(d_tok, d, full_range=self.full_range_memory)
+        if self.uses_cov_match:
+            self.cov_memory = CovariateMemory(d_tok, d)
 
     def _mix_before_gabor(
         self, x: torch.Tensor, observed: torch.Tensor, steps: torch.Tensor, target: torch.Tensor
@@ -228,7 +251,10 @@ class Perceiver(nn.Module):
         # The local moments below still need individual channels and masks.
         if self.fused and x.size(1) > 1:
             target, last_target, last_index = self._embed(x[:, :1], observed[:, :1], length)
-            values, bank_mask = self._mix_before_gabor(x, observed, steps, target)
+            if self.uses_cross_mix:
+                values, bank_mask = self.cross_mixer(x, observed, steps, target, length)
+            else:
+                values, bank_mask = self._mix_before_gabor(x, observed, steps, target)
         else:
             values, last_target, last_index = self._embed(x, observed, length)
             bank_mask = observed
@@ -277,9 +303,13 @@ class Perceiver(nn.Module):
             forecast = forecast + self.context_proj(
                 ctx_summary.to(self.context_proj[0].weight.dtype)
             )[:, None, :]
-        if self.cfg.experiment == "N25Memory":
+        if self.uses_memory:
             forecast = forecast + self.memory(
                 values[:, 0], x[:, 0, :length, 0], observed[:, 0, :length], context, queries
+            ).to(forecast.dtype)
+        if self.uses_cov_match:
+            forecast = forecast + self.cov_memory(
+                forecast, values[:, 0], x, observed, context, length
             ).to(forecast.dtype)
         static_feat = self._encode_static(static_covars)
         if static_feat is not None:
