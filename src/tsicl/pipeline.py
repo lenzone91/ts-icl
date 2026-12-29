@@ -50,11 +50,25 @@ class TSICL:
         # The two experimental heads have identical shapes but different semantics.
         if config.get("monotone_quantiles", True) is not True or not config.get("share_scalar_basis", True):
             raise ValueError("Incompatible experimental checkpoint. Load it with its original model definition.")
+        # The overnight prototype stored the mixer separately from the AC backbone.
+        if config.get("early_mix", "none") != "none":
+            if config.get("experiment") != "N22AC" or config["early_mix"] != "linear":
+                raise ValueError("Unsupported experimental mixer. Use the original experiment code.")
+            config = {**config, "experiment": "N24Linear"}
         cfg = PerceiverConfig(
             **{f.name: config[f.name] for f in fields(PerceiverConfig) if f.name in config}
         )
         model = Perceiver(cfg)
-        model.load_state_dict(checkpoint["ema"], strict=True)
+        weights = checkpoint["ema"]
+        if cfg.experiment == "N24Linear" and "horizon_read.norm_q.weight" in weights:
+            # Early N24 checkpoints still stored the bypassed AC channel readers.
+            weights = {
+                name: value for name, value in weights.items()
+                if not name.startswith("horizon_read.")
+                and not (name.startswith("lat_blocks.") and ".channel_attn." in name)
+            }
+            weights["role_emb"] = weights["role_emb"][:1]
+        model.load_state_dict(weights, strict=True)
         self._init_model(model.eval(), device, token_budget)
 
     @classmethod

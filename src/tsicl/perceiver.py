@@ -10,6 +10,7 @@ import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
 from .covariates import ChannelBlock, HorizonRead
+from .lag_memory import LagMemory
 from .layers import (
     FeedForward,
     RMSNorm,
@@ -121,7 +122,8 @@ class Perceiver(nn.Module):
         with torch.no_grad():
             self.anchor_gate.bias.fill_(2.0)
 
-        self.uses_moments = cfg.experiment in ("N21Moment", "N22AC")
+        self.fused = cfg.experiment in ("N24Linear", "N25Memory")
+        self.uses_moments = self.fused or cfg.experiment in ("N21Moment", "N22AC")
         if not self.uses_moments:
             # High-resolution cutoff summary (6 scalars) + global target context summary (8 scalars).
             self.context_proj = nn.Sequential(
@@ -153,7 +155,7 @@ class Perceiver(nn.Module):
 
         self.joint = nn.Sequential(nn.Linear(1, 64), nn.GELU(), nn.Linear(64, d_tok))
         if self.uses_moments:
-            self.bank.frame = GaborMoments(d, phase_interactions=cfg.experiment == "N22AC")
+            self.bank.frame = GaborMoments(d, phase_interactions=cfg.experiment != "N21Moment")
         else:
             self.direct_proj = nn.Linear(d_tok, d, bias=False)
             self.retrieve = CovariateRetrieval(d, d_tok)
@@ -163,6 +165,37 @@ class Perceiver(nn.Module):
         if cfg.channelwise_detrend:
             self.trend_proj = nn.Linear(3, d, bias=False)
             nn.init.zeros_(self.trend_proj.weight)
+
+        if self.fused:
+            if cfg.channelwise_detrend:
+                raise ValueError("Fused channels require a single trend.")
+            self.triplet = nn.Linear(3, d_tok)
+            self.absent_y = nn.Parameter(torch.zeros(d_tok))
+            # Prune after initialization to keep the shared weights identical to
+            # seeded AC runs. Only one stream reaches the latent blocks.
+            self.horizon_read = None
+            for block in self.lat_blocks:
+                block.channel_attn = None
+            self.role_emb = nn.Parameter(self.role_emb[:1].detach().clone())
+
+        if cfg.experiment == "N25Memory":
+            self.memory = LagMemory(d_tok, d)
+
+    def _mix_before_gabor(
+        self, x: torch.Tensor, observed: torch.Tensor, steps: torch.Tensor, target: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pool observed pairs into one Gabor stream, keeping the target residual."""
+        y_seen, cov_seen = observed[:, :1], observed[:, 1:]
+        t = steps[:, None] / max(1, self.cfg.max_context_length)
+        cov = x[:, 1:]
+        triples = torch.cat((t.expand_as(cov), x[:, :1].expand_as(cov), cov), -1)
+        pair = self.triplet(triples)
+        # A missing target (including the horizon) differs from an observed zero.
+        pair = pair + (~y_seen[..., None]) * self.absent_y.to(pair.dtype)
+        pooled = pair.masked_fill(~cov_seen[..., None], 0).float().sum(1, keepdim=True)
+        pooled = pooled / cov_seen.sum(1, keepdim=True).clamp_min(1)[..., None]
+        residual = target.masked_fill(~y_seen[..., None], 0)
+        return residual + pooled.to(target.dtype), observed.any(1, keepdim=True)
 
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
@@ -191,13 +224,18 @@ class Perceiver(nn.Module):
             series, context, series_covar, queries, channelwise=self.cfg.channelwise_detrend
         )
         x, observed = self._align(normalized, covars, queries.size(1))
-        valid = observed.any(dim=-1)  # (B, K), one decision per channel
-        has_cov = valid[:, 1:].any(dim=1)
         steps = self._join_steps(context, queries) if x.size(2) > length else context
-
-        values, last_target, last_index = self._embed(x, observed, length)
+        # The local moments below still need individual channels and masks.
+        if self.fused and x.size(1) > 1:
+            target, last_target, last_index = self._embed(x[:, :1], observed[:, :1], length)
+            values, bank_mask = self._mix_before_gabor(x, observed, steps, target)
+        else:
+            values, last_target, last_index = self._embed(x, observed, length)
+            bank_mask = observed
+        valid = bank_mask.any(dim=-1)
+        has_cov = valid[:, 1:].any(dim=1)
         latents, anchors, state, anchor_mask = self._encode(
-            values, observed, steps, context, queries
+            values, bank_mask, steps, context, queries
         )
         if trend is not None:
             offset = self.trend_proj(trend.to(self.trend_proj.weight.dtype))
@@ -212,10 +250,13 @@ class Perceiver(nn.Module):
         latents = self._mix(latents, valid, has_cov)  # (B, K, M, D)
         decoded = self._decode(latents, queries, anchors, state, anchor_mask)  # (B, K, H, D)
         if self.uses_moments:
-            if k > 1 and x.size(2) > length:
+            if x.size(1) > 1 and x.size(2) > length:
                 local = self.bank.frame(x, observed, context, queries, self.bank.omega)
                 decoded = torch.cat((decoded[:, :1] + local[:, None], decoded[:, 1:]), dim=1)
-            forecast = self.horizon_read(decoded, valid, 0, has_cov=has_cov)
+            forecast = (
+                decoded[:, 0] if self.horizon_read is None
+                else self.horizon_read(decoded, valid, 0, has_cov=has_cov)
+            )
         else:
             forecast = self._read(
                 decoded,
@@ -236,6 +277,10 @@ class Perceiver(nn.Module):
             forecast = forecast + self.context_proj(
                 ctx_summary.to(self.context_proj[0].weight.dtype)
             )[:, None, :]
+        if self.cfg.experiment == "N25Memory":
+            forecast = forecast + self.memory(
+                values[:, 0], x[:, 0, :length, 0], observed[:, 0, :length], context, queries
+            ).to(forecast.dtype)
         static_feat = self._encode_static(static_covars)
         if static_feat is not None:
             forecast = forecast + static_feat

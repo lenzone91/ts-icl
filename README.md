@@ -1,4 +1,61 @@
-# Lire ABT
+# N24Linear
+
+The primary research model is `Perceiver(PerceiverConfig(experiment="N24Linear"))`.
+Use the Incite recipe `n24_linear_3070_dag17`. The unnamed constructor still
+selects N18Ridge for historical recipes that omit the experiment.
+
+At each timestamp, one shared affine layer maps relative time divided by the
+context limit, transformed target and transformed covariate to 32 features.
+Average over observed covariates, add a learned offset for missing targets
+and retain the observed target embedding as a residual. One Gabor stream
+processes the result. The AC moment reader still sees separate channels.
+With no covariates the model follows the N22AC univariate path.
+
+The affine mean alone cannot distinguish covariate sets with the same
+transformed mean. Local moments retain additional information. Independent
+channel detrending is unsupported. TSICL loads the original linear prototype
+checkpoints as N24Linear. SiLU weights require the original experiment code.
+
+## Experimental shared memory
+
+Opt in with `PerceiverConfig(experiment="N25Memory")`. This adds 3204
+parameters to N24Linear. Both paths consume the same 32 pre-Gabor features.
+The memory projects history to a scalar trace, centers local triples, and
+learns two search keys. Each key compares 32 high-amplitude and 32 uniformly
+spaced points in the recent half against each candidate lag from H through
+floor(T/2). The top 16 lags per key and a null entry share a softmax.
+This costs O(64T + 16H) at fixed head count and stores the original target.
+
+At each query the reader gathers the transformed observed targets. Weighted
+first moments, second moments and valid mass for each key enter the common
+decoder through a zero-initialized projection before the final feed-forward
+block. The existing head emits all 99 quantiles. The reader contributes zero
+for histories shorter than 64, H greater than half the history, irregular
+history grids or noninteger query offsets. Lag scores are shared across
+the horizon. Missing targets do not supply values, and missing neighbors
+suppress the search key. Relative coordinates use median history steps.
+
+N25 loads its own checkpoints strictly. The paired Incite experiment in
+experiments/gabor24/n25.py initializes from N24, checking that only the
+new memory weights are absent. This is a research option. Keep N24 as the
+reference until transfer and interval coverage improve.
+
+## Frozen recall probes
+
+N24Linear has 15,575,640 parameters after removing two unused channel
+attentions, HorizonRead and the unused covariate role. Initialization keeps
+the original seed order. TSICL migrates previous linear inference weights.
+Resume old optimizer states with the original code.
+
+Incite experiments/gabor24/recall.py and boundary.py probe the frozen
+6000-step checkpoint. With 8192 points the anchor at -918 retains a
+linearly readable value at its endpoint (R² 0.900), falling to 0.072 six
+steps earlier. Two neighboring Gabor coefficient grids still give 0.897
+there. At lag 365 even these grids give only 0.094. These estimates depend
+on the reader and training sample size. Test phase-conditioned reading
+before pooling and sensitivity to the distance from the nearest anchor.
+
+## Lire ABT
 
 Commence par [l’exemple de huit pas de temps](examples/abt.py), puis ouvre
 [Perceiver.forward](src/tsicl/perceiver.py#L121). Tu peux suivre le modèle sur
