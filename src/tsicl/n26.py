@@ -97,20 +97,25 @@ class CrossChannelMixer(nn.Module):
 class CovariateMemory(nn.Module):
     """Learned joint covariate-state retrieval over observed target history."""
 
-    def __init__(self, d_tok: int, d_model: int, key_dim: int = 16) -> None:
+    def __init__(
+        self, d_tok: int, d_model: int, key_dim: int = 16, num_heads: int = 1
+    ) -> None:
         super().__init__()
         self.key_dim = key_dim
+        self.num_heads = int(num_heads)
         self.key_in = nn.Linear(6, key_dim)
-        self.key_proj = nn.Linear(key_dim, key_dim, bias=False)
-        self.ch_gate = nn.Linear(5, 1)
+        self.key_proj = nn.Linear(key_dim, self.num_heads * key_dim, bias=False)
+        self.ch_gate = nn.Linear(5, self.num_heads)
         nn.init.zeros_(self.ch_gate.weight)
         nn.init.zeros_(self.ch_gate.bias)
-        self.q_ctrl = nn.Linear(d_model, 2)
+        self.q_ctrl = nn.Linear(d_model, 2 * self.num_heads)
         nn.init.zeros_(self.q_ctrl.weight)
         with torch.no_grad():
-            self.q_ctrl.bias.copy_(torch.tensor([0.0, -2.0]))
-        self.value = nn.Linear(d_tok, key_dim)
-        self.out = nn.Linear(key_dim, d_model, bias=False)
+            self.q_ctrl.bias.copy_(
+                torch.tensor([0.0, -2.0]).repeat(self.num_heads)
+            )
+        self.value = nn.Linear(d_tok, self.num_heads * key_dim)
+        self.out = nn.Linear(self.num_heads * key_dim, d_model, bias=False)
         nn.init.zeros_(self.out.weight)
 
     def forward(
@@ -135,51 +140,68 @@ class CovariateMemory(nn.Module):
         if not usable.any():
             return forecast.new_zeros(b, h, d)
 
+        nh = self.num_heads
+        kd = self.key_dim
+        c = cov.size(1)
+
         summary = channel_summary(x, observed, length).to(dtype)  # (B, C, 5)
-        w_c = F.softplus(self.ch_gate(summary).squeeze(-1).float()) * usable.float()
+        w_c = (
+            F.softplus(self.ch_gate(summary).float()) * usable.float().unsqueeze(-1)
+        )  # (B, C, nh)
 
         obs_fut_u = obs_fut & usable[:, :, None]  # (B, C, H)
         has_fut_step = obs_fut_u.any(dim=1)  # (B, H)
-        active_w = (obs_fut_u.float() * w_c[:, :, None]).sum(dim=1).clamp_min(1e-6)
+        # (B, H, nh)
+        active_w = (
+            (obs_fut_u.float().unsqueeze(-1) * w_c[:, :, None, :])
+            .sum(dim=1)
+            .clamp_min(1e-6)
+        )
 
         k_in = torch.cat(
             (cov.to(dtype), summary[:, :, None, :].expand(-1, -1, cov.size(2), -1)),
             dim=-1,
         )
         k_all = self.key_proj(F.silu(self.key_in(k_in))) * obs_cov.to(dtype).unsqueeze(-1)
-        k_past = k_all[:, :, :length]
-        k_fut = k_all[:, :, length:]
+        k_all = k_all.view(b, c, cov.size(2), nh, kd)
+        k_past = k_all[:, :, :length]  # (B, C, T, nh, kd)
+        k_fut = k_all[:, :, length:]  # (B, C, H, nh, kd)
 
-        ctrl = self.q_ctrl(forecast).float()
-        has_f = has_fut_step.float()
-        temp = F.softplus(ctrl[..., 0]) * has_f
-        decay = F.softplus(ctrl[..., 1]) * has_f
+        ctrl = self.q_ctrl(forecast).float().view(b, h, nh, 2)
+        has_f = has_fut_step.float()  # (B, H)
+        temp = F.softplus(ctrl[..., 0]) * has_f.unsqueeze(-1)  # (B, H, nh)
+        decay = F.softplus(ctrl[..., 1]) * has_f.unsqueeze(-1)  # (B, H, nh)
 
-        c = cov.size(1)
-        scale_ch = (w_c / math.sqrt(float(self.key_dim)))[:, :, None] * (
+        # (B, C, H, nh)
+        scale_ch = (w_c / math.sqrt(float(kd)))[:, :, None, :] * (
             temp / active_w
-        )[:, None, :]
+        )[:, None, :, :]
         q_ch = (
             (k_fut.float() * scale_ch.unsqueeze(-1))
-            .permute(0, 2, 1, 3)
-            .reshape(b, h, c * self.key_dim)
+            .permute(0, 3, 2, 1, 4)
+            .reshape(b, nh, h, c * kd)
         )
         k_ch = (
             k_past.float()
-            .permute(0, 2, 1, 3)
-            .reshape(b, length, c * self.key_dim)
+            .permute(0, 3, 2, 1, 4)
+            .reshape(b, nh, length, c * kd)
         )
-        age = torch.log1p((-context[..., 0].float()).clamp_min(0.0))
-        query = torch.cat((q_ch, decay.unsqueeze(-1)), dim=-1).to(dtype)
-        key = torch.cat((k_ch, -age.unsqueeze(-1)), dim=-1).to(dtype)
+        age = torch.log1p((-context[..., 0].float()).clamp_min(0.0))  # (B, T)
+        query = torch.cat(
+            (q_ch, decay.transpose(1, 2).unsqueeze(-1)), dim=-1
+        ).to(dtype)
+        key = torch.cat(
+            (k_ch, -age[:, None, :, None].expand(b, nh, length, 1)), dim=-1
+        ).to(dtype)
 
-        v = self.value(target_tokens[:, :length])
+        v = self.value(target_tokens[:, :length]).view(b, length, nh, kd).transpose(1, 2)
         mask = observed[:, 0, :length]
         z = F.scaled_dot_product_attention(
-            query.to(v)[:, None],
-            key.to(v)[:, None],
-            v[:, None],
+            query.to(v),
+            key.to(v),
+            v,
             attn_mask=safe_key_mask(mask)[:, None, None],
             scale=1.0,
-        )[:, 0]
+        )  # (B, nh, H, kd)
+        z = z.transpose(1, 2).reshape(b, h, nh * kd)
         return self.out(z) * has_f.to(z.dtype).unsqueeze(-1)

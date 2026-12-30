@@ -9,6 +9,7 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
+from .chronos_patch import PatchedTimeGroupBackbone, PatchGroupEncoder
 from .covariates import ChannelBlock, HorizonRead
 from .lag_memory import LagMemory
 from .n26 import CovariateMemory, CrossChannelMixer
@@ -51,6 +52,7 @@ class PerceiverConfig:
     ridge_windows: list[int] = field(default_factory=lambda: [32, 256, 2048])
 
     channelwise_detrend: bool = False
+    detrend_threshold: float = 0.5
 
     def __post_init__(self):
         if self.num_latents < 12 or self.num_latent_layers < 1:
@@ -81,6 +83,53 @@ class Perceiver(nn.Module):
         super().__init__()
         self.cfg = cfg
         d = cfg.d_model
+
+        self.start_quantile = cfg.start_quantile
+        self.end_quantile = cfg.end_quantile
+        self.nb_quantiles = cfg.nb_quantiles
+        step = (cfg.end_quantile - cfg.start_quantile) / max(cfg.nb_quantiles - 1, 1)
+        self.quantile_anchor = min(
+            range(cfg.nb_quantiles),
+            key=lambda i: abs(cfg.start_quantile + i * step - 0.5),
+        )
+        # At zero logits, softplus(0) * spacing gives a slope of 3 in asinh space.
+        self.gap_scale = 3.0 * step / math.log(2)
+
+        self.is_chronos = cfg.experiment in ("Chronos3Mini", "Chronos3MiniLag")
+        if self.is_chronos:
+            self.chronos = PatchedTimeGroupBackbone(
+                d_model=d,
+                nhead=cfg.nhead,
+                d_ff=1536,
+                num_layers=6,
+                patch_size=16,
+                d_sub=128,
+                out_dim=d,
+                dropout=cfg.dropout,
+            )
+            self.uses_memory = cfg.experiment == "Chronos3MiniLag"
+            if self.uses_memory:
+                d_tok = 64
+                self.joint = nn.Sequential(nn.Linear(1, 64), nn.GELU(), nn.Linear(64, d_tok))
+                self.memory = LagMemory(d_tok, d)
+            self.static_enc = nn.Sequential(
+                nn.Linear(1, 64),
+                nn.GELU(),
+                nn.Linear(64, 64),
+            )
+            self.static_proj = nn.Linear(128, d, bias=False)
+            nn.init.normal_(self.static_proj.weight, std=0.01)
+            self.out_ln = RMSNorm(d)
+            self.head = nn.Sequential(
+                nn.Linear(d, d * 2),
+                nn.GELU(),
+                nn.Linear(d * 2, cfg.nb_quantiles),
+            )
+            self.anchor_gate = nn.Linear(d, 1)
+            nn.init.zeros_(self.anchor_gate.weight)
+            with torch.no_grad():
+                self.anchor_gate.bias.fill_(2.0)
+            return
 
         self.m_time = cfg.num_latents // 3
         self.m_spec = cfg.num_latents - self.m_time
@@ -130,15 +179,42 @@ class Perceiver(nn.Module):
             "N26CrossMix",
             "N26CovMatch",
             "N26Combined",
+            "N27MultiLag",
+            "N27SpikeHead",
+            "N27Cov4Head",
+            "N28PatchCov",
+            "N29PatchGabor",
+            "N29PatchGaborCov",
+            "N30DualPure",
+            "N30DualCov",
         )
         self.uses_cross_mix = cfg.experiment in ("N26CrossMix", "N26Combined")
-        self.uses_cov_match = cfg.experiment == "N26CovMatch"
+        self.uses_cov_match = cfg.experiment in (
+            "N26CovMatch",
+            "N27MultiLag",
+            "N27SpikeHead",
+            "N27Cov4Head",
+            "N28PatchCov",
+            "N29PatchGaborCov",
+            "N30DualCov",
+        )
+        self.uses_patch_cov = cfg.experiment == "N28PatchCov"
+        self.uses_dual_patch = cfg.experiment in ("N30DualPure", "N30DualCov")
+        self.uses_patch_gabor = cfg.experiment in ("N29PatchGabor", "N29PatchGaborCov")
         self.uses_memory = cfg.experiment in (
             "N25Memory",
             "N26FullRange",
             "N26CrossMix",
             "N26CovMatch",
             "N26Combined",
+            "N27MultiLag",
+            "N27SpikeHead",
+            "N27Cov4Head",
+            "N28PatchCov",
+            "N29PatchGabor",
+            "N29PatchGaborCov",
+            "N30DualPure",
+            "N30DualCov",
         )
         self.full_range_memory = cfg.experiment in ("N26FullRange", "N26Combined")
         self.uses_moments = self.fused or cfg.experiment in ("N21Moment", "N22AC")
@@ -187,7 +263,34 @@ class Perceiver(nn.Module):
         if self.fused:
             if cfg.channelwise_detrend:
                 raise ValueError("Fused channels require a single trend.")
-            if self.uses_cross_mix:
+            if self.uses_patch_gabor:
+                self.patch_gabor = PatchGroupEncoder(
+                    patch_size=8,
+                    d_patch=256,
+                    nhead=4,
+                    d_ff=768,
+                    num_layers=2,
+                    d_tok=d_tok,
+                    d_model=d,
+                    d_sub=128,
+                    dropout=cfg.dropout,
+                )
+            elif self.uses_dual_patch:
+                # Dual path: Gabor sees target y alone; covariates go through 4-layer Time+Group Attention.
+                self.dual_patch = PatchedTimeGroupBackbone(
+                    d_model=384,
+                    nhead=6,
+                    d_ff=1024,
+                    num_layers=4,
+                    patch_size=16,
+                    d_sub=96,
+                    out_dim=d,
+                    dropout=cfg.dropout,
+                    zero_init_out=False,
+                )
+                nn.init.normal_(self.dual_patch.unpatch_fc2.weight, std=0.02)
+                nn.init.zeros_(self.dual_patch.unpatch_fc2.bias)
+            elif self.uses_cross_mix:
                 self.cross_mixer = CrossChannelMixer(d_tok, cfg.max_context_length)
             else:
                 self.triplet = nn.Linear(3, d_tok)
@@ -200,9 +303,38 @@ class Perceiver(nn.Module):
             self.role_emb = nn.Parameter(self.role_emb[:1].detach().clone())
 
         if self.uses_memory:
-            self.memory = LagMemory(d_tok, d, full_range=self.full_range_memory)
+            self.memory = LagMemory(
+                d_tok,
+                d,
+                full_range=self.full_range_memory,
+                multi_lag=(
+                    cfg.experiment
+                    in (
+                        "N27MultiLag",
+                        "N29PatchGabor",
+                        "N29PatchGaborCov",
+                        "N30DualPure",
+                        "N30DualCov",
+                    )
+                ),
+                spike_head=(cfg.experiment == "N27SpikeHead"),
+            )
         if self.uses_cov_match:
-            self.cov_memory = CovariateMemory(d_tok, d)
+            self.cov_memory = CovariateMemory(
+                d_tok, d, num_heads=(4 if cfg.experiment == "N27Cov4Head" else 1)
+            )
+        if self.uses_patch_cov:
+            self.patch_cov = PatchedTimeGroupBackbone(
+                d_model=256,
+                nhead=4,
+                d_ff=768,
+                num_layers=2,
+                patch_size=16,
+                d_sub=64,
+                out_dim=d,
+                dropout=cfg.dropout,
+                zero_init_out=True,
+            )
 
     def _mix_before_gabor(
         self, x: torch.Tensor, observed: torch.Tensor, steps: torch.Tensor, target: torch.Tensor
@@ -244,12 +376,82 @@ class Perceiver(nn.Module):
         length = series.size(1)
         context, queries = TimeGrid.from_coords(coords, future_coords)
         normalized, covars, detrender, scaler, trend = self._normalize(
-            series, context, series_covar, queries, channelwise=self.cfg.channelwise_detrend
+            series,
+            context,
+            series_covar,
+            queries,
+            channelwise=self.cfg.channelwise_detrend,
+            detrend_threshold=self.cfg.detrend_threshold,
         )
         x, observed = self._align(normalized, covars, queries.size(1))
+        if self.is_chronos:
+            return self._forward_chronos(
+                series,
+                x,
+                observed,
+                context,
+                queries,
+                detrender,
+                scaler,
+                static_covars=static_covars,
+                labels=labels,
+                return_asinh=return_asinh,
+            )
+        if self.uses_patch_gabor:
+            target, last_target, last_index = self._embed(x[:, :1], observed[:, :1], length)
+            values, bank_mask, ctx_p, fut_p, fut_skip = self.patch_gabor.encode(
+                x, observed, context, queries
+            )
+            steps_p = torch.cat((ctx_p, fut_p), dim=1)
+            valid = bank_mask.any(dim=-1)
+            has_cov = valid[:, 1:].any(dim=1)
+            latents, anchors, state, anchor_mask = self._encode(
+                values, bank_mask, steps_p, ctx_p, fut_p
+            )
+            latents = latents + self.role_emb[:1].to(latents.dtype)[None, :, None, :]
+            latents = self._mix(latents, valid, has_cov)
+            decoded_p = self._decode(latents, fut_p, anchors, state, anchor_mask)[:, 0]
+            forecast = self.patch_gabor.unpatch(decoded_p + fut_skip.to(decoded_p.dtype), queries.size(1))
+            if self.uses_memory:
+                forecast = forecast + self.memory(
+                    target[:, 0], x[:, 0, :length, 0], observed[:, 0, :length], context, queries
+                ).to(forecast.dtype)
+            if self.uses_cov_match:
+                forecast = forecast + self.cov_memory(
+                    forecast, target[:, 0], x, observed, context, length
+                ).to(forecast.dtype)
+            static_feat = self._encode_static(static_covars)
+            if static_feat is not None:
+                forecast = forecast + static_feat
+            forecast = forecast + self.post_ff(self.post_ff_norm(forecast))
+            out_h = self.out_ln(forecast)
+            logits = self.head(out_h)
+            anchor_scale = torch.sigmoid(self.anchor_gate(out_h))
+            preds_asinh = ordered_quantiles(
+                logits, self.quantile_anchor, self.gap_scale, offset=anchor_scale * last_target
+            )
+            with torch.amp.autocast(device_type=series.device.type, enabled=False):
+                if labels is not None:
+                    with torch.no_grad():
+                        norm_labels = scaler.normalize(
+                            detrender.transform(labels.float(), queries.float())
+                        )
+                    if return_asinh:
+                        return preds_asinh, torch.asinh(norm_labels)
+                    return torch.sinh(preds_asinh.clamp(-10.0, 10.0)), norm_labels
+                quantiles = torch.sinh(preds_asinh.clamp(-10.0, 10.0))
+                return detrender.inv_transform(
+                    scaler.denormalize(quantiles), queries.float()
+                )
         steps = self._join_steps(context, queries) if x.size(2) > length else context
         # The local moments below still need individual channels and masks.
-        if self.fused and x.size(1) > 1:
+        if self.uses_dual_patch:
+            # Gabor branch sees ONLY target history y (length T, 1 channel); covariates go through dual_patch.
+            target, last_target, last_index = self._embed(x[:, :1, :length], observed[:, :1, :length], length)
+            values = target
+            bank_mask = observed[:, :1, :length]
+            steps = context
+        elif self.fused and x.size(1) > 1:
             target, last_target, last_index = self._embed(x[:, :1], observed[:, :1], length)
             if self.uses_cross_mix:
                 values, bank_mask = self.cross_mixer(x, observed, steps, target, length)
@@ -276,7 +478,7 @@ class Perceiver(nn.Module):
         latents = self._mix(latents, valid, has_cov)  # (B, K, M, D)
         decoded = self._decode(latents, queries, anchors, state, anchor_mask)  # (B, K, H, D)
         if self.uses_moments:
-            if x.size(1) > 1 and x.size(2) > length:
+            if not self.uses_dual_patch and x.size(1) > 1 and x.size(2) > length:
                 local = self.bank.frame(x, observed, context, queries, self.bank.omega)
                 decoded = torch.cat((decoded[:, :1] + local[:, None], decoded[:, 1:]), dim=1)
             forecast = (
@@ -311,6 +513,14 @@ class Perceiver(nn.Module):
             forecast = forecast + self.cov_memory(
                 forecast, values[:, 0], x, observed, context, length
             ).to(forecast.dtype)
+        if self.uses_patch_cov and x.size(1) > 1:
+            forecast = forecast + self.patch_cov(
+                x, observed, context, queries
+            ).to(forecast.dtype)
+        if self.uses_dual_patch and x.size(1) > 1:
+            forecast = forecast + self.dual_patch(
+                x, observed, context, queries
+            ).to(forecast.dtype)
         static_feat = self._encode_static(static_covars)
         if static_feat is not None:
             forecast = forecast + static_feat
@@ -322,6 +532,58 @@ class Perceiver(nn.Module):
             logits, self.quantile_anchor, self.gap_scale, offset=anchor_scale * last_target
         )
 
+        with torch.amp.autocast(device_type=series.device.type, enabled=False):
+            if labels is not None:
+                with torch.no_grad():
+                    norm_labels = scaler.normalize(
+                        detrender.transform(labels.float(), queries.float())
+                    )
+                if return_asinh:
+                    return preds_asinh, torch.asinh(norm_labels)
+                return torch.sinh(preds_asinh.clamp(-10.0, 10.0)), norm_labels
+            quantiles = torch.sinh(preds_asinh.clamp(-10.0, 10.0))
+            return detrender.inv_transform(
+                scaler.denormalize(quantiles), queries.float()
+            )
+
+    def _forward_chronos(
+        self,
+        series: torch.Tensor,
+        x: torch.Tensor,
+        observed: torch.Tensor,
+        context: torch.Tensor,
+        queries: torch.Tensor,
+        detrender: LinearDetrender,
+        scaler: Standardizer,
+        *,
+        static_covars: torch.Tensor | None = None,
+        labels: torch.Tensor | None = None,
+        return_asinh: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        length = series.size(1)
+        index = torch.arange(1, length + 1, device=x.device)
+        last_index = (observed[:, 0, :length] * index).amax(dim=-1).sub(1).clamp_min(0)
+        last_target = x[torch.arange(x.size(0), device=x.device), 0, last_index, :][:, None]
+        forecast = self.chronos(x, observed, context, queries)
+        if self.uses_memory:
+            target_tokens = self.joint(x[:, :1, :length].to(self.joint[0].weight.dtype))
+            target_tokens = target_tokens.masked_fill(~observed[:, :1, :length, None], 0)
+            forecast = forecast + self.memory(
+                target_tokens[:, 0],
+                x[:, 0, :length, 0],
+                observed[:, 0, :length],
+                context,
+                queries,
+            ).to(forecast.dtype)
+        static_feat = self._encode_static(static_covars)
+        if static_feat is not None:
+            forecast = forecast + static_feat
+        out_h = self.out_ln(forecast)
+        logits = self.head(out_h)
+        anchor_scale = torch.sigmoid(self.anchor_gate(out_h))
+        preds_asinh = ordered_quantiles(
+            logits, self.quantile_anchor, self.gap_scale, offset=anchor_scale * last_target
+        )
         with torch.amp.autocast(device_type=series.device.type, enabled=False):
             if labels is not None:
                 with torch.no_grad():
@@ -349,6 +611,7 @@ class Perceiver(nn.Module):
         queries: torch.Tensor | None = None,
         *,
         channelwise: bool = False,
+        detrend_threshold: float = 0.5,
     ) -> tuple[torch.Tensor, torch.Tensor | None, LinearDetrender, Standardizer, torch.Tensor | None]:
         """Detrend and standardize target history and covariates in FP32."""
         with (
@@ -357,7 +620,7 @@ class Perceiver(nn.Module):
         ):
             series_f = series.float()
             context_f = context.float()
-            detrender = LinearDetrender()
+            detrender = LinearDetrender(threshold=detrend_threshold)
             normalized, scaler = detrender.fit_and_standardize(series_f, context_f)
             trend = Perceiver._trend_features(detrender, scaler) if channelwise else None
             covars = None
@@ -365,7 +628,7 @@ class Perceiver(nn.Module):
                 covars = series_covar.float()
                 b, c, total, _ = covars.shape
                 length = series.size(1)
-                cov_det = LinearDetrender()
+                cov_det = LinearDetrender(threshold=detrend_threshold)
                 ctx_bc = context_f[:, None].expand(b, c, length, 1).reshape(b * c, length, 1)
                 past = covars[:, :, :length].reshape(b * c, length, 1)
                 if channelwise:
