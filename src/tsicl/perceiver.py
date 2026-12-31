@@ -95,23 +95,40 @@ class Perceiver(nn.Module):
         # At zero logits, softplus(0) * spacing gives a slope of 3 in asinh space.
         self.gap_scale = 3.0 * step / math.log(2)
 
-        self.is_chronos = cfg.experiment in ("Chronos3Mini", "Chronos3MiniLag")
+        self.is_chronos = cfg.experiment in (
+            "Chronos3Mini",
+            "Chronos3MiniLag",
+            "Chronos3MiniP8",
+            "Chronos3MiniP8Lag",
+            "Chronos3MiniP8_8L",
+        )
         if self.is_chronos:
+            p_size = (
+                8
+                if cfg.experiment
+                in ("Chronos3MiniP8", "Chronos3MiniP8Lag", "Chronos3MiniP8_8L")
+                else 16
+            )
+            n_layers = 8 if cfg.experiment == "Chronos3MiniP8_8L" else 6
             self.chronos = PatchedTimeGroupBackbone(
                 d_model=d,
                 nhead=cfg.nhead,
                 d_ff=1536,
-                num_layers=6,
-                patch_size=16,
+                num_layers=n_layers,
+                patch_size=p_size,
                 d_sub=128,
                 out_dim=d,
                 dropout=cfg.dropout,
             )
-            self.uses_memory = cfg.experiment == "Chronos3MiniLag"
+            self.uses_memory = cfg.experiment in ("Chronos3MiniLag", "Chronos3MiniP8Lag")
             if self.uses_memory:
                 d_tok = 64
                 self.joint = nn.Sequential(nn.Linear(1, 64), nn.GELU(), nn.Linear(64, d_tok))
-                self.memory = LagMemory(d_tok, d)
+                self.memory = LagMemory(
+                    d_tok,
+                    d,
+                    multi_lag=(cfg.experiment == "Chronos3MiniP8Lag"),
+                )
             self.static_enc = nn.Sequential(
                 nn.Linear(1, 64),
                 nn.GELU(),
